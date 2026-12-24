@@ -6,4 +6,4 @@ SQLite + FTS5, and expose the result over MCP for AI agents.
 No daemon. No cloud. No LLM in the indexer. Just a file on disk.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"

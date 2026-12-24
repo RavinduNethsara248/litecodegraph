@@ -2,6 +2,12 @@
 
 All notable changes to litecodegraph.
 
+## 0.3.1 — 2026-12-24
+
+### Changed
+- Release-pipeline verification: no functional change. Published via the
+  GitHub Actions `release.yml` workflow to confirm the automated
+  build-and-upload path (with the `PYPI_API_TOKEN` secret) works end-to-end.
 ## 0.3.0 — 2026-12-24
 
 ### Added
