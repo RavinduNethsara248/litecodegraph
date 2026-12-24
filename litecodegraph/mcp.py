@@ -37,13 +37,19 @@ PROTOCOL = "2024-11-05"
 
 
 def _tool_schema(name: str, description: str, params: dict) -> dict:
+    # Strip the non-standard "required": True from each property entry;
+    # the top-level "required" array is the correct place.
+    clean_props = {}
+    for k, v in params.items():
+        clean_props[k] = {kk: vv for kk, vv in v.items() if kk != "required"}
+    required = [k for k, v in params.items() if v.get("required")]
     return {
         "name": name,
         "description": description,
         "inputSchema": {
             "type": "object",
-            "properties": params,
-            "required": [k for k, v in params.items() if v.get("required")],
+            "properties": clean_props,
+            "required": required,
         },
     }
 
@@ -53,7 +59,8 @@ TOOLS = [
         "codegraph_index",
         "Index a project directory into SQLite (tree-sitter + FTS5).",
         {"path": {"type": "string", "description": "Project directory to index", "required": True},
-         "db": {"type": "string", "description": "Output DB path (default: ~/.codegraph/<name>.db)"}},
+         "db": {"type": "string", "description": "Output DB path (default: ~/.codegraph/<name>.db)"},
+         "force": {"type": "boolean", "description": "Clear tables before indexing (default: false)"}},
     ),
     _tool_schema(
         "codegraph_search",
@@ -86,29 +93,32 @@ def _handle_tool(name: str, args: dict) -> str:
     db_path = args.get("db")
 
     if name == "codegraph_index":
-        out_db = db_path or default_db_path(args["path"])
-        result = index_project(args["path"], out_db, force=True)
-        return json.dumps(result, indent=2)
+        try:
+            out_db = db_path or default_db_path(args["path"])
+            result = index_project(args["path"], out_db, force=args.get("force", False))
+            return json.dumps(result, indent=2), False
+        except Exception as e:
+            return f"ERROR: {e}", True
 
     # For query tools, resolve the db
     try:
         resolved = _find_db(db_path)
     except FileNotFoundError as e:
-        return f"ERROR: {e}"
+        return f"ERROR: {e}", True
 
     conn = connect(resolved)
     try:
         if name == "codegraph_search":
-            return query_search(conn, args["query"])
+            return query_search(conn, args["query"]), False
         if name == "codegraph_callers":
-            return query_callers(conn, args["symbol"])
+            return query_callers(conn, args["symbol"]), False
         if name == "codegraph_blast":
-            return query_blast(conn, args["target"], hops=args.get("hops", 2))
+            return query_blast(conn, args["target"], hops=args.get("hops", 2)), False
         if name == "codegraph_stats":
-            return query_stats(conn)
+            return query_stats(conn), False
     finally:
         conn.close()
-    return f"ERROR: unknown tool '{name}'"
+    return f"ERROR: unknown tool '{name}'", True
 
 
 def _rpc_result(rid, result):
@@ -150,10 +160,10 @@ def main():
             tool_name = params.get("name", "")
             tool_args = params.get("arguments", {})
             try:
-                result = _handle_tool(tool_name, tool_args)
+                result, is_error = _handle_tool(tool_name, tool_args)
                 print(json.dumps(_rpc_result(rid, {
                     "content": [{"type": "text", "text": result}],
-                    "isError": result.startswith("ERROR"),
+                    "isError": is_error,
                 })), flush=True)
             except Exception as e:
                 print(json.dumps(_rpc_result(rid, {
