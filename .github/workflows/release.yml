@@ -56,10 +56,16 @@ jobs:
       # Production PyPI (v* tags)
       - name: Upload to PyPI
         if: steps.target.outputs.human == 'PyPI'
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: |
           # GitHub secrets can carry a trailing newline that breaks twine auth;
           # strip all trailing whitespace so the password is byte-exact.
-          token="$(printf '%s' "${{ secrets.PYPI_API_TOKEN }}" | tr -d '\n\r')"
+          token="$(printf '%s' "$PYPI_API_TOKEN" | tr -d '\n\r')"
+          if [[ ! "$token" =~ ^pypi-[[:alnum:]_-]+$ ]]; then
+            echo "::error::PYPI_API_TOKEN is missing or malformed. Add a valid PyPI API token in repository Actions secrets."
+            exit 1
+          fi
           twine upload \
             --username __token__ \
             --password "$token" \
