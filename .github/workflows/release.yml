@@ -53,9 +53,12 @@ jobs:
 
       - name: Upload to ${{ steps.target.outputs.human }}
         run: |
+          # GitHub secrets can carry a trailing newline that breaks twine auth;
+          # strip all trailing whitespace so the password is byte-exact.
+          token="$(printf '%s' "${{ secrets.PYPI_API_TOKEN }}" | tr -d '\n\r')"
           twine upload \
             --username __token__ \
-            --password "${{ secrets.PYPI_API_TOKEN }}" \
+            --password "$token" \
             --repository-url "${{ steps.target.outputs.index_url }}" \
             --skip-existing \
             dist/*
