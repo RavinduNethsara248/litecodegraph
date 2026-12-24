@@ -2,6 +2,8 @@
 import os
 import sqlite3
 import tempfile
+import json
+import shutil
 import pytest
 from litecodegraph.core import (
     connect,
@@ -243,3 +245,63 @@ def test_reexport_following():
     os.unlink(db)
     assert core_edges >= 2, f"expected >=2 edges redirected to core.py, got {core_edges}"
     assert result.get("reexports_followed", 0) >= 2
+
+
+# ── import_map + diff ──────────────────────────────────────────────────────────
+from litecodegraph.core import load_import_map, diff_indexes
+
+
+def test_import_map_remaps_prefix():
+    """An import prefix remapped to a subdirectory resolves to the right file."""
+    proj = tempfile.mkdtemp()
+    os.makedirs(os.path.join(proj, "crates", "myorg", "util"))
+    with open(os.path.join(proj, "crates", "myorg", "util", "proc.py"), "w") as f:
+        f.write("def proc(x):\n    return x + 1\n")
+    os.makedirs(os.path.join(proj, "app"))
+    with open(os.path.join(proj, "app", "main.py"), "w") as f:
+        f.write("from myorg.util.proc import proc\n\ndef run():\n    return proc(1)\n")
+    imap = {"myorg": "crates/myorg"}
+    db = os.path.join(proj, "t.db")
+    index_project(proj, db, force=True, import_map=imap)
+    conn = connect(db)
+    rows = conn.execute(
+        "SELECT to_id FROM edges WHERE kind='calls' AND to_id LIKE 'crates/myorg/%'"
+    ).fetchall()
+    conn.close()
+    os.unlink(db)
+    shutil.rmtree(proj)
+    assert any("util/proc.py::proc" in r[0] for r in rows), f"got {rows}"
+
+
+def test_load_import_map_formats():
+    """load_import_map accepts both {import_map: {...}} and bare {...} forms."""
+    p1 = tempfile.mktemp()
+    with open(p1, "w") as f:
+        json.dump({"import_map": {"a": "x"}}, f)
+    assert load_import_map(p1) == {"a": "x"}
+    p2 = tempfile.mktemp()
+    with open(p2, "w") as f:
+        json.dump({"b": "y"}, f)
+    assert load_import_map(p2) == {"b": "y"}
+    os.unlink(p1); os.unlink(p2)
+
+
+def test_diff_indexes_reports_changes():
+    proj = tempfile.mkdtemp()
+    for ver in ("v1", "v2"):
+        d = os.path.join(proj, ver)
+        os.makedirs(d)
+        with open(os.path.join(d, "a.py"), "w") as f:
+            f.write("def alpha():\n    return 1\n")
+        if ver == "v2":
+            with open(os.path.join(d, "b.py"), "w") as f:
+                f.write("from a import alpha\n\ndef beta():\n    return alpha()\n")
+    db1 = os.path.join(proj, "before.db")
+    db2 = os.path.join(proj, "after.db")
+    index_project(os.path.join(proj, "v1"), db1, force=True)
+    index_project(os.path.join(proj, "v2"), db2, force=True)
+    out = json.loads(diff_indexes(db1, db2, as_json=True))
+    assert out["symbols"]["added"] >= 1, out["symbols"]
+    assert out["edges"]["added"] >= 1, out["edges"]
+    os.unlink(db1); os.unlink(db2)
+    shutil.rmtree(proj)

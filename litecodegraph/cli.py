@@ -25,6 +25,8 @@ from litecodegraph.core import (
     query_stats,
     export_graph,
     watch_project,
+    diff_indexes,
+    load_import_map,
     _find_db,
 )
 
@@ -41,6 +43,7 @@ def main():
     p.add_argument("project", help="Project directory")
     p.add_argument("--db", help="Output DB path (default: ~/.codegraph/<project>.db)")
     p.add_argument("--force", action="store_true", help="Clear tables before indexing")
+    p.add_argument("--import-map", help="Import-prefix remap JSON (default: auto-detect .litecodegraph.json)")
     p.add_argument("--json", action="store_true")
 
     # callers
@@ -73,6 +76,12 @@ def main():
     p.add_argument("--db")
     p.add_argument("--json", action="store_true")
 
+    # diff
+    p = sub.add_parser("diff", help="Compare two index DBs (call-graph changes)")
+    p.add_argument("before", help="Before DB (or auto-detect)")
+    p.add_argument("after", help="After DB (or auto-detect)")
+    p.add_argument("--json", action="store_true")
+
     # watch
     p = sub.add_parser("watch", help="Reindex incrementally when files change (polling)")
     p.add_argument("project", help="Project directory to watch")
@@ -91,6 +100,11 @@ def main():
     if not args.command:
         parser.print_help()
         sys.exit(1)
+
+    # ── diff ──
+    if args.command == "diff":
+        print(diff_indexes(args.before, args.after, as_json=args.json))
+        return
 
     # ── watch ──
     if args.command == "watch":
@@ -112,7 +126,8 @@ def main():
     # ── index ──
     if args.command == "index":
         db_path = args.db or default_db_path(args.project)
-        result = index_project(args.project, db_path, force=args.force)
+        imap = load_import_map(getattr(args, "import_map", None))
+        result = index_project(args.project, db_path, force=args.force, import_map=imap)
         if args.json:
             print(json.dumps(result, indent=2))
         else:

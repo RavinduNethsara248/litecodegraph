@@ -3,7 +3,7 @@
 Focus: close the "unresolvable import" gap that static resolution can't
 cross on its own. Three features, ordered by value-to-effort.
 
-## 1. import_map config (do first — fixes measured headroom gap)
+## 1. import_map config — ✅ implemented
 A small optional JSON file that maps import prefixes to on-disk roots,
 letting the resolver correct cases where the *import name* and the
 *filesystem layout* disagree (the `headroom.proxy.server` vs
@@ -44,7 +44,7 @@ re-exports it from models.py) resolves to `headroom/proxy/models.py::ProxyConfig
 - Only fires when the direct target is unresolved (no behavior change
   otherwise).
 
-## 3. `codegraph diff`
+## 3. `codegraph diff` — ✅ implemented
 Compare two index DBs (or an index vs. the same project re-indexed after a
 change) and report:
 - new / removed symbols

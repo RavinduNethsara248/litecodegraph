@@ -73,6 +73,8 @@ codegraph show <symbol> [--db PATH] [--json]
 codegraph stats [--db PATH] [--json]
 codegraph watch <dir> [--interval N] [--once] [--quiet]
 codegraph export [--format json|graphml] [--db PATH] [--out FILE]
+codegraph diff <before.db> <after.db> [--json]
+codegraph index <dir> --import-map <file.json>   # remap import prefixes
 ```
 
 Default DB path: `~/.codegraph/<project_name>.db`
@@ -85,6 +87,27 @@ Default DB path: `~/.codegraph/<project_name>.db`
 - **`codegraph export --format graphml`** — dump the graph as GraphML for
   import into Neo4j, Gephi, or any graph visualizer. `--format json` for
   machine processing.
+
+## Import-prefix remapping (`import_map`)
+
+When a project's *import names* don't match its *filesystem layout* (a
+package `myorg` that lives under `crates/myorg/`, a monorepo, a `src/`
+layout with a different top-level name), drop a `.litecodegraph.json` at the
+project root — it's auto-detected — or pass `--import-map <file>`:
+
+```json
+{ "import_map": { "myorg": "crates/myorg", "acme": "libs/acme" } }
+```
+
+Now `from myorg.util.x import y` resolves to `crates/myorg/util/x.py`
+instead of the default `myorg/util/x.py`.
+
+## Comparing indexes (`diff`)
+
+`codegraph diff before.db after.db` reports what changed in the call graph
+between two indexes — new/removed symbols and edges, plus a per-file impact
+summary. Use it in PR review to answer *"what did this change do to the
+call graph?"* without re-reading every diff hunks manually.
 
 ## MCP server
 

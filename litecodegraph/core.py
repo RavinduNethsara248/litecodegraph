@@ -112,6 +112,47 @@ Edge   = tuple[str, str, str]
 # re-export resolution pass.  Shape: {rel_path: {local_name: source_module_path}}
 _REEXPORTS: dict[str, dict[str, str]] = {}
 
+# Optional import-prefix -> filesystem-root remap, loaded from a config file.
+# Shape: {prefix: root} e.g. {"myorg": "crates/myorg"}.  Set by index_project().
+_IMPORT_MAP: dict[str, str] = {}
+
+
+def dotted_to_file(module: str) -> str:
+    """Convert a dotted module name to a project-relative file path.
+
+    Honors the active _IMPORT_MAP: the longest matching prefix is remapped to
+    its configured root before the remaining dotted segments become path
+    segments.  Without a matching prefix, the default `a.b -> a/b.py` applies.
+    """
+    if _IMPORT_MAP:
+        for prefix, root in sorted(_IMPORT_MAP.items(), key=lambda kv: -len(kv[0])):
+            root = root.rstrip("/")
+            if module == prefix:
+                return root + ".py"
+            if module.startswith(prefix + "."):
+                rest = module[len(prefix) + 1:]
+                return root + "/" + rest.replace(".", "/") + ".py"
+    return module.replace(".", "/") + ".py"
+
+
+def load_import_map(path: Optional[str]) -> dict:
+    """Load an import_map config.  Auto-detects `.litecodegraph.json` too.
+
+    Accepts either {"import_map": {...}} or a bare {...}.
+    """
+    if path is None:
+        # auto-detect in cwd
+        cand = ".litecodegraph.json"
+        if not os.path.exists(cand):
+            return {}
+        path = cand
+    with open(path) as f:
+        data = json.load(f)
+    if isinstance(data, dict) and "import_map" in data:
+        data = data["import_map"]
+    # normalize: ensure values are strings
+    return {str(k): str(v) for k, v in (data or {}).items()}
+
 # ── Language extractors ─────────────────────────────────────────────────────────
 
 def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
@@ -162,7 +203,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             if module:
                 # A dotted module already encodes its full path from the import
                 # root: lib.utils -> lib/utils.py. No hardcoded src/ prefix.
-                target_file = module.replace(".", "/") + ".py"
+                target_file = dotted_to_file(module)
                 reexports = _REEXPORTS.setdefault(rel_path, {})
                 for name in imported:
                     local_names.add(name)
@@ -177,7 +218,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     mod = full_mod.split(".")[0]
                     local_names.add(mod)
                     # Bind the top-level package name to its __init__ path
-                    imported_names[mod] = full_mod.replace(".", "/") + ".py"
+                    imported_names[mod] = dotted_to_file(full_mod)
         for child in node.children:
             collect(child)
 
@@ -559,7 +600,7 @@ def resolve_reexport_edges(symbols_set: set, edges: list) -> int:
     return redirected
 
 
-def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False) -> dict[str, Any]:
+def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
     project_dir = os.path.abspath(project_dir)
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
     conn = connect(db_path)
@@ -584,8 +625,9 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
             if Path(f).suffix.lower() in supported_exts:
                 py_files.append(os.path.join(root, f))
 
-    global _REEXPORTS
+    global _REEXPORTS, _IMPORT_MAP
     _REEXPORTS = {}
+    _IMPORT_MAP = import_map or {}
     all_symbols: list[Symbol] = []
     all_edges: list[Edge] = []
     all_files: list[tuple[str, str, float, int, str]] = []
@@ -996,6 +1038,87 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
         if not quiet:
             print("\nStopped.")
     return reindexes
+
+
+def diff_indexes(before_db: Optional[str] = None, after_db: Optional[str] = None,
+                 as_json: bool = False) -> str:
+    """Compare two index DBs and report what changed in the call graph.
+
+    Returns new/removed symbols, new/removed edges, and a per-file impact
+    summary (which files gained or lost call/extends edges).  Use case:
+    PR review — "what did this change do to the call graph?"
+    """
+    before_path = _find_db(before_db)
+    after_path = _find_db(after_db)
+    bc, ac = connect(before_path), connect(after_path)
+
+    def symbol_ids(conn):
+        return {r[0] for r in conn.execute("SELECT id FROM symbols")}
+
+    def edges_set(conn):
+        return {(r[0], r[1], r[2]) for r in
+                conn.execute("SELECT from_id, to_id, kind FROM edges")}
+
+    b_syms, a_syms = symbol_ids(bc), symbol_ids(ac)
+    b_edges, a_edges = edges_set(bc), edges_set(ac)
+
+    new_syms = a_syms - b_syms
+    removed_syms = b_syms - a_syms
+    new_edges = a_edges - b_edges
+    removed_edges = b_edges - a_edges
+
+    # Per-file impact: bucket new/removed edges by the *caller* file (from_id).
+    def caller_file(edge):
+        src = edge[0]
+        return src.rsplit("::", 1)[0] if "::" in src else "(external)"
+
+    per_file: dict[str, dict[str, int]] = {}
+    for e in new_edges:
+        f = caller_file(e)
+        per_file.setdefault(f, {"added": 0, "removed": 0})
+        per_file[f]["added"] += 1
+    for e in removed_edges:
+        f = caller_file(e)
+        per_file.setdefault(f, {"added": 0, "removed": 0})
+        per_file[f]["removed"] += 1
+
+    result = {
+        "before": before_path,
+        "after": after_path,
+        "symbols": {
+            "added": len(new_syms),
+            "removed": len(removed_syms),
+            "unchanged": len(b_syms & a_syms),
+        },
+        "edges": {
+            "added": len(new_edges),
+            "removed": len(removed_edges),
+            "unchanged": len(b_edges & a_edges),
+        },
+        "sample_new_symbols": sorted(new_syms)[:10],
+        "sample_removed_symbols": sorted(removed_syms)[:10],
+        "per_file_impact": per_file,
+    }
+    bc.close(); ac.close()
+    if as_json:
+        return json.dumps(result, indent=2)
+
+    lines = [f"Diff: {before_path}  →  {after_path}", ""]
+    s, e = result["symbols"], result["edges"]
+    lines.append(f"Symbols: +{s['added']} / -{s['removed']} / {s['unchanged']} unchanged")
+    lines.append(f"Edges:   +{e['added']} / -{e['removed']} / {e['unchanged']} unchanged")
+    if result["sample_new_symbols"]:
+        lines.append(f"\nNew symbols (first {len(result['sample_new_symbols'])}):")
+        lines += [f"  + {x}" for x in result["sample_new_symbols"]]
+    if result["sample_removed_symbols"]:
+        lines.append(f"\nRemoved symbols (first {len(result['sample_removed_symbols'])}):")
+        lines += [f"  - {x}" for x in result["sample_removed_symbols"]]
+    if per_file:
+        lines.append("\nPer-file call-graph impact (top 15 by churn):")
+        top = sorted(per_file.items(), key=lambda kv: -(kv[1]["added"] + kv[1]["removed"]))[:15]
+        for f, d in top:
+            lines.append(f"  {f}: +{d['added']} -{d['removed']}")
+    return "\n".join(lines)
 
 
 def main() -> None:
