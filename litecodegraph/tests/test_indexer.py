@@ -112,6 +112,19 @@ def test_index_returns_dict(db):
     assert result["indexed"] == 5
 
 
+def test_import_path_regression(db):
+    """Regression: from lib.utils import X must resolve to lib/utils.py, not src/lib.utils.py."""
+    conn, _ = db
+    bad = conn.execute(
+        "SELECT COUNT(*) FROM edges WHERE to_id LIKE '%src/lib.utils%'"
+    ).fetchone()[0]
+    assert bad == 0, f"Found {bad} edges with broken src/lib.utils.py paths"
+    good = conn.execute(
+        "SELECT COUNT(*) FROM edges WHERE to_id LIKE 'lib/utils.py::%'"
+    ).fetchone()[0]
+    assert good >= 2, f"Expected >=2 edges to lib/utils.py, got {good}"
+
+
 def test_cross_language_index(db):
     conn, _ = db
     langs = {r[0] for r in conn.execute(
@@ -128,3 +141,85 @@ def test_json_output(db):
     parsed = json.loads(result)
     assert "files" in parsed
     assert "symbols" in parsed
+
+
+# ── Go / Rust fixtures ────────────────────────────────────────────────────────
+GO_FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "demo_golang")
+RUST_FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "demo_rust")
+
+
+def test_go_cross_package_call():
+    """Go: utils.Compute() in server.go resolves through the import alias to demo/utils."""
+    db = tempfile.mktemp(suffix=".db")
+    index_project(GO_FIXTURES, db, force=True)
+    conn = connect(db)
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'"
+    ).fetchall()}
+    conn.close()
+    os.unlink(db)
+    assert ("server.go::Serve", "demo/utils::Compute") in edges, f"edges: {edges}"
+
+
+def test_go_intra_file_method_call():
+    """Go: Start() calls the Serve method on a local Handler."""
+    db = tempfile.mktemp(suffix=".db")
+    index_project(GO_FIXTURES, db, force=True)
+    conn = connect(db)
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'"
+    ).fetchall()}
+    conn.close()
+    os.unlink(db)
+    assert ("server.go::Start", "server.go::Serve") in edges
+
+
+def test_rust_use_import_call():
+    """Rust: use helper::square; makes square() resolve to helper.rs."""
+    db = tempfile.mktemp(suffix=".db")
+    index_project(RUST_FIXTURES, db, force=True)
+    conn = connect(db)
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'"
+    ).fetchall()}
+    conn.close()
+    os.unlink(db)
+    assert ("main.rs::main", "helper.rs::square") in edges, f"edges: {edges}"
+
+
+# ── export + watch ────────────────────────────────────────────────────────────
+from litecodegraph.core import export_graph, watch_project
+
+
+def test_export_json(db):
+    conn, _ = db
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    conn.close()
+    import json
+    out = json.loads(export_graph(db_path, fmt="json"))
+    assert "symbols" in out and "edges" in out and "files" in out
+    assert out["symbols"], "expected symbols in export"
+
+
+def test_export_graphml(db):
+    conn, _ = db
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    conn.close()
+    out = export_graph(db_path, fmt="graphml")
+    assert out.startswith("<?xml")
+    assert "<graphml" in out
+    assert "<edgeList>" in out
+
+
+def test_watch_once_detects_change():
+    import shutil, tempfile as _tf
+    proj = _tf.mkdtemp()
+    with open(os.path.join(proj, "x.py"), "w") as f:
+        f.write("def alpha():\n    return 1\n")
+    db_path = os.path.join(proj, "w.db")
+    reindexes = watch_project(proj, db_path=db_path, interval=0.2, once=True, quiet=True)
+    conn = connect(db_path)
+    names = {r[0] for r in conn.execute("SELECT name FROM symbols WHERE kind='function'")}
+    conn.close()
+    assert "alpha" in names
+    shutil.rmtree(proj)

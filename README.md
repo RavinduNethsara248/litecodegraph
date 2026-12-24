@@ -1,5 +1,7 @@
 # litecodegraph
 
+
+
 Local, zero-cloud code-graph indexer for AI agents.
 
 **Concept inspired by Google's SpannerCG (Dec 2026).**
@@ -46,8 +48,8 @@ no probabilistic ranking.
 |---|---|---|
 | Python | ✅ Full | functions, classes, methods, imports, attribute calls, class hierarchy |
 | JavaScript / TypeScript | ✅ Full | functions, classes, imports, require, extends |
-| Go | 🟡 Stub | symbols only, no call edges yet |
-| Rust | 🟡 Stub | symbols only, no call edges yet |
+| Go | ✅ Full | functions, methods, imports (incl. aliases), cross-package calls |
+| Rust | ✅ Full | functions, structs, `use` imports, cross-module calls |
 
 ## Install
 
@@ -69,9 +71,20 @@ codegraph blast <target> [--hops N] [--db PATH] [--json]
 codegraph search <query> [--db PATH] [--json]
 codegraph show <symbol> [--db PATH] [--json]
 codegraph stats [--db PATH] [--json]
+codegraph watch <dir> [--interval N] [--once] [--quiet]
+codegraph export [--format json|graphml] [--db PATH] [--out FILE]
 ```
 
 Default DB path: `~/.codegraph/<project_name>.db`
+
+## Live reindexing and export
+
+- **`codegraph watch <dir>`** — polling file watcher (no external deps). Keeps
+  the DB fresh as you edit; add `--once` to run a single check (CI-friendly)
+  or `--quiet` for scripting.
+- **`codegraph export --format graphml`** — dump the graph as GraphML for
+  import into Neo4j, Gephi, or any graph visualizer. `--format json` for
+  machine processing.
 
 ## MCP server
 

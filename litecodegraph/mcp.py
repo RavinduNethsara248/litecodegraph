@@ -142,7 +142,7 @@ def main():
             print(json.dumps(_rpc_result(rid, {
                 "protocolVersion": PROTOCOL,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "litecodegraph", "version": "0.1.0"},
+                "serverInfo": {"name": "litecodegraph", "version": "0.2.0"},
             })), flush=True)
         elif method == "tools/list":
             print(json.dumps(_rpc_result(rid, {"tools": TOOLS})), flush=True)

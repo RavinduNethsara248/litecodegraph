@@ -156,16 +156,20 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     else:
                         imported.append(text)
             if module:
-                target_file = f"src/{module}.py"
+                # A dotted module already encodes its full path from the import
+                # root: lib.utils -> lib/utils.py. No hardcoded src/ prefix.
+                target_file = module.replace(".", "/") + ".py"
                 for name in imported:
                     local_names.add(name)
                     imported_names[name] = target_file
         elif node.type == "import_statement":
             for child in node.children:
                 if child.type in ("dotted_name", "identifier"):
-                    mod = code[child.start_byte:child.end_byte].split(".")[0]
+                    full_mod = code[child.start_byte:child.end_byte]
+                    mod = full_mod.split(".")[0]
                     local_names.add(mod)
-                    imported_names[mod] = f"src/{mod}.py"
+                    # Bind the top-level package name to its __init__ path
+                    imported_names[mod] = full_mod.replace(".", "/") + ".py"
         for child in node.children:
             collect(child)
 
@@ -341,14 +345,29 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         symbols.append((f"{rel_path}::{name}", name, "type", rel_path,
                                         node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "import_declaration":
-            for child in node.children:
-                if child.type in ("import_spec", "import_spec_list"):
-                    text = code[child.start_byte:child.end_byte]
-                    m = re.findall(r'"([^"]+)"', text)
-                    if m:
-                        pkg = m[-1].split("/")[-1]
-                        local_names.add(pkg)
-                        imported_names[pkg] = pkg
+            # Walk the import specs (handles both single and block imports).
+            def _import_specs(n: Any) -> None:
+                for c in n.children:
+                    if c.type == "import_spec":
+                        path_node = c.child_by_field_name("path")
+                        name_node = c.child_by_field_name("name")
+                        if not path_node:
+                            continue
+                        import_path = code[path_node.start_byte:path_node.end_byte].strip('"')
+                        # Named import: import foo "path" -> alias foo; else last segment
+                        if name_node:
+                            alias = code[name_node.start_byte:name_node.end_byte].strip("_")
+                        else:
+                            alias = import_path.split("/")[-1]
+                        if alias in ("_",):
+                            continue
+                        local_names.add(alias)
+                        # Point the alias at the full import path so cross-package
+                        # call edges carry a meaningful target identifier.
+                        imported_names[alias] = import_path
+                    elif c.type in ("import_spec_list", "import_declaration"):
+                        _import_specs(c)
+            _import_specs(node)
         for child in node.children:
             collect(child)
 
@@ -359,17 +378,43 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             name_node = node.child_by_field_name("name")
             if name_node:
                 enclosing = code[name_node.start_byte:name_node.end_byte]
-        if node.type in ("call_expression", "expression_list"):
-            for child in node.children:
-                if child.type in ("identifier", "selector_expression"):
-                    name = code[child.start_byte:child.end_byte]
-                    if name in local_names and name not in ("fmt", "os", "errors", "context"):
+        if node.type == "call_expression":
+            func_node = node.child_by_field_name("function")
+            if not func_node:
+                for child in node.children:
+                    if child.type in ("identifier", "selector_expression"):
+                        func_node = child
+                        break
+            if func_node is None:
+                for child in node.children:
+                    if child.type in ("identifier", "selector_expression"):
+                        func_node = child
+                        break
+            if func_node:
+                if func_node.type == "identifier":
+                    callee = code[func_node.start_byte:func_node.end_byte]
+                    if callee in local_names:
                         caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
-                        callee_id = (f"{imported_names[name]}::{name}"
-                                     if name in imported_names
-                                     else f"{rel_path}::{name}")
+                        callee_id = f"{rel_path}::{callee}"
                         if callee_id != caller_id:
                             edges.append((caller_id, callee_id, "calls"))
+                elif func_node.type == "selector_expression":
+                    # pkg.Func() — the pkg is the first identifier, the function
+                    # is a field_identifier (or plain identifier). Resolve the
+                    # package alias to its import path; also catch method calls
+                    # on local structs (h.Serve()).
+                    idents = [code[c.start_byte:c.end_byte] for c in func_node.children
+                              if c.type in ("identifier", "package_identifier",
+                                            "type_identifier", "field_identifier")]
+                    if len(idents) >= 2:
+                        pkg_alias, fn = idents[0], idents[-1]
+                        caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                        if pkg_alias in imported_names:
+                            # cross-package call
+                            edges.append((caller_id, f"{imported_names[pkg_alias]}::{fn}", "calls"))
+                        elif fn in local_names:
+                            # method call on a local type (h.Serve where Serve is local)
+                            edges.append((caller_id, f"{rel_path}::{fn}", "calls"))
         for child in node.children:
             find_calls(child, enclosing)
 
@@ -386,6 +431,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
+    imported_names: dict[str, str] = {}
 
     def collect(node: Any) -> None:
         if node.type in ("function_item", "impl_item"):
@@ -393,7 +439,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             if name_node:
                 name = code[name_node.start_byte:name_node.end_byte]
                 local_names.add(name)
-                symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
+                kind = "function" if node.type == "function_item" else "impl"
+                symbols.append((f"{rel_path}::{name}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "struct_item":
             name_node = node.child_by_field_name("name")
@@ -402,6 +449,28 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 local_names.add(name)
                 symbols.append((f"{rel_path}::{name}", name, "struct", rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "use_declaration":
+            # use mymod::myfunc;  ->  myfunc is imported from mymod.
+            # The path lives in a scoped_identifier whose identifiers are
+            # [mymod, myfunc]; first is the module, last is the name.
+            for c in node.children:
+                if c.type == "scoped_identifier":
+                    segs = [code[i.start_byte:i.end_byte] for i in c.children
+                             if i.type == "identifier"]
+                    if len(segs) >= 2:
+                        mod, fn = segs[0], segs[-1]
+                        local_names.add(fn)
+                        # Best-effort module file: mymod -> mymod.rs (or mymod/ dir)
+                        imported_names[fn] = f"{mod}.rs"
+                    elif len(segs) == 1:
+                        local_names.add(segs[0])
+                elif c.type == "use_tree":
+                    # use mymod::{a, b};  — recurse into the group
+                    for sub in c.children:
+                        if sub.type == "use_group" or sub.type == "use_item":
+                            for inner in sub.children:
+                                if inner.type == "identifier":
+                                    local_names.add(code[inner.start_byte:inner.end_byte])
         for child in node.children:
             collect(child)
 
@@ -426,7 +495,9 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             break
                 if callee and callee in local_names:
                     caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
-                    callee_id = f"{rel_path}::{callee}"
+                    callee_id = (f"{imported_names[callee]}::{callee}"
+                                 if callee in imported_names
+                                 else f"{rel_path}::{callee}")
                     if callee_id != caller_id:
                         edges.append((caller_id, callee_id, "calls"))
         for child in node.children:
@@ -759,6 +830,129 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
     return f"Files: {n_files}  Symbols: {n_syms}  Edges: {n_edges}  Kinds: {edge_kinds}"
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
+
+def export_graph(db_path: Optional[str] = None, fmt: str = "json") -> str:
+    """Export the symbol/edge graph to JSON or GraphML. Returns the output.
+
+    JSON:  {"files": [...], "symbols": [...], "edges": [...]}
+    GraphML: XML with a node per symbol and an edge per call/extends/import.
+    """
+    db_file = _find_db(db_path)
+    conn = connect(db_file)
+    cur = conn.cursor()
+
+    files = [{"path": r[0], "language": r[1], "size": r[2], "hash": r[3]}
+             for r in cur.execute("SELECT path, language, size, hash FROM files")]
+    symbols = [{"id": r[0], "name": r[1], "kind": r[2], "file": r[3],
+                "line_start": r[4], "line_end": r[5]}
+               for r in cur.execute(
+                   "SELECT id, name, kind, file, line_start, line_end FROM symbols")]
+    edges = [{"from": r[0], "to": r[1], "kind": r[2]}
+             for r in cur.execute("SELECT from_id, to_id, kind FROM edges")]
+    conn.close()
+
+    if fmt == "json":
+        return json.dumps({"files": files, "symbols": symbols, "edges": edges}, indent=2)
+
+    if fmt == "graphml":
+        # Minimal GraphML (no external deps). Nodes = symbols, edges = graph edges.
+        lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<graphml xmlns="http://graphml.graphdrawing.org/xmlns">',
+            '  <key id="kind" for="node" attr.name="kind" attr.type="string"/>',
+            '  <key id="file" for="node" attr.name="file" attr.type="string"/>',
+            '  <key id="ekind" for="edge" attr.name="kind" attr.type="string"/>',
+            '  <graph id="litecodegraph" edgedefault="directed">',
+            '    <nodeList>',
+        ]
+        for i, s in enumerate(symbols):
+            lines.append(
+                f'      <node id="n{i}">'
+                f'<data key="kind">{_xml_escape(s["kind"])}</data>'
+                f'<data key="file">{_xml_escape(s["file"])}</data></node>'
+            )
+        lines.append('    </nodeList>')
+        lines.append('    <edgeList>')
+        id_index = {s["id"]: i for i, s in enumerate(symbols)}
+        for e in edges:
+            src = id_index.get(e["from"])
+            dst = id_index.get(e["to"])
+            if src is None or dst is None:
+                continue
+            lines.append(
+                f'      <edge source="n{src}" target="n{dst}">'
+                f'<data key="ekind">{_xml_escape(e["kind"])}</data></edge>'
+            )
+        lines.append('    </edgeList>')
+        lines.append('  </graph>')
+        lines.append('</graphml>')
+        return "\n".join(lines)
+
+    return f"ERROR: unknown format '{fmt}' (use json or graphml)"
+
+
+def _xml_escape(s: str) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def watch_project(project_dir: str, db_path: Optional[str] = None,
+                 interval: float = 2.0, once: bool = False,
+                 quiet: bool = False) -> int:
+    """Polling file watcher: reindex incrementally when files change.
+
+    No external dependencies (no watchdog) — keeps the zero-infra promise.
+    Polls the project tree every `interval` seconds and re-runs an
+    incremental index when mtimes change. Returns the number of reindexes.
+    """
+    import time as _time
+    project_dir = os.path.abspath(project_dir)
+    db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
+
+    supported = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
+
+    def snapshot() -> dict:
+        snap = {}
+        for root, dirs, files in os.walk(project_dir):
+            dirs[:] = [d for d in dirs if not d.startswith(".")
+                      and d not in ("__pycache__", "node_modules", "venv", ".venv")]
+            for f in files:
+                if Path(f).suffix.lower() in supported:
+                    full = os.path.join(root, f)
+                    snap[os.path.relpath(full, project_dir)] = os.stat(full).st_mtime
+        return snap
+
+    # Initial index + baseline
+    index_project(project_dir, db_path, force=False)
+    baseline = snapshot()
+    if not quiet:
+        print(f"Watching {project_dir} → {db_path} (poll {interval}s, Ctrl-C to stop)")
+
+    reindexes = 0
+    try:
+        while True:
+            _time.sleep(interval)
+            current = snapshot()
+            changed = (
+                [p for p, m in current.items() if baseline.get(p) != m]
+                + [p for p in baseline if p not in current]
+            )
+            if changed:
+                result = index_project(project_dir, db_path, force=False)
+                reindexes += 1
+                if not quiet:
+                    note = f"reindexed after {len(changed)} file change(s)"
+                    if result.get("indexed"):
+                        note += f" ({result['indexed']} updated)"
+                    print(note)
+                baseline = current
+            if once:
+                break
+    except KeyboardInterrupt:
+        if not quiet:
+            print("\nStopped.")
+    return reindexes
+
 
 def main() -> None:
     if len(sys.argv) < 2:

@@ -23,6 +23,8 @@ from litecodegraph.core import (
     query_search,
     query_show,
     query_stats,
+    export_graph,
+    watch_project,
     _find_db,
 )
 
@@ -71,10 +73,41 @@ def main():
     p.add_argument("--db")
     p.add_argument("--json", action="store_true")
 
+    # watch
+    p = sub.add_parser("watch", help="Reindex incrementally when files change (polling)")
+    p.add_argument("project", help="Project directory to watch")
+    p.add_argument("--db", help="DB path (default: ~/.codegraph/<project>.db)")
+    p.add_argument("--interval", type=float, default=2.0, help="Poll interval seconds")
+    p.add_argument("--once", action="store_true", help="Check one cycle then exit")
+    p.add_argument("--quiet", action="store_true")
+
+    # export
+    p = sub.add_parser("export", help="Export graph to JSON or GraphML")
+    p.add_argument("--format", choices=["json", "graphml"], default="json")
+    p.add_argument("--db")
+    p.add_argument("--out", help="Write to file instead of stdout")
+
     args = parser.parse_args()
     if not args.command:
         parser.print_help()
         sys.exit(1)
+
+    # ── watch ──
+    if args.command == "watch":
+        watch_project(args.project, db_path=args.db,
+                      interval=args.interval, once=args.once, quiet=args.quiet)
+        return
+
+    # ── export ──
+    if args.command == "export":
+        data = export_graph(args.db, fmt=args.format)
+        if args.out:
+            with open(args.out, "w") as f:
+                f.write(data)
+            print(f"Wrote {args.out}")
+        else:
+            print(data)
+        return
 
     # ── index ──
     if args.command == "index":
