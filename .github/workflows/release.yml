@@ -52,10 +52,10 @@ jobs:
           fi
 
       - name: Upload to ${{ steps.target.outputs.human }}
-        uses: pypa/gh-action-pypi-publish@v8
-        with:
-          # test.pypi.org also accepts the same token; set a separate
-          # TEST_PYPI_API_TOKEN if you want isolated credentials.
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          repository_url: ${{ steps.target.outputs.index_url }}
-          skip_existing: true
+        run: |
+          twine upload \
+            --username __token__ \
+            --password "${{ secrets.PYPI_API_TOKEN }}" \
+            --repository-url "${{ steps.target.outputs.index_url }}" \
+            --skip-existing \
+            dist/*
