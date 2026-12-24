@@ -8,6 +8,37 @@ All notable changes to litecodegraph.
 - Release-pipeline verification: no functional change. Published via the
   GitHub Actions `release.yml` workflow to confirm the automated
   build-and-upload path (with the `PYPI_API_TOKEN` secret) works end-to-end.
+
+## 0.4.0 — 2026-12-24
+
+### Added
+- **Cycle-safe `query_blast`**: depth-bounded `WITH RECURSIVE` CTE with
+  `GROUP BY id`, `MIN(depth)`, and `LIMIT 500` to prevent ping-pong cycles
+  and avoid `SQLITE_MAX_VARIABLE_NUMBER` limit on wide fan-ins.
+- **External-content FTS5**: `symbols_fts` migrated to `content='symbols',
+  content_rowid='rowid'` with `AFTER INSERT/DELETE/UPDATE` triggers for truly
+  incremental indexing proportional to files changed (no full rebuild).
+- **MCP pagination**: `limit` (default 25) and `offset` (default 0) parameters
+  on `codegraph_search`, `codegraph_callers`, `codegraph_callees`,
+  `codegraph_outline`, and `codegraph_implementors`. Compact one-line output
+  with overflow marker format.
+- **`meta` schema version**: tracks `schema_version` for clean v0.3.x → v0.4.0
+  migration.
+
+### Changed
+- Refactored `query_*` functions to support `limit`/`offset` pagination.
+- Added `_conn_cache` in MCP to avoid reopening SQLite + re-running SCHEMA
+  per request.
+
+### Fixed
+- `connect()`: bare filename crash via `os.path.abspath()` + parent-dir guard.
+- `query_blast`: recursive CTE with cycle protection (`r.depth < ?`).
+- GraphML export: removed `<nodeList>`/`<edgeList>` wrappers.
+
+### Changed
+- Release-pipeline verification: no functional change. Published via the
+  GitHub Actions `release.yml` workflow to confirm the automated
+  build-and-upload path (with the `PYPI_API_TOKEN` secret) works end-to-end.
 ## 0.3.0 — 2026-12-24
 
 ### Added
