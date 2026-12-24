@@ -4,8 +4,10 @@
 #   PyPI (production):  push tag  v*        -> uploads to pypi.org
 #   TestPyPI (safe):    push tag  test*     -> uploads to test.pypi.org
 #
-# Required secret (add both):
-#   PyPI_API_TOKEN      — your PyPI API token (pypi.org -> your account -> Tokens)
+# Required secrets (Settings > Secrets and variables > Actions):
+#   PYPI_API_TOKEN      — pypi.org token  (pypi.org/manage/account/token/)
+#   TEST_PYPI_API_TOKEN — test.pypi.org token (test.pypi.org/account/token/)
+#     (TestPyPI has its own auth; a pypi.org token will NOT work there.)
 
 name: release
 
@@ -51,11 +53,29 @@ jobs:
             echo "human=PyPI" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Upload to ${{ steps.target.outputs.human }}
+      # Production PyPI (v* tags)
+      - name: Upload to PyPI
+        if: steps.target.outputs.human == 'PyPI'
         run: |
           # GitHub secrets can carry a trailing newline that breaks twine auth;
           # strip all trailing whitespace so the password is byte-exact.
           token="$(printf '%s' "${{ secrets.PYPI_API_TOKEN }}" | tr -d '\n\r')"
+          twine upload \
+            --username __token__ \
+            --password "$token" \
+            --repository-url "${{ steps.target.outputs.index_url }}" \
+            --skip-existing \
+            dist/*
+
+      # TestPyPI (test* tags) — needs its own token (separate index, separate auth)
+      - name: Upload to TestPyPI
+        if: steps.target.outputs.human == 'TestPyPI'
+        run: |
+          if [ -z "${{ secrets.TEST_PYPI_API_TOKEN }}" ]; then
+            echo "::error::TEST_PYPI_API_TOKEN secret is not set. Generate one at https://test.pypi.org/account/token/ and add it under Settings > Secrets."
+            exit 1
+          fi
+          token="$(printf '%s' "${{ secrets.TEST_PYPI_API_TOKEN }}" | tr -d '\n\r')"
           twine upload \
             --username __token__ \
             --password "$token" \
