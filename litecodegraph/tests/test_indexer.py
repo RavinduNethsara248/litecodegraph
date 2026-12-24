@@ -160,7 +160,7 @@ def test_go_cross_package_call():
     ).fetchall()}
     conn.close()
     os.unlink(db)
-    assert ("server.go::Serve", "demo/utils::Compute") in edges, f"edges: {edges}"
+    assert ("server.go::Handler::Serve", "demo/utils::Compute") in edges, f"edges: {edges}"
 
 
 def test_go_intra_file_method_call():
@@ -173,7 +173,7 @@ def test_go_intra_file_method_call():
     ).fetchall()}
     conn.close()
     os.unlink(db)
-    assert ("server.go::Start", "server.go::Serve") in edges
+    assert ("server.go::Start", "server.go::Handler::Serve") in edges
 
 
 def test_rust_use_import_call():
@@ -210,7 +210,7 @@ def test_export_graphml(db):
     out = export_graph(db_path, fmt="graphml")
     assert out.startswith("<?xml")
     assert "<graphml" in out
-    assert "<edgeList>" in out
+    assert "<edge " in out
 
 
 def test_watch_once_detects_change():

@@ -99,7 +99,10 @@ def default_db_path(project_dir: str) -> str:
 
 def connect(db_path: str) -> sqlite3.Connection:
     db_path = os.path.expanduser(db_path)
-    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    db_path = os.path.abspath(db_path)
+    parent = os.path.dirname(db_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.executescript(SCHEMA)
     return conn
@@ -155,20 +158,33 @@ def load_import_map(path: Optional[str]) -> dict:
 
 # ── Language extractors ─────────────────────────────────────────────────────────
 
+def node_text(src: bytes, node: Any) -> str:
+    """Extract a node's text from UTF-8 bytes using tree-sitter byte offsets.
+
+    tree-sitter reports UTF-8 *byte* offsets; slicing a decoded `str` with
+    them is only correct for pure-ASCII source.  Slicing the original bytes
+    (and decoding with replace) is correct for any UTF-8 file, so this is
+    the single place every extractor reads node text from.
+    """
+    return src[node.start_byte:node.end_byte].decode("utf-8", "replace")
+
+
 def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     parser = get_parser(".py")
     if not parser:
         return [], []
-    tree = parser.parse(code.encode("utf-8"))
+    src = code.encode("utf-8")
+    tree = parser.parse(src)
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
     imported_names: dict[str, str] = {}
-    class_parents: dict[str, str] = {}  # class_name -> parent_class_name
+    class_parents: dict[str, list[str]] = {}  # class_name -> [parent_class_names]
 
     def collect(node: Any) -> None:
+        nonlocal src
         if node.type in ("function_definition", "class_definition"):
-            m = re.search(r"(?:def|class)\s+(\w+)", code[node.start_byte:node.end_byte])
+            m = re.search(r"(?:def|class)\s+(\w+)", node_text(src, node))
             if m:
                 name = m.group(1)
                 local_names.add(name)
@@ -179,11 +195,11 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 if node.type == "class_definition":
                     for child in node.children:
                         if child.type == "argument_list":
-                            text = code[child.start_byte:child.end_byte]
+                            text = node_text(src, child)
                             for parent in re.findall(r"(\w+)", text):
                                 if parent not in ("object", "str", "int", "float", "list", "dict", "set", "tuple", "bool"):
-                                    class_parents[name] = parent
-                                    break
+                                    # Support multiple inheritance: store all parents
+                                    class_parents.setdefault(name, []).append(parent)
         elif node.type == "import_from_statement":
             module = None
             imported = []
@@ -195,7 +211,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     seen_import_kw = True
                     continue
                 elif child.type == "dotted_name":
-                    text = code[child.start_byte:child.end_byte]
+                    text = node_text(src, child)
                     if not seen_import_kw:
                         module = text
                     else:
@@ -214,7 +230,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         elif node.type == "import_statement":
             for child in node.children:
                 if child.type in ("dotted_name", "identifier"):
-                    full_mod = code[child.start_byte:child.end_byte]
+                    full_mod = node_text(src, child)
                     mod = full_mod.split(".")[0]
                     local_names.add(mod)
                     # Bind the top-level package name to its __init__ path
@@ -225,23 +241,22 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     collect(tree.root_node)
 
     def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+        nonlocal src
         if node.type in ("function_definition", "class_definition"):
-            m = re.search(r"(?:def|class)\s+(\w+)", code[node.start_byte:node.end_byte])
+            m = re.search(r"(?:def|class)\s+(\w+)", node_text(src, node))
             if m:
                 enclosing = m.group(1)
         if node.type == "call":
             func_node = node.child_by_field_name("function")
             if func_node and func_node.type in ("identifier", "attribute"):
                 if func_node.type == "identifier":
-                    callee = code[func_node.start_byte:func_node.end_byte]
+                    callee = node_text(src, func_node)
                 else:
-                    # Attribute call: obj.method()
-                    for c in func_node.children:
-                        if c.type == "identifier" and c.start_byte > func_node.start_byte:
-                            callee = code[c.start_byte:c.end_byte]
-                            break
-                    else:
-                        callee = None
+                    # Attribute call: obj.method() -> extract the method name
+                    # (the last identifier/attribute, not the object).
+                    idents = [node_text(src, c) for c in func_node.children
+                              if c.type in ("identifier", "attribute")]
+                    callee = idents[-1] if idents else None
                 if callee and callee in local_names:
                     caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
                     callee_id = (f"{imported_names[callee]}::{callee}"
@@ -254,8 +269,10 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     find_calls(tree.root_node)
 
     # Class hierarchy edges
-    for child_name, parent_name in class_parents.items():
-        edges.append((f"{rel_path}::{child_name}", f"{rel_path}::{parent_name}", "extends"))
+    for child_name, parent_names in class_parents.items():
+        for parent_name in parent_names:
+            parent_file = imported_names.get(parent_name, rel_path)
+            edges.append((f"{rel_path}::{child_name}", f"{parent_file}::{parent_name}", "extends"))
 
     symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
@@ -266,36 +283,45 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     parser = get_parser(ext)
     if not parser:
         return [], []
-    tree = parser.parse(code.encode("utf-8"))
+    src = code.encode("utf-8")
+    tree = parser.parse(src)
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
     imported_names: dict[str, str] = {}
 
     def collect(node: Any) -> None:
+        nonlocal src
         if node.type in ("function_declaration", "class_declaration"):
             name_node = node.child_by_field_name("name")
             if name_node:
-                name = code[name_node.start_byte:name_node.end_byte]
+                name = node_text(src, name_node)
                 local_names.add(name)
                 kind = "function" if node.type == "function_declaration" else "class"
                 symbols.append((f"{rel_path}::{name}", name, kind, rel_path,
+                                node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "method_definition":
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                name = node_text(src, name_node)
+                local_names.add(name)
+                symbols.append((f"{rel_path}::{name}", name, "method", rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "variable_declarator":
             name_node = node.child_by_field_name("name")
             val_node = node.child_by_field_name("value")
             if name_node and val_node and val_node.type in ("arrow_function", "function_expression"):
-                name = code[name_node.start_byte:name_node.end_byte]
+                name = node_text(src, name_node)
                 local_names.add(name)
                 symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "import_statement":
             src_node = node.child_by_field_name("source")
             if src_node:
-                src = code[src_node.start_byte:src_node.end_byte].strip("\"'")
+                import_src = node_text(src, src_node).strip("\"'")
                 file_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
-                if src.startswith("."):
-                    parts = ((file_dir + "/" + src) if file_dir else src).split("/")
+                if import_src.startswith("."):
+                    parts = ((file_dir + "/" + import_src) if file_dir else import_src).split("/")
                     resolved = []
                     for p in parts:
                         if p == "..":
@@ -305,7 +331,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             resolved.append(p)
                     target_file = "/".join(resolved)
                 else:
-                    target_file = f"src/{src}"
+                    # Bare specifier (react, lodash, @org/pkg): treat as external
+                    # unless import_map explicitly remaps it. Don't create phantom
+                    # src/{pkg}.ts files for third-party modules.
+                    target_file = import_src
                 if not any(target_file.endswith(e) for e in (".js", ".ts", ".tsx")):
                     target_file += ext
 
@@ -315,7 +344,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             if sub.type == "import_specifier":
                                 for subsub in sub.children:
                                     if subsub.type == "identifier":
-                                        name = code[subsub.start_byte:subsub.end_byte]
+                                        name = node_text(src, subsub)
                                         local_names.add(name)
                                         imported_names[name] = target_file
                                         break
@@ -324,7 +353,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             find_names(sub)
                         for sub in n.children:
                             if sub.type == "identifier":
-                                name = code[sub.start_byte:sub.end_byte]
+                                name = node_text(src, sub)
                                 local_names.add(name)
                                 imported_names[name] = target_file
                 for child in node.children:
@@ -335,22 +364,25 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     collect(tree.root_node)
 
     def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+        nonlocal src
         if node.type in ("function_declaration", "method_definition"):
             name_node = node.child_by_field_name("name")
             if name_node:
-                enclosing = code[name_node.start_byte:name_node.end_byte]
+                enclosing = node_text(src, name_node)
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             if func_node and func_node.type in ("identifier", "member_expression", "member_expression_chain"):
                 if func_node.type == "identifier":
-                    callee = code[func_node.start_byte:func_node.end_byte]
+                    callee = node_text(src, func_node)
                 else:
-                    # member_expression: obj.method
+                    # member_expression: obj.method (or obj.property_identifier)
+                    # The method/property name is a property_identifier (or the
+                    # last identifier in the chain), not the object name.
                     children = list(func_node.children)
                     callee = None
                     for c in reversed(children):
-                        if c.type == "identifier":
-                            callee = code[c.start_byte:c.end_byte]
+                        if c.type in ("property_identifier", "identifier"):
+                            callee = node_text(src, c)
                             break
                 if callee and callee in local_names:
                     caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
@@ -370,26 +402,56 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     parser = get_parser(".go")
     if not parser:
         return [], []
-    tree = parser.parse(code.encode("utf-8"))
+    src = code.encode("utf-8")
+    tree = parser.parse(src)
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
     imported_names: dict[str, str] = {}
+    method_owners: dict[str, list[str]] = {}
 
     def collect(node: Any) -> None:
+        nonlocal src
         if node.type in ("function_declaration", "method_declaration"):
             name_node = node.child_by_field_name("name")
             if name_node:
-                name = code[name_node.start_byte:name_node.end_byte]
-                local_names.add(name)
-                symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
-                                node.start_point[0] + 1, node.end_point[0] + 1))
+                name = node_text(src, name_node)
+                # Qualify method names with the receiver type: Type::method
+                if node.type == "method_declaration":
+                    recv_node = node.child_by_field_name("receiver")
+                    recv_type = "recv"
+                    if recv_node:
+                        # Extract the type name from the receiver (handles pointer/value).
+                        # The receiver is a parameter_list; the type is inside a
+                        # parameter_declaration, possibly wrapped in pointer_type.
+                        for c in recv_node.children:
+                            if c.type == "parameter_declaration":
+                                for cc in c.children:
+                                    if cc.type == "pointer_type":
+                                        for ccc in cc.children:
+                                            if ccc.type == "type_identifier":
+                                                recv_type = node_text(src, ccc)
+                                                break
+                                    elif cc.type == "type_identifier":
+                                        recv_type = node_text(src, cc)
+                                        break
+                            if recv_type != "recv":
+                                break
+                    full_name = f"{recv_type}::{name}"
+                    local_names.add(name)  # allow simple name calls
+                    method_owners.setdefault(name, []).append(recv_type)
+                    symbols.append((f"{rel_path}::{full_name}", name, "method", rel_path,
+                                    node.start_point[0] + 1, node.end_point[0] + 1))
+                else:
+                    local_names.add(name)
+                    symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
+                                    node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "type_declaration":
             for child in node.children:
                 if child.type == "type_spec":
                     name_node = child.child_by_field_name("name")
                     if name_node:
-                        name = code[name_node.start_byte:name_node.end_byte]
+                        name = node_text(src, name_node)
                         local_names.add(name)
                         symbols.append((f"{rel_path}::{name}", name, "type", rel_path,
                                         node.start_point[0] + 1, node.end_point[0] + 1))
@@ -402,13 +464,13 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         name_node = c.child_by_field_name("name")
                         if not path_node:
                             continue
-                        import_path = code[path_node.start_byte:path_node.end_byte].strip('"')
+                        import_path = node_text(src, path_node).strip('"')
                         # Named import: import foo "path" -> alias foo; else last segment
                         if name_node:
-                            alias = code[name_node.start_byte:name_node.end_byte].strip("_")
+                            alias = node_text(src, name_node)
                         else:
                             alias = import_path.split("/")[-1]
-                        if alias in ("_",):
+                        if alias == "_":
                             continue
                         local_names.add(alias)
                         # Point the alias at the full import path so cross-package
@@ -423,10 +485,31 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     collect(tree.root_node)
 
     def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+        nonlocal src
         if node.type in ("function_declaration", "method_declaration"):
             name_node = node.child_by_field_name("name")
             if name_node:
-                enclosing = code[name_node.start_byte:name_node.end_byte]
+                m_name = node_text(src, name_node)
+                if node.type == "method_declaration":
+                    recv_node = node.child_by_field_name("receiver")
+                    recv_type = "recv"
+                    if recv_node:
+                        for c in recv_node.children:
+                            if c.type == "parameter_declaration":
+                                for cc in c.children:
+                                    if cc.type == "pointer_type":
+                                        for ccc in cc.children:
+                                            if ccc.type == "type_identifier":
+                                                recv_type = node_text(src, ccc)
+                                                break
+                                    elif cc.type == "type_identifier":
+                                        recv_type = node_text(src, cc)
+                                        break
+                            if recv_type != "recv":
+                                break
+                    enclosing = f"{recv_type}::{m_name}"
+                else:
+                    enclosing = m_name
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             if not func_node:
@@ -434,36 +517,29 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     if child.type in ("identifier", "selector_expression"):
                         func_node = child
                         break
-            if func_node is None:
-                for child in node.children:
-                    if child.type in ("identifier", "selector_expression"):
-                        func_node = child
-                        break
             if func_node:
                 if func_node.type == "identifier":
-                    callee = code[func_node.start_byte:func_node.end_byte]
+                    callee = node_text(src, func_node)
                     if callee in local_names:
                         caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
                         callee_id = f"{rel_path}::{callee}"
                         if callee_id != caller_id:
                             edges.append((caller_id, callee_id, "calls"))
                 elif func_node.type == "selector_expression":
-                    # pkg.Func() — the pkg is the first identifier, the function
-                    # is a field_identifier (or plain identifier). Resolve the
-                    # package alias to its import path; also catch method calls
-                    # on local structs (h.Serve()).
-                    idents = [code[c.start_byte:c.end_byte] for c in func_node.children
+                    idents = [node_text(src, c) for c in func_node.children
                               if c.type in ("identifier", "package_identifier",
                                             "type_identifier", "field_identifier")]
                     if len(idents) >= 2:
                         pkg_alias, fn = idents[0], idents[-1]
                         caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
                         if pkg_alias in imported_names:
-                            # cross-package call
                             edges.append((caller_id, f"{imported_names[pkg_alias]}::{fn}", "calls"))
                         elif fn in local_names:
-                            # method call on a local type (h.Serve where Serve is local)
-                            edges.append((caller_id, f"{rel_path}::{fn}", "calls"))
+                            owners = method_owners.get(fn, [])
+                            if len(owners) == 1:
+                                edges.append((caller_id, f"{rel_path}::{owners[0]}::{fn}", "calls"))
+                            else:
+                                edges.append((caller_id, f"{rel_path}::{fn}", "calls"))
         for child in node.children:
             find_calls(child, enclosing)
 
@@ -476,25 +552,86 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     parser = get_parser(".rs")
     if not parser:
         return [], []
-    tree = parser.parse(code.encode("utf-8"))
+    src = code.encode("utf-8")
+    tree = parser.parse(src)
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
     imported_names: dict[str, str] = {}
 
     def collect(node: Any) -> None:
-        if node.type in ("function_item", "impl_item"):
+        nonlocal src
+        if node.type == "function_item":
             name_node = node.child_by_field_name("name")
             if name_node:
-                name = code[name_node.start_byte:name_node.end_byte]
+                name = node_text(src, name_node)
                 local_names.add(name)
-                kind = "function" if node.type == "function_item" else "impl"
+                symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
+                                node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "impl_item":
+            # impl Trait for Type { ... }
+            type_node = node.child_by_field_name("type")
+            trait_node = node.child_by_field_name("trait")
+            if type_node:
+                type_name = node_text(src, type_node).split("<")[0].strip()
+                if trait_node:
+                    trait_name = node_text(src, trait_node).split("<")[0].strip()
+                    # Edge: type implements trait
+                    edges.append((f"{rel_path}::{type_name}", f"{rel_path}::{trait_name}", "implements"))
+                # Index methods in the impl block
+            for child in node.children:
+                if child.type == "declaration_list":
+                    for sub in child.children:
+                        if sub.type == "function_item":
+                            # Qualify method names with the type: Type::method
+                            m_name_node = sub.child_by_field_name("name")
+                            if m_name_node and type_node:
+                                m_name = node_text(src, m_name_node)
+                                full_m_name = f"{type_name}::{m_name}"
+                                local_names.add(m_name) # allow simple name calls
+                                symbols.append((f"{rel_path}::{full_m_name}", m_name, "method", rel_path,
+                                                sub.start_point[0] + 1, sub.end_point[0] + 1))
+        elif node.type in ("trait_item", "enum_item", "type_item", "struct_item"):
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                name = node_text(src, name_node)
+                local_names.add(name)
+                kind = node.type.replace("_item", "")
                 symbols.append((f"{rel_path}::{name}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "macro_definition":
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                name = node_text(src, name_node)
+                local_names.add(name)
+                symbols.append((f"{rel_path}::{name}", name, "macro", rel_path,
+                                node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "use_declaration":
+            # use a::b::c;  ->  c is imported from a::b
+            for c in node.children:
+                if c.type == "scoped_identifier":
+                    segs = [node_text(src, i) for i in c.children if i.type == "identifier"]
+                    if len(segs) >= 2:
+                        mod, fn = "::".join(segs[:-1]), segs[-1]
+                        local_names.add(fn)
+                        imported_names[fn] = f"{mod}.rs"
+                elif c.type == "identifier":
+                    # use foo;  ->  foo is imported from crate root
+                    name = node_text(src, c)
+                    local_names.add(name)
+                    imported_names[name] = f"{name}.rs"
+        elif node.type == "macro_invocation":
+            # macro!(...)  ->  record as a call to the macro
+            name_node = node.child_by_field_name("macro")
+            if name_node:
+                macro_name = node_text(src, name_node)
+                if macro_name in local_names:
+                    # We'll handle this in find_calls or just add to local names
+                    pass
         elif node.type == "struct_item":
             name_node = node.child_by_field_name("name")
             if name_node:
-                name = code[name_node.start_byte:name_node.end_byte]
+                name = node_text(src, name_node)
                 local_names.add(name)
                 symbols.append((f"{rel_path}::{name}", name, "struct", rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
@@ -504,7 +641,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             # [mymod, myfunc]; first is the module, last is the name.
             for c in node.children:
                 if c.type == "scoped_identifier":
-                    segs = [code[i.start_byte:i.end_byte] for i in c.children
+                    segs = [node_text(src, i) for i in c.children
                              if i.type == "identifier"]
                     if len(segs) >= 2:
                         mod, fn = segs[0], segs[-1]
@@ -519,29 +656,33 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         if sub.type == "use_group" or sub.type == "use_item":
                             for inner in sub.children:
                                 if inner.type == "identifier":
-                                    local_names.add(code[inner.start_byte:inner.end_byte])
+                                    local_names.add(node_text(src, inner))
         for child in node.children:
             collect(child)
 
     collect(tree.root_node)
 
     def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+        nonlocal src
         if node.type == "function_item":
             name_node = node.child_by_field_name("name")
             if name_node:
-                enclosing = code[name_node.start_byte:name_node.end_byte]
+                enclosing = node_text(src, name_node)
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
-            if func_node and func_node.type in ("identifier", "field_expression", "method_expression"):
+            if func_node and func_node.type in ("identifier", "field_expression", "scoped_identifier"):
                 if func_node.type == "identifier":
-                    callee = code[func_node.start_byte:func_node.end_byte]
+                    callee = node_text(src, func_node)
+                elif func_node.type == "field_expression":
+                    # obj.method()
+                    p_node = func_node.child_by_field_name("field")
+                    callee = node_text(src, p_node) if p_node else None
+                elif func_node.type == "scoped_identifier":
+                    # mod::func() or Type::method()
+                    p_node = func_node.child_by_field_name("name")
+                    callee = node_text(src, p_node) if p_node else None
                 else:
-                    children = list(func_node.children)
                     callee = None
-                    for c in reversed(children):
-                        if c.type in ("identifier", "type_identifier"):
-                            callee = code[c.start_byte:c.end_byte]
-                            break
                 if callee and callee in local_names:
                     caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
                     callee_id = (f"{imported_names[callee]}::{callee}"
@@ -633,11 +774,33 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     all_files: list[tuple[str, str, float, int, str]] = []
 
     t0 = time.time()
+    # Identify files to re-index (changed or new)
+
+    # Prune deleted files
+    current_rel_paths = {os.path.relpath(f, project_dir) for f in py_files}
+    deleted_paths = set(existing.keys()) - current_rel_paths
+    if deleted_paths:
+        for dp in deleted_paths:
+            cur.execute("DELETE FROM files WHERE path = ?", (dp,))
+            cur.execute("DELETE FROM symbols WHERE file = ?", (dp,))
+            cur.execute("DELETE FROM edges WHERE from_id LIKE ? || '::%'", (dp,))
+    to_reindex = []
     for full in py_files:
         rel = os.path.relpath(full, project_dir)
         st = os.stat(full)
         if rel in existing and not force and abs(st.st_mtime - existing[rel]) < 0.01:
             continue
+        to_reindex.append((full, rel, st))
+
+    # Purge old data for files being re-indexed
+    if to_reindex and not force:
+        rel_paths = [r[1] for r in to_reindex]
+        # Purge symbols
+        cur.executemany("DELETE FROM symbols WHERE file = ?", [(p,) for p in rel_paths])
+        # Purge edges from these files
+        cur.executemany("DELETE FROM edges WHERE from_id LIKE ? || '::%'", [(p,) for p in rel_paths])
+
+    for full, rel, st in to_reindex:
         try:
             code = open(full, "r", errors="replace").read()
         except OSError:
@@ -849,21 +1012,16 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> 
         if os.path.exists(first_path):
             project_root = os.getcwd()
         else:
-            # Search common locations for the file, including known project subdirectories
-            for base in [os.getcwd(), os.path.expanduser("~"), "/Users/ravindu_nethsarara"]:
+            # Search common locations for the file
+            for base in [os.getcwd(), os.path.expanduser("~")]:
                 test_path = os.path.join(base, first_path)
                 if os.path.exists(test_path):
                     project_root = base
                     break
-                # Check under headroom subdirectory (most likely for this repo)
-                test_path_hr = os.path.join(base, "headroom", first_path)
-                if os.path.exists(test_path_hr):
-                    project_root = os.path.join(base, "headroom")
-                    break
             # If still not found, try to match by first directory component
             if project_root == os.getcwd() and first_path:
                 first_part = first_path.split('/')[0]
-                for base in [os.getcwd(), os.path.expanduser("~"), "/Users/ravindu_nethsarara"]:
+                for base in [os.getcwd(), os.path.expanduser("~")]:
                     test_base = os.path.join(base, first_part)
                     if os.path.isdir(test_base):
                         project_root = base
@@ -949,16 +1107,14 @@ def export_graph(db_path: Optional[str] = None, fmt: str = "json") -> str:
             '  <key id="file" for="node" attr.name="file" attr.type="string"/>',
             '  <key id="ekind" for="edge" attr.name="kind" attr.type="string"/>',
             '  <graph id="litecodegraph" edgedefault="directed">',
-            '    <nodeList>',
         ]
+        id_index = {s['id']: i for i, s in enumerate(symbols)}
         for i, s in enumerate(symbols):
             lines.append(
-                f'      <node id="n{i}">'
+                f'    <node id="n{i}">'
                 f'<data key="kind">{_xml_escape(s["kind"])}</data>'
                 f'<data key="file">{_xml_escape(s["file"])}</data></node>'
             )
-        lines.append('    </nodeList>')
-        lines.append('    <edgeList>')
         id_index = {s["id"]: i for i, s in enumerate(symbols)}
         for e in edges:
             src = id_index.get(e["from"])
@@ -966,10 +1122,9 @@ def export_graph(db_path: Optional[str] = None, fmt: str = "json") -> str:
             if src is None or dst is None:
                 continue
             lines.append(
-                f'      <edge source="n{src}" target="n{dst}">'
+                f'    <edge source="n{src}" target="n{dst}">'
                 f'<data key="ekind">{_xml_escape(e["kind"])}</data></edge>'
             )
-        lines.append('    </edgeList>')
         lines.append('  </graph>')
         lines.append('</graphml>')
         return "\n".join(lines)
@@ -1119,103 +1274,3 @@ def diff_indexes(before_db: Optional[str] = None, after_db: Optional[str] = None
         for f, d in top:
             lines.append(f"  {f}: +{d['added']} -{d['removed']}")
     return "\n".join(lines)
-
-
-def main() -> None:
-    if len(sys.argv) < 2:
-        print(__doc__)
-        return
-
-    cmd = sys.argv[1]
-    args = sys.argv[2:]
-
-    def get_flag(flags: list[str]) -> Optional[str]:
-        for i, a in enumerate(flags):
-            if a.startswith("--db="):
-                return a[5:]
-            if a == "--db" and i + 1 < len(flags):
-                return flags[i + 1]
-        return None
-
-    def has_json(flags: list[str]) -> bool:
-        return "--json" in flags
-
-    if cmd == "index":
-        if not args:
-            print("Usage: codegraph index <project_dir> [--db <path>] [--force]")
-            sys.exit(1)
-        project_dir = args[0]
-        db_path = get_flag(args)
-        force = "--force" in args
-        result = index_project(project_dir, db_path, force=force)
-        if has_json(args):
-            print(json.dumps(result, indent=2))
-        else:
-            print(f"Indexed {result['indexed']} files ({result['skipped']} skipped), {result['elapsed_s']}s")
-            print(f"Symbols: {result['symbols']}  Edges: {result['edges']}")
-            print(f"DB: {result['db']}")
-
-    else:
-        db_path = get_flag(args)
-        as_json = has_json(args)
-        conn = _open(db_path)
-        pos_args = [a for a in args if not a.startswith("--") and a != "--db" and a != "--force"
-                     and not any(a == v for k,v in [(f"--db=",None)] if False)]
-        # Filter out flags more carefully
-        filtered: list[str] = []
-        skip_next = False
-        for a in args:
-            if skip_next:
-                skip_next = False
-                continue
-            if a == "--db":
-                skip_next = True
-            elif a.startswith("--db=") or a == "--json" or a == "--force":
-                continue
-            elif a.startswith("--hops"):
-                continue
-            else:
-                filtered.append(a)
-        pos_args = filtered
-
-        if cmd == "callers":
-            if not pos_args:
-                print("Usage: codegraph callers <symbol> [--db <path>] [--json]")
-                sys.exit(1)
-            print(query_callers(conn, pos_args[0], as_json))
-
-        elif cmd == "blast":
-            if not pos_args:
-                print("Usage: codegraph blast <target> [--hops N] [--db <path>] [--json]")
-                sys.exit(1)
-            hops = 2
-            if "--hops" in args:
-                idx = args.index("--hops")
-                if idx + 1 < len(args):
-                    hops = int(args[idx + 1])
-            print(query_blast(conn, pos_args[0], hops, as_json))
-
-        elif cmd == "search":
-            if not pos_args:
-                print("Usage: codegraph search <query> [--db <path>] [--json]")
-                sys.exit(1)
-            print(query_search(conn, pos_args[0], as_json))
-
-        elif cmd == "show":
-            if not pos_args:
-                print("Usage: codegraph show <symbol> [--db <path>] [--json]")
-                sys.exit(1)
-            print(query_show(conn, pos_args[0], as_json))
-
-        elif cmd == "stats":
-            print(query_stats(conn, as_json))
-
-        else:
-            print(f"Unknown command: {cmd}")
-            print(__doc__)
-            sys.exit(1)
-        conn.close()
-
-
-if __name__ == "__main__":
-    main()
