@@ -223,3 +223,23 @@ def test_watch_once_detects_change():
     conn.close()
     assert "alpha" in names
     shutil.rmtree(proj)
+
+
+# ── re-export following ────────────────────────────────────────────────────────
+RE_EXPORT_FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "demo_reexport")
+
+
+def test_reexport_following():
+    """A call via a re-exporting module should be redirected to the defining module."""
+    db = tempfile.mktemp(suffix=".db")
+    result = index_project(RE_EXPORT_FIXTURES, db, force=True)
+    conn = connect(db)
+    # The edges from app.use() to Widget/build were first aimed at exports.py
+    # (the re-exporter); re-export following should point them at core.py.
+    core_edges = conn.execute(
+        "SELECT COUNT(*) FROM edges WHERE to_id LIKE 'core.py::%'"
+    ).fetchone()[0]
+    conn.close()
+    os.unlink(db)
+    assert core_edges >= 2, f"expected >=2 edges redirected to core.py, got {core_edges}"
+    assert result.get("reexports_followed", 0) >= 2

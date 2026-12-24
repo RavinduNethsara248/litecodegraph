@@ -108,6 +108,10 @@ def connect(db_path: str) -> sqlite3.Connection:
 Symbol = tuple[str, str, str, str, int, int]
 Edge   = tuple[str, str, str]
 
+# Per-file re-export table, populated during extraction and consulted by the
+# re-export resolution pass.  Shape: {rel_path: {local_name: source_module_path}}
+_REEXPORTS: dict[str, dict[str, str]] = {}
+
 # ── Language extractors ─────────────────────────────────────────────────────────
 
 def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
@@ -159,9 +163,13 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 # A dotted module already encodes its full path from the import
                 # root: lib.utils -> lib/utils.py. No hardcoded src/ prefix.
                 target_file = module.replace(".", "/") + ".py"
+                reexports = _REEXPORTS.setdefault(rel_path, {})
                 for name in imported:
                     local_names.add(name)
                     imported_names[name] = target_file
+                    # Record that this file re-exports `name` from target_file,
+                    # so an unresolved edge pointing here can be followed one hop.
+                    reexports[name] = target_file
         elif node.type == "import_statement":
             for child in node.children:
                 if child.type in ("dotted_name", "identifier"):
@@ -522,6 +530,35 @@ def extract_symbols_and_edges(code: str, file_path: str, rel_path: str, lang: st
 
 # ── Indexing ────────────────────────────────────────────────────────────────────
 
+def resolve_reexport_edges(symbols_set: set, edges: list) -> int:
+    """Follow re-export chains one hop for unresolved call/extends targets.
+
+    If an edge points at `file::name` that is not a defined symbol but `file`
+    re-exports `name` (imported from another module), redirect the edge to
+    the re-export source. Returns the number of edges redirected.
+    Single hop only, and only applied when the redirected target exists —
+    otherwise the edge is left untouched.
+    """
+    redirected = 0
+    for i, edge in enumerate(edges):
+        frm, to, kind = edge
+        if kind not in ("calls", "extends"):
+            continue
+        if "::" not in to:
+            continue
+        to_file, to_name = to.rsplit("::", 1)
+        if to in symbols_set:
+            continue  # already resolves directly
+        src = _REEXPORTS.get(to_file, {}).get(to_name)
+        if not src:
+            continue
+        new_target = f"{src}::{to_name}"
+        if new_target in symbols_set:
+            edges[i] = (frm, new_target, kind)
+            redirected += 1
+    return redirected
+
+
 def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False) -> dict[str, Any]:
     project_dir = os.path.abspath(project_dir)
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
@@ -547,6 +584,8 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
             if Path(f).suffix.lower() in supported_exts:
                 py_files.append(os.path.join(root, f))
 
+    global _REEXPORTS
+    _REEXPORTS = {}
     all_symbols: list[Symbol] = []
     all_edges: list[Edge] = []
     all_files: list[tuple[str, str, float, int, str]] = []
@@ -567,6 +606,10 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         all_symbols.extend(symbols)
         all_edges.extend(edges)
         all_files.append((rel, lang, st.st_mtime, st.st_size, file_hash))
+
+    # Resolve re-export chains for targets that don't resolve directly
+    symbols_set = {s[0] for s in all_symbols}
+    reexports_followed = resolve_reexport_edges(symbols_set, all_edges)
 
     # Batch inserts
     cur.executemany(
@@ -593,6 +636,7 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         "skipped": len(py_files) - len(all_files),
         "symbols": len(all_symbols),
         "edges": len(all_edges),
+        "reexports_followed": reexports_followed,
         "elapsed_s": round(elapsed, 2),
         "db": db_path,
     }
