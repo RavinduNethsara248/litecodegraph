@@ -56,9 +56,13 @@ jobs:
           # GitHub secrets can carry a trailing newline that breaks twine auth;
           # strip all trailing whitespace so the password is byte-exact.
           token="$(printf '%s' "${{ secrets.PYPI_API_TOKEN }}" | tr -d '\n\r')"
+          # Diagnostics (length + prefix only, never the secret value):
+          echo "stored token length: ${#token}"
+          echo "token prefix: ${token:0:8}"
           twine upload \
             --username __token__ \
             --password "$token" \
             --repository-url "${{ steps.target.outputs.index_url }}" \
             --skip-existing \
+            --verbose \
             dist/*
