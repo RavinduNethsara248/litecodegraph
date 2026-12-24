@@ -1,0 +1,61 @@
+# Build + publish on tag push. No local credentials required — secrets live in
+# the repo's Settings > Secrets and variables > Actions.
+#
+#   PyPI (production):  push tag  v*        -> uploads to pypi.org
+#   TestPyPI (safe):    push tag  test*     -> uploads to test.pypi.org
+#
+# Required secret (add both):
+#   PyPI_API_TOKEN      — your PyPI API token (pypi.org -> your account -> Tokens)
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'test*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build + twine
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine
+
+      - name: Build sdist + wheel
+        run: python -m build
+
+      - name: Check metadata
+        run: twine check dist/*
+
+      - name: Decide target (TestPyPI vs PyPI)
+        id: target
+        run: |
+          if [[ "$GITHUB_REF_NAME" == test* ]]; then
+            echo "index_url=https://test.pypi.org/legacy/" >> "$GITHUB_OUTPUT"
+            echo "human=TestPyPI" >> "$GITHUB_OUTPUT"
+          else
+            echo "index_url=https://upload.pypi.org/legacy/" >> "$GITHUB_OUTPUT"
+            echo "human=PyPI" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload to ${{ steps.target.outputs.human }}
+        uses: pypa/gh-action-pypi-publish@v8
+        with:
+          # test.pypi.org also accepts the same token; set a separate
+          # TEST_PYPI_API_TOKEN if you want isolated credentials.
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          repository_url: ${{ steps.target.outputs.index_url }}
+          skip_existing: true

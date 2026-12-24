@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install tree-sitter grammars + deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install tree-sitter tree-sitter-python tree-sitter-javascript \
+                      tree-sitter-typescript tree-sitter-go tree-sitter-rust pytest
+      - name: Run tests
+        run: python -m pytest litecodegraph/tests/ -q
+      - name: Install package (smoke)
+        run: |
+          pip install .
+          python -m litecodegraph --help > /dev/null
+          echo "CLI importable + entry point ok"
