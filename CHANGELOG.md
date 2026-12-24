@@ -2,6 +2,26 @@
 
 All notable changes to litecodegraph.
 
+## 0.3.0 — 2026-12-24
+
+### Added
+- **`import_map` config** — `.litecodegraph.json` (auto-detected at the project
+  root) or `--import-map <file>` remaps import prefixes to filesystem roots.
+  Fixes package-root mismatches where the import name differs from the on-disk
+  layout (monorepos, `src/` trees, `crates/` layouts).
+- **Re-export chain following** — single-hop deterministic pass
+  (`resolve_reexport_edges`) redirects unresolved call/extends targets through
+  per-file re-export tables, so `from x.server import Y` (where `server`
+  re-exports `Y` from elsewhere) resolves to the defining module.
+  `index_project()` now reports a `reexports_followed` count.
+- **`codegraph diff <before.db> <after.db>`** — compare two indexes: new/
+  removed symbols and edges plus a per-file call-graph impact summary. Text and
+  `--json` output. For PR review: "what did this change do to the call graph?"
+
+### Notes
+- Re-export following is intentionally single-hop; depth >1 chains, wildcard
+  `import *` re-exports, and relative-import re-export targets are deferred.
+
 ## 0.2.0 — 2026-12-23
 
 ### Fixed
