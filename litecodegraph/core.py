@@ -1,0 +1,860 @@
+#!/usr/bin/env python3
+"""
+litecodegraph — Local SQLite code-graph indexer and query tool for AI agents.
+
+Usage:
+  python -m codegraph index <project_dir> [--db <path>] [--force] [--json]
+  python -m codegraph callers <symbol> [--db <path>] [--json]
+  python -m codegraph blast <target> [--hops N] [--db <path>] [--json]
+  python -m codegraph search <query> [--db <path>] [--json]
+  python -m codegraph show <symbol> [--db <path>] [--json]
+  python -m codegraph stats [--db <path>] [--json]
+"""
+from __future__ import annotations
+
+import sys
+import os
+import json
+import sqlite3
+import hashlib
+import time
+import re
+from pathlib import Path
+from typing import Any, Optional
+
+# ── Tree-sitter ─────────────────────────────────────────────────────────────────
+import tree_sitter
+import tree_sitter_python
+import tree_sitter_javascript
+import tree_sitter_typescript
+import tree_sitter_go
+import tree_sitter_rust
+
+# ── Language registry ───────────────────────────────────────────────────────────
+def _make_langs() -> dict[str, tree_sitter.Language]:
+    langs: dict[str, tree_sitter.Language] = {
+        ".py":  tree_sitter.Language(tree_sitter_python.language()),
+        ".js":  tree_sitter.Language(tree_sitter_javascript.language()),
+        ".go":  tree_sitter.Language(tree_sitter_go.language()),
+        ".rs":  tree_sitter.Language(tree_sitter_rust.language()),
+    }
+    try:
+        langs[".ts"]   = tree_sitter.Language(tree_sitter_typescript.language_typescript())
+        langs[".tsx"]  = tree_sitter.Language(tree_sitter_typescript.language_tsx())
+    except Exception:
+        pass
+    return langs
+
+LANGUAGES: dict[str, tree_sitter.Language] = _make_langs()
+
+EXT_MAP: dict[str, str] = {
+    "python": ".py", "javascript": ".js", "typescript": ".ts",
+    "go": ".go", "rust": ".rs",
+}
+
+def get_parser(ext: str) -> Optional[tree_sitter.Parser]:
+    lang = LANGUAGES.get(ext)
+    return tree_sitter.Parser(lang) if lang else None
+
+def detect_language(filename: str) -> Optional[str]:
+    ext = Path(filename).suffix.lower()
+    lang_map = {
+        ".py": "python", ".js": "javascript", ".ts": "typescript",
+        ".tsx": "typescript", ".go": "go", ".rs": "rust",
+    }
+    return lang_map.get(ext)
+
+# ── DB schema (with FTS5) ──────────────────────────────────────────────────────
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+    path       TEXT PRIMARY KEY,
+    language   TEXT,
+    mtime      REAL,
+    size       INTEGER,
+    hash       TEXT
+);
+CREATE TABLE IF NOT EXISTS symbols (
+    id        TEXT PRIMARY KEY,
+    name      TEXT,
+    kind      TEXT,
+    file      TEXT,
+    line_start INTEGER,
+    line_end   INTEGER
+);
+CREATE TABLE IF NOT EXISTS edges (
+    from_id  TEXT,
+    to_id    TEXT,
+    kind     TEXT,
+    PRIMARY KEY (from_id, to_id, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_edges_to   ON edges(to_id);
+CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_id);
+CREATE INDEX IF NOT EXISTS idx_sym_name   ON symbols(name);
+CREATE INDEX IF NOT EXISTS idx_sym_file   ON symbols(file);
+CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(name, file, kind);
+"""
+
+def default_db_path(project_dir: str) -> str:
+    return os.path.expanduser(f"~/.codegraph/{Path(project_dir).resolve().name}.db")
+
+def connect(db_path: str) -> sqlite3.Connection:
+    db_path = os.path.expanduser(db_path)
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.executescript(SCHEMA)
+    return conn
+
+# ── Symbol / Edge data types (tuples) ──────────────────────────────────────────
+Symbol = tuple[str, str, str, str, int, int]
+Edge   = tuple[str, str, str]
+
+# ── Language extractors ─────────────────────────────────────────────────────────
+
+def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
+    parser = get_parser(".py")
+    if not parser:
+        return [], []
+    tree = parser.parse(code.encode("utf-8"))
+    symbols: list[Symbol] = []
+    edges: list[Edge] = []
+    local_names: set[str] = set()
+    imported_names: dict[str, str] = {}
+    class_parents: dict[str, str] = {}  # class_name -> parent_class_name
+
+    def collect(node: Any) -> None:
+        if node.type in ("function_definition", "class_definition"):
+            m = re.search(r"(?:def|class)\s+(\w+)", code[node.start_byte:node.end_byte])
+            if m:
+                name = m.group(1)
+                local_names.add(name)
+                kind = "function" if node.type == "function_definition" else "class"
+                symbols.append((f"{rel_path}::{name}", name, kind, rel_path,
+                                node.start_point[0] + 1, node.end_point[0] + 1))
+                # Track class inheritance
+                if node.type == "class_definition":
+                    for child in node.children:
+                        if child.type == "argument_list":
+                            text = code[child.start_byte:child.end_byte]
+                            for parent in re.findall(r"(\w+)", text):
+                                if parent not in ("object", "str", "int", "float", "list", "dict", "set", "tuple", "bool"):
+                                    class_parents[name] = parent
+                                    break
+        elif node.type == "import_from_statement":
+            module = None
+            imported = []
+            seen_import_kw = False
+            for child in node.children:
+                if child.type == "from":
+                    continue
+                elif child.type == "import":
+                    seen_import_kw = True
+                    continue
+                elif child.type == "dotted_name":
+                    text = code[child.start_byte:child.end_byte]
+                    if not seen_import_kw:
+                        module = text
+                    else:
+                        imported.append(text)
+            if module:
+                target_file = f"src/{module}.py"
+                for name in imported:
+                    local_names.add(name)
+                    imported_names[name] = target_file
+        elif node.type == "import_statement":
+            for child in node.children:
+                if child.type in ("dotted_name", "identifier"):
+                    mod = code[child.start_byte:child.end_byte].split(".")[0]
+                    local_names.add(mod)
+                    imported_names[mod] = f"src/{mod}.py"
+        for child in node.children:
+            collect(child)
+
+    collect(tree.root_node)
+
+    def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+        if node.type in ("function_definition", "class_definition"):
+            m = re.search(r"(?:def|class)\s+(\w+)", code[node.start_byte:node.end_byte])
+            if m:
+                enclosing = m.group(1)
+        if node.type == "call":
+            func_node = node.child_by_field_name("function")
+            if func_node and func_node.type in ("identifier", "attribute"):
+                if func_node.type == "identifier":
+                    callee = code[func_node.start_byte:func_node.end_byte]
+                else:
+                    # Attribute call: obj.method()
+                    for c in func_node.children:
+                        if c.type == "identifier" and c.start_byte > func_node.start_byte:
+                            callee = code[c.start_byte:c.end_byte]
+                            break
+                    else:
+                        callee = None
+                if callee and callee in local_names:
+                    caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                    callee_id = (f"{imported_names[callee]}::{callee}"
+                                 if callee in imported_names
+                                 else f"{rel_path}::{callee}")
+                    edges.append((caller_id, callee_id, "calls"))
+        for child in node.children:
+            find_calls(child, enclosing)
+
+    find_calls(tree.root_node)
+
+    # Class hierarchy edges
+    for child_name, parent_name in class_parents.items():
+        edges.append((f"{rel_path}::{child_name}", f"{rel_path}::{parent_name}", "extends"))
+
+    symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
+    return symbols, edges
+
+
+def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], list[Edge]]:
+    ext = ".ts" if lang == "typescript" else ".js"
+    parser = get_parser(ext)
+    if not parser:
+        return [], []
+    tree = parser.parse(code.encode("utf-8"))
+    symbols: list[Symbol] = []
+    edges: list[Edge] = []
+    local_names: set[str] = set()
+    imported_names: dict[str, str] = {}
+
+    def collect(node: Any) -> None:
+        if node.type in ("function_declaration", "class_declaration"):
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                name = code[name_node.start_byte:name_node.end_byte]
+                local_names.add(name)
+                kind = "function" if node.type == "function_declaration" else "class"
+                symbols.append((f"{rel_path}::{name}", name, kind, rel_path,
+                                node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "variable_declarator":
+            name_node = node.child_by_field_name("name")
+            val_node = node.child_by_field_name("value")
+            if name_node and val_node and val_node.type in ("arrow_function", "function_expression"):
+                name = code[name_node.start_byte:name_node.end_byte]
+                local_names.add(name)
+                symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
+                                node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "import_statement":
+            src_node = node.child_by_field_name("source")
+            if src_node:
+                src = code[src_node.start_byte:src_node.end_byte].strip("\"'")
+                file_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+                if src.startswith("."):
+                    parts = ((file_dir + "/" + src) if file_dir else src).split("/")
+                    resolved = []
+                    for p in parts:
+                        if p == "..":
+                            if resolved:
+                                resolved.pop()
+                        elif p not in (".", ""):
+                            resolved.append(p)
+                    target_file = "/".join(resolved)
+                else:
+                    target_file = f"src/{src}"
+                if not any(target_file.endswith(e) for e in (".js", ".ts", ".tsx")):
+                    target_file += ext
+
+                def find_names(n: Any) -> None:
+                    if n.type == "named_imports":
+                        for sub in n.children:
+                            if sub.type == "import_specifier":
+                                for subsub in sub.children:
+                                    if subsub.type == "identifier":
+                                        name = code[subsub.start_byte:subsub.end_byte]
+                                        local_names.add(name)
+                                        imported_names[name] = target_file
+                                        break
+                    elif n.type == "import_clause":
+                        for sub in n.children:
+                            find_names(sub)
+                        for sub in n.children:
+                            if sub.type == "identifier":
+                                name = code[sub.start_byte:sub.end_byte]
+                                local_names.add(name)
+                                imported_names[name] = target_file
+                for child in node.children:
+                    find_names(child)
+        for child in node.children:
+            collect(child)
+
+    collect(tree.root_node)
+
+    def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+        if node.type in ("function_declaration", "method_definition"):
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                enclosing = code[name_node.start_byte:name_node.end_byte]
+        if node.type == "call_expression":
+            func_node = node.child_by_field_name("function")
+            if func_node and func_node.type in ("identifier", "member_expression", "member_expression_chain"):
+                if func_node.type == "identifier":
+                    callee = code[func_node.start_byte:func_node.end_byte]
+                else:
+                    # member_expression: obj.method
+                    children = list(func_node.children)
+                    callee = None
+                    for c in reversed(children):
+                        if c.type == "identifier":
+                            callee = code[c.start_byte:c.end_byte]
+                            break
+                if callee and callee in local_names:
+                    caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                    callee_id = (f"{imported_names[callee]}::{callee}"
+                                 if callee in imported_names
+                                 else f"{rel_path}::{callee}")
+                    edges.append((caller_id, callee_id, "calls"))
+        for child in node.children:
+            find_calls(child, enclosing)
+
+    find_calls(tree.root_node)
+    symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
+    return symbols, edges
+
+
+def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
+    parser = get_parser(".go")
+    if not parser:
+        return [], []
+    tree = parser.parse(code.encode("utf-8"))
+    symbols: list[Symbol] = []
+    edges: list[Edge] = []
+    local_names: set[str] = set()
+    imported_names: dict[str, str] = {}
+
+    def collect(node: Any) -> None:
+        if node.type in ("function_declaration", "method_declaration"):
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                name = code[name_node.start_byte:name_node.end_byte]
+                local_names.add(name)
+                symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
+                                node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "type_declaration":
+            for child in node.children:
+                if child.type == "type_spec":
+                    name_node = child.child_by_field_name("name")
+                    if name_node:
+                        name = code[name_node.start_byte:name_node.end_byte]
+                        local_names.add(name)
+                        symbols.append((f"{rel_path}::{name}", name, "type", rel_path,
+                                        node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "import_declaration":
+            for child in node.children:
+                if child.type in ("import_spec", "import_spec_list"):
+                    text = code[child.start_byte:child.end_byte]
+                    m = re.findall(r'"([^"]+)"', text)
+                    if m:
+                        pkg = m[-1].split("/")[-1]
+                        local_names.add(pkg)
+                        imported_names[pkg] = pkg
+        for child in node.children:
+            collect(child)
+
+    collect(tree.root_node)
+
+    def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+        if node.type in ("function_declaration", "method_declaration"):
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                enclosing = code[name_node.start_byte:name_node.end_byte]
+        if node.type in ("call_expression", "expression_list"):
+            for child in node.children:
+                if child.type in ("identifier", "selector_expression"):
+                    name = code[child.start_byte:child.end_byte]
+                    if name in local_names and name not in ("fmt", "os", "errors", "context"):
+                        caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                        callee_id = (f"{imported_names[name]}::{name}"
+                                     if name in imported_names
+                                     else f"{rel_path}::{name}")
+                        if callee_id != caller_id:
+                            edges.append((caller_id, callee_id, "calls"))
+        for child in node.children:
+            find_calls(child, enclosing)
+
+    find_calls(tree.root_node)
+    symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
+    return symbols, edges
+
+
+def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
+    parser = get_parser(".rs")
+    if not parser:
+        return [], []
+    tree = parser.parse(code.encode("utf-8"))
+    symbols: list[Symbol] = []
+    edges: list[Edge] = []
+    local_names: set[str] = set()
+
+    def collect(node: Any) -> None:
+        if node.type in ("function_item", "impl_item"):
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                name = code[name_node.start_byte:name_node.end_byte]
+                local_names.add(name)
+                symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
+                                node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "struct_item":
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                name = code[name_node.start_byte:name_node.end_byte]
+                local_names.add(name)
+                symbols.append((f"{rel_path}::{name}", name, "struct", rel_path,
+                                node.start_point[0] + 1, node.end_point[0] + 1))
+        for child in node.children:
+            collect(child)
+
+    collect(tree.root_node)
+
+    def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+        if node.type == "function_item":
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                enclosing = code[name_node.start_byte:name_node.end_byte]
+        if node.type == "call_expression":
+            func_node = node.child_by_field_name("function")
+            if func_node and func_node.type in ("identifier", "field_expression", "method_expression"):
+                if func_node.type == "identifier":
+                    callee = code[func_node.start_byte:func_node.end_byte]
+                else:
+                    children = list(func_node.children)
+                    callee = None
+                    for c in reversed(children):
+                        if c.type in ("identifier", "type_identifier"):
+                            callee = code[c.start_byte:c.end_byte]
+                            break
+                if callee and callee in local_names:
+                    caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                    callee_id = f"{rel_path}::{callee}"
+                    if callee_id != caller_id:
+                        edges.append((caller_id, callee_id, "calls"))
+        for child in node.children:
+            find_calls(child, enclosing)
+
+    find_calls(tree.root_node)
+    symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
+    return symbols, edges
+
+
+def extract_symbols_and_edges(code: str, file_path: str, rel_path: str, lang: str = "python") -> tuple[list[Symbol], list[Edge]]:
+    if lang == "python":
+        return extract_python(code, rel_path)
+    elif lang in ("javascript", "typescript"):
+        return extract_js_ts(code, rel_path, lang)
+    elif lang == "go":
+        return extract_go(code, rel_path)
+    elif lang == "rust":
+        return extract_rust(code, rel_path)
+    else:
+        return ([], [])
+
+# ── Indexing ────────────────────────────────────────────────────────────────────
+
+def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False) -> dict[str, Any]:
+    project_dir = os.path.abspath(project_dir)
+    db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
+    conn = connect(db_path)
+    cur = conn.cursor()
+
+    if force:
+        cur.execute("DELETE FROM edges")
+        cur.execute("DELETE FROM symbols")
+        cur.execute("DELETE FROM files")
+        cur.execute("DELETE FROM symbols_fts")
+        conn.commit()
+        existing: dict[str, float] = {}
+    else:
+        cur.execute("SELECT path, mtime FROM files")
+        existing = {r[0]: r[1] for r in cur.fetchall()}
+
+    supported_exts = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
+    py_files: list[str] = []
+    for root, dirs, files in os.walk(project_dir):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv")]
+        for f in files:
+            if Path(f).suffix.lower() in supported_exts:
+                py_files.append(os.path.join(root, f))
+
+    all_symbols: list[Symbol] = []
+    all_edges: list[Edge] = []
+    all_files: list[tuple[str, str, float, int, str]] = []
+
+    t0 = time.time()
+    for full in py_files:
+        rel = os.path.relpath(full, project_dir)
+        st = os.stat(full)
+        if rel in existing and not force and abs(st.st_mtime - existing[rel]) < 0.01:
+            continue
+        try:
+            code = open(full, "r", errors="replace").read()
+        except OSError:
+            continue
+        file_hash = hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()
+        lang = detect_language(full) or "unknown"
+        symbols, edges = extract_symbols_and_edges(code, full, rel, lang)
+        all_symbols.extend(symbols)
+        all_edges.extend(edges)
+        all_files.append((rel, lang, st.st_mtime, st.st_size, file_hash))
+
+    # Batch inserts
+    cur.executemany(
+        "INSERT OR REPLACE INTO files (path, language, mtime, size, hash) VALUES (?,?,?,?,?)",
+        all_files,
+    )
+    cur.executemany(
+        "INSERT OR REPLACE INTO symbols (id, name, kind, file, line_start, line_end) VALUES (?,?,?,?,?,?)",
+        all_symbols,
+    )
+    cur.executemany(
+        "INSERT OR REPLACE INTO edges (from_id, to_id, kind) VALUES (?,?,?)",
+        all_edges,
+    )
+    # Update FTS index
+    cur.execute("DELETE FROM symbols_fts")
+    cur.execute("INSERT INTO symbols_fts(rowid, name, file, kind) SELECT rowid, name, file, kind FROM symbols")
+    conn.commit()
+    conn.close()
+
+    elapsed = time.time() - t0
+    return {
+        "indexed": len(all_files),
+        "skipped": len(py_files) - len(all_files),
+        "symbols": len(all_symbols),
+        "edges": len(all_edges),
+        "elapsed_s": round(elapsed, 2),
+        "db": db_path,
+    }
+
+# ── Query helpers ──────────────────────────────────────────────────────────────
+
+def _find_db(db_path: Optional[str] = None) -> str:
+    if db_path:
+        return os.path.expanduser(db_path)
+    cg_dir = os.path.expanduser("~/.codegraph")
+    dbs = [f for f in os.listdir(cg_dir) if f.endswith(".db")] if os.path.isdir(cg_dir) else []
+    if not dbs:
+        raise FileNotFoundError("No codegraph databases found. Run `codegraph index <project>` first.")
+    dbs.sort(key=lambda f: os.path.getmtime(os.path.join(cg_dir, f)), reverse=True)
+    return os.path.join(cg_dir, dbs[0])
+
+
+def _open(db_path: Optional[str] = None) -> sqlite3.Connection:
+    return connect(_find_db(db_path))
+
+
+def _fmt_caller(src_id: str) -> str:
+    parts = src_id.rsplit("::", 1)
+    if len(parts) > 1 and parts[1] != "file":
+        return f"{parts[1]} in {parts[0]}"
+    return f"(module level) in {parts[0] if len(parts) > 1 else src_id}"
+
+
+def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = None) -> str:
+    """Read source lines for a symbol from the file."""
+    cur = db_conn.cursor()
+    cur.execute("SELECT file, line_start, line_end FROM symbols WHERE id=?", (sym_id,))
+    row = cur.fetchone()
+    if not row:
+        return ""
+    file_path, ls, le = row
+    # Resolve file path relative to project root
+    if project_root and not os.path.isabs(file_path):
+        full_path = os.path.join(project_root, file_path)
+    else:
+        full_path = file_path
+    try:
+        with open(full_path, "r") as f:
+            lines = f.readlines()
+        return "".join(lines[ls-1:le])
+    except (FileNotFoundError, IndexError) as e:
+        return ""
+
+# ── Query functions ────────────────────────────────────────────────────────────
+
+def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) -> str:
+    cur = conn.cursor()
+    # Use FTS5 when the index is populated; fall back to LIKE for short/odd queries
+    results = []
+    try:
+        cur.execute("""
+            SELECT s.kind, s.name, s.file, s.line_start, s.line_end
+            FROM symbols_fts f
+            JOIN symbols s ON s.rowid = f.rowid
+            WHERE f.name MATCH ? AND s.kind != 'file'
+            ORDER BY s.kind, s.name LIMIT 30
+        """, (query,))
+        results = cur.fetchall()
+    except sqlite3.OperationalError:
+        results = []
+    if not results:
+        cur.execute("""
+            SELECT kind, name, file, line_start, line_end FROM symbols
+            WHERE name LIKE ? AND kind != 'file'
+            ORDER BY kind, name LIMIT 30
+        """, (f"%{query}%",))
+        results = cur.fetchall()
+    if as_json:
+        return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4]} for r in results])
+    if not results:
+        return f"No symbols matching '{query}'."
+    lines = [f"Symbols matching '{query}':"]
+    for r in results:
+        lines.append(f"  {r[0]:8s}  {r[1]:25s}  {r[2]}:{r[3]}")
+    return "\n".join(lines)
+
+
+def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> str:
+    cur = conn.cursor()
+    cur.execute("SELECT id, file, line_start FROM symbols WHERE name=? AND kind != 'file'", (symbol,))
+    matches = cur.fetchall()
+    if not matches:
+        return json.dumps({"error": f"No symbol '{symbol}' found."}) if as_json else f"No symbol '{symbol}' found."
+    out: dict[str, Any] = {"symbol": symbol, "callers": []}
+    text_lines = []
+    for sym in matches:
+        sym_id, file, ls = sym
+        cur.execute("""
+            SELECT e.from_id FROM edges e
+            WHERE e.to_id = ? AND e.kind = 'calls'
+        """, (sym_id,))
+        callers = [_fmt_caller(r[0]) for r in cur.fetchall()]
+        out["callers"].append({"id": sym_id, "file": file, "line_start": ls, "callers": callers})
+        text_lines.append(f"{sym_id} ({file}:{ls})")
+        if callers:
+            text_lines.append("  Called by:")
+            for c in callers:
+                text_lines.append(f"    - {c}")
+        else:
+            text_lines.append("  No callers found.")
+        text_lines.append("")
+    if as_json:
+        return json.dumps(out, indent=2)
+    return "\n".join(text_lines).strip()
+
+
+def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: bool = False) -> str:
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM symbols WHERE name=? LIMIT 1", (target,))
+    row = cur.fetchone()
+    target_id = row[0] if row else f"{target}::file"
+
+    out: dict[str, Any] = {"target": target_id, "hops": {}}
+    text_lines = [f"Blast radius for: {target_id}"]
+    current_ids = {target_id}
+    for hop in range(1, hops + 1):
+        placeholders = ",".join(["?"] * len(current_ids))
+        cur.execute(f"""
+            SELECT DISTINCT e.from_id FROM edges e
+            WHERE e.to_id IN ({placeholders}) AND e.kind = 'calls'
+        """, list(current_ids))
+        callers = [r[0] for r in cur.fetchall()]
+        out["hops"][str(hop)] = [c.rsplit("::",1)[-1] if "::" in c else c for c in callers]
+        text_lines.append(f"  {hop}-hop ({len(callers)}):")
+        for cid in callers:
+            text_lines.append(f"    - {_fmt_caller(cid)}")
+        if not callers:
+            text_lines.append(f"  {hop}-hop: (none)")
+            break
+        current_ids = set(callers)
+    if as_json:
+        return json.dumps(out, indent=2)
+    return "\n".join(text_lines)
+
+
+def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> str:
+    cur = conn.cursor()
+    cur.execute("SELECT id, name, kind, file, line_start, line_end FROM symbols WHERE name=? AND kind != 'file' LIMIT 1", (symbol,))
+    row = cur.fetchone()
+    if not row:
+        return json.dumps({"error": f"No symbol '{symbol}' found."}) if as_json else f"No symbol '{symbol}' found."
+    sym_id, name, kind, file, ls, le = row
+
+    # Callers
+    cur.execute("SELECT e.from_id FROM edges e WHERE e.to_id=? AND e.kind='calls'", (sym_id,))
+    callers = [_fmt_caller(r[0]) for r in cur.fetchall()]
+
+    # Callees
+    cur.execute("SELECT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='calls'", (sym_id,))
+    callees = [_fmt_caller(r[0]) for r in cur.fetchall()]
+
+    # Inheritance
+    cur.execute("SELECT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='extends'", (sym_id,))
+    extends = [r[0].rsplit("::",1)[-1] for r in cur.fetchall()]
+
+    # Get project root from DB files - use the first file's actual location
+    cur.execute("SELECT path FROM files LIMIT 1")
+    first_file = cur.fetchone()
+    project_root = os.getcwd()
+    if first_file:
+        first_path = first_file[0]
+        # Check if the file exists at relative path from cwd
+        if os.path.exists(first_path):
+            project_root = os.getcwd()
+        else:
+            # Search common locations for the file, including known project subdirectories
+            for base in [os.getcwd(), os.path.expanduser("~"), "/Users/ravindu_nethsarara"]:
+                test_path = os.path.join(base, first_path)
+                if os.path.exists(test_path):
+                    project_root = base
+                    break
+                # Check under headroom subdirectory (most likely for this repo)
+                test_path_hr = os.path.join(base, "headroom", first_path)
+                if os.path.exists(test_path_hr):
+                    project_root = os.path.join(base, "headroom")
+                    break
+            # If still not found, try to match by first directory component
+            if project_root == os.getcwd() and first_path:
+                first_part = first_path.split('/')[0]
+                for base in [os.getcwd(), os.path.expanduser("~"), "/Users/ravindu_nethsarara"]:
+                    test_base = os.path.join(base, first_part)
+                    if os.path.isdir(test_base):
+                        project_root = base
+                        break
+    
+    source = _read_source(conn, sym_id, project_root)
+
+    out = {
+        "symbol": sym_id,
+        "kind": kind,
+        "file": file,
+        "lines": [ls, le],
+        "extends": extends,
+        "callers": callers,
+        "callees": callees,
+        "source": source,
+    }
+    if as_json:
+        return json.dumps(out, indent=2)
+    lines = [f"=== {name} ({file}:{ls}-{le}) ==="]
+    if extends:
+        lines.append(f"Extends: {', '.join(extends)}")
+    if callers:
+        lines.append(f"Called by ({len(callers)}):")
+        for c in callers[:10]:
+            lines.append(f"  - {c}")
+        if len(callers) > 10:
+            lines.append(f"  ... and {len(callers)-10} more")
+    if callees:
+        lines.append(f"Calls ({len(callees)}):")
+        for c in callees[:10]:
+            lines.append(f"  - {c}")
+        if len(callees) > 10:
+            lines.append(f"  ... and {len(callees)-10} more")
+    if source:
+        lines.append("\n--- Source ---")
+        lines.append(source.strip())
+    return "\n".join(lines)
+
+
+def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
+    cur = conn.cursor()
+    n_files = cur.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    n_syms  = cur.execute("SELECT COUNT(*) FROM symbols WHERE kind != 'file'").fetchone()[0]
+    n_edges = cur.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
+    edge_kinds = dict(cur.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind").fetchall())
+    out = {"files": n_files, "symbols": n_syms, "edges": n_edges, "edge_kinds": edge_kinds}
+    if as_json:
+        return json.dumps(out, indent=2)
+    return f"Files: {n_files}  Symbols: {n_syms}  Edges: {n_edges}  Kinds: {edge_kinds}"
+
+# ── CLI ────────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return
+
+    cmd = sys.argv[1]
+    args = sys.argv[2:]
+
+    def get_flag(flags: list[str]) -> Optional[str]:
+        for i, a in enumerate(flags):
+            if a.startswith("--db="):
+                return a[5:]
+            if a == "--db" and i + 1 < len(flags):
+                return flags[i + 1]
+        return None
+
+    def has_json(flags: list[str]) -> bool:
+        return "--json" in flags
+
+    if cmd == "index":
+        if not args:
+            print("Usage: codegraph index <project_dir> [--db <path>] [--force]")
+            sys.exit(1)
+        project_dir = args[0]
+        db_path = get_flag(args)
+        force = "--force" in args
+        result = index_project(project_dir, db_path, force=force)
+        if has_json(args):
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Indexed {result['indexed']} files ({result['skipped']} skipped), {result['elapsed_s']}s")
+            print(f"Symbols: {result['symbols']}  Edges: {result['edges']}")
+            print(f"DB: {result['db']}")
+
+    else:
+        db_path = get_flag(args)
+        as_json = has_json(args)
+        conn = _open(db_path)
+        pos_args = [a for a in args if not a.startswith("--") and a != "--db" and a != "--force"
+                     and not any(a == v for k,v in [(f"--db=",None)] if False)]
+        # Filter out flags more carefully
+        filtered: list[str] = []
+        skip_next = False
+        for a in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if a == "--db":
+                skip_next = True
+            elif a.startswith("--db=") or a == "--json" or a == "--force":
+                continue
+            elif a.startswith("--hops"):
+                continue
+            else:
+                filtered.append(a)
+        pos_args = filtered
+
+        if cmd == "callers":
+            if not pos_args:
+                print("Usage: codegraph callers <symbol> [--db <path>] [--json]")
+                sys.exit(1)
+            print(query_callers(conn, pos_args[0], as_json))
+
+        elif cmd == "blast":
+            if not pos_args:
+                print("Usage: codegraph blast <target> [--hops N] [--db <path>] [--json]")
+                sys.exit(1)
+            hops = 2
+            if "--hops" in args:
+                idx = args.index("--hops")
+                if idx + 1 < len(args):
+                    hops = int(args[idx + 1])
+            print(query_blast(conn, pos_args[0], hops, as_json))
+
+        elif cmd == "search":
+            if not pos_args:
+                print("Usage: codegraph search <query> [--db <path>] [--json]")
+                sys.exit(1)
+            print(query_search(conn, pos_args[0], as_json))
+
+        elif cmd == "show":
+            if not pos_args:
+                print("Usage: codegraph show <symbol> [--db <path>] [--json]")
+                sys.exit(1)
+            print(query_show(conn, pos_args[0], as_json))
+
+        elif cmd == "stats":
+            print(query_stats(conn, as_json))
+
+        else:
+            print(f"Unknown command: {cmd}")
+            print(__doc__)
+            sys.exit(1)
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()

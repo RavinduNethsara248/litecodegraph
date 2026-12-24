@@ -1,0 +1,133 @@
+# litecodegraph
+
+Local, zero-cloud code-graph indexer for AI agents.
+
+**Concept inspired by Google's SpannerCG (Dec 2026).**
+
+## What it does
+
+```
+$ codegraph index ~/my-project
+  ✓ 1,247 files | 18,902 symbols | 14,336 call edges | 0.8s
+
+$ codegraph blast format_tokens --hops 2
+  1-hop: run_pipeline, main
+  2-hop:  (none)
+
+$ codegraph show run_pipeline
+  === run_pipeline (src/main.py:4-9) ===
+  Called by: main
+  Calls: compress, format_tokens
+
+$ codegraph search compress --json
+  [{"kind": "function", "name": "compress", "file": "lib/utils.py", ...}]
+```
+
+Index your codebase with tree-sitter. Query symbols, call edges, and blast
+radius with SQLite. Expose the result to AI agents over MCP. No daemon, no
+cloud, no LLM in the indexer. Just a file on disk.
+
+## Why
+
+AI agents that navigate code by reading files one at a time waste tokens on
+discovery. `litecodegraph` pre-computes the answer:
+
+- **Who calls X?** — call-edge lookup in <10ms
+- **What breaks if I change Y?** — N-hop blast radius
+- **What symbols match Z?** — FTS5 full-text search
+- **Show me the code** — source snippet + callers + callees in one view
+
+The graph is deterministic: same source → same DB. No LLM, no embeddings,
+no probabilistic ranking.
+
+## Languages
+
+| Language | Status | Notes |
+|---|---|---|
+| Python | ✅ Full | functions, classes, methods, imports, attribute calls, class hierarchy |
+| JavaScript / TypeScript | ✅ Full | functions, classes, imports, require, extends |
+| Go | 🟡 Stub | symbols only, no call edges yet |
+| Rust | 🟡 Stub | symbols only, no call edges yet |
+
+## Install
+
+```bash
+pip install litecodegraph
+# or from source
+git clone https://github.com/RavinduNethsara248/litecodegraph
+pip install -e .
+```
+
+Requires: Python 3.9+, `tree-sitter` and language grammars (auto-installed).
+
+## CLI
+
+```bash
+codegraph index <dir> [--db PATH] [--force] [--json]
+codegraph callers <symbol> [--db PATH] [--json]
+codegraph blast <target> [--hops N] [--db PATH] [--json]
+codegraph search <query> [--db PATH] [--json]
+codegraph show <symbol> [--db PATH] [--json]
+codegraph stats [--db PATH] [--json]
+```
+
+Default DB path: `~/.codegraph/<project_name>.db`
+
+## MCP server
+
+```bash
+python -m litecodegraph.mcp
+```
+
+Five tools: `codegraph_index`, `codegraph_search`, `codegraph_callers`,
+`codegraph_blast`, `codegraph_stats`.
+
+### Freehand config
+
+```json
+{
+  "mcp_servers": {
+    "codegraph": {
+      "command": ["python", "-m", "litecodegraph.mcp"]
+    }
+  }
+}
+```
+
+## Performance
+
+| Project | Files | Symbols | Edges | Index time |
+|---|---|---|---|---|
+| headroom (2.2K files) | 2,228 | 28,837 | 22,253 | ~10s |
+| small demo (5 files) | 5 | 29 | 8 | <0.1s |
+
+Incremental indexing: re-running `index` on unchanged files skips them
+(mtime check). Use `--force` to clear and rebuild.
+
+## Architecture
+
+```
+litecodegraph/
+  __init__.py      # version
+  __main__.py      # python -m litecodegraph
+  cli.py           # argparse CLI entry point
+  core.py          # DB schema, indexer, all query functions (860 lines)
+  mcp.py           # stdio JSON-RPC MCP server (5 tools)
+  languages/       # language extractor modules (v0.1.0: stubs)
+  tests/
+    fixtures/demo/ # 5-file Python+JS test fixture
+    test_indexer.py
+```
+
+## Design decisions
+
+- **SQLite over Spanner** — local file, zero cost, no GCP lock-in
+- **tree-sitter** — deterministic parsing, no LLM in the indexer
+- **FTS5** — full-text symbol search without an external search engine
+- **Batch inserts** (`executemany`) — 10s for 2,200 files
+- **N-hop blast** — configurable depth, not just 2 hops
+- **`show` command** — source + callers + callees in one view
+
+## License
+
+MIT

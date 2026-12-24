@@ -1,0 +1,27 @@
+[project]
+name = "litecodegraph"
+version = "0.1.0"
+description = "Local, zero-cloud code-graph indexer for AI agents. tree-sitter + SQLite + FTS5."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Ravindu Nethsara", email = "ravindu.nethsarara@gmail.com"}]
+keywords = ["code-graph", "tree-sitter", "sqlite", "mcp", "ai-agents", "python"]
+requires-python = ">=3.9"
+dependencies = [
+    "tree-sitter>=0.23.0",
+    "tree-sitter-python>=0.23.0",
+    "tree-sitter-javascript>=0.23.0",
+    "tree-sitter-typescript>=0.23.0",
+    "tree-sitter-go>=0.23.0",
+    "tree-sitter-rust>=0.23.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+codegraph = "litecodegraph.cli:main"
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
