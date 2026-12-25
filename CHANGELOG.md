@@ -2,6 +2,22 @@
 
 All notable changes to litecodegraph.
 
+## Unreleased
+
+### Fixed
+- **Qualified symbol identity** (audit finding 3): Python/JS/TS method IDs
+  are now `file::Container.name` (nested classes included), so same-named
+  methods in different classes no longer merge into one symbol with merged
+  callers. Rust `impl` methods are indexed once, qualified as
+  `file::Type::method`, instead of twice (qualified + unqualified); Go
+  already qualified by receiver type. `show`/`blast` no longer take
+  `LIMIT 1` on an ambiguous bare name — they report all candidates
+  (qualified ID, file, line); `callers` reports the ambiguity and keeps
+  callers separate per candidate. Bare names still work when unambiguous;
+  qualified names and full IDs are accepted everywhere. Call sites with an
+  undeterminable receiver and an ambiguous method name get no fabricated
+  edge. Re-index existing databases with `--force` to pick up qualified IDs.
+
 ## 0.4.0 — 2026-12-24
 
 ### Fixed

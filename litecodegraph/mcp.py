@@ -70,14 +70,17 @@ TOOLS = [
     ),
     _tool_schema(
         "codegraph_callers",
-        "Find all symbols that call the given symbol.",
-        {"symbol": {"type": "string", "description": "Symbol name (e.g. 'format_tokens')", "required": True},
+        "Find all symbols that call the given symbol. Accepts a bare name, "
+        "a qualified name ('Class.method'), or a full ID ('file.py::Class.method'); "
+        "an ambiguous bare name reports all candidates with callers per candidate.",
+        {"symbol": {"type": "string", "description": "Symbol name, qualified name, or full ID", "required": True},
          "db": {"type": "string"}},
     ),
     _tool_schema(
         "codegraph_blast",
-        "N-hop blast radius: which symbols are affected by changes to a symbol.",
-        {"target": {"type": "string", "description": "Symbol or file path", "required": True},
+        "N-hop blast radius: which symbols are affected by changes to a symbol. "
+        "An ambiguous bare name reports candidates instead of picking one.",
+        {"target": {"type": "string", "description": "Symbol (bare, qualified, or full ID) or file path", "required": True},
          "hops": {"type": "integer", "description": "Max hops (default 2)"},
          "db": {"type": "string"}},
     ),

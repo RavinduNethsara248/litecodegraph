@@ -47,14 +47,14 @@ def main():
     p.add_argument("--json", action="store_true")
 
     # callers
-    p = sub.add_parser("callers", help="Who calls a symbol?")
-    p.add_argument("symbol")
+    p = sub.add_parser("callers", help="Who calls a symbol? (bare, Class.method, or file::Class.method)")
+    p.add_argument("symbol", help="Bare name, qualified name, or full symbol ID")
     p.add_argument("--db")
     p.add_argument("--json", action="store_true")
 
     # blast
-    p = sub.add_parser("blast", help="N-hop blast radius")
-    p.add_argument("target")
+    p = sub.add_parser("blast", help="N-hop blast radius (ambiguous names report candidates)")
+    p.add_argument("target", help="Bare name, qualified name, full symbol ID, or file path")
     p.add_argument("--hops", type=int, default=2, help="Max hops (default 2)")
     p.add_argument("--db")
     p.add_argument("--json", action="store_true")
@@ -66,8 +66,8 @@ def main():
     p.add_argument("--json", action="store_true")
 
     # show
-    p = sub.add_parser("show", help="Show symbol: source + callers + callees")
-    p.add_argument("symbol")
+    p = sub.add_parser("show", help="Show symbol: source + callers + callees (ambiguous names report candidates)")
+    p.add_argument("symbol", help="Bare name, qualified name, or full symbol ID")
     p.add_argument("--db")
     p.add_argument("--json", action="store_true")
 
