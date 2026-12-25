@@ -26,8 +26,7 @@ All notable changes to litecodegraph. Format follows
 - **PyPI metadata**: classifiers, project URLs, and keywords — and this
   release carries the new README (hero, demo, honest Partial table) to PyPI,
   replacing the stale README on the 0.5.0 page.
-- **Repo hygiene**: Dependabot (pip + Actions, weekly, grouped), CI Python
-  matrix 3.9/3.11/3.13 behind the required `test` check, `.editorconfig`,
+- **Repo hygiene**: Dependabot (pip + Actions, weekly, grouped), `.editorconfig`,
   `.gitattributes`, release-notes categories, issue-template contact links.
 
 ## 0.5.0 — 2026-12-25
