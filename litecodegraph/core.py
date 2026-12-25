@@ -263,17 +263,33 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # `import pkg.mod as m` resolve mod.run/mod.A.run into that file
     # without embedding the module name in the qualified symbol name.
     imported_modules: dict[str, str] = {}
-    # qualified class -> [base expressions] ("Base", "mod.Base");
-    # subscript bases keep only the head ("Generic[T]" -> "Generic").
-    class_parents: dict[str, list[str]] = {}
+    # qualified class -> [(base expression, byte pos, deferred)].
+    # Subscript bases keep only the head ("Generic[T]" -> "Generic").
+    # `deferred` is True for a class defined inside a function body:
+    # its bases are evaluated when the function runs, against the
+    # final module namespace, not the bindings seen so far.
+    class_parents: dict[str, list[tuple]] = {}
     # Wildcard-import target files in source order (`from mod import *`).
     wildcard_imports: list[str] = []
+    # Module-level binding events in source order:
+    # (byte_pos, kind, name, data) with kind in
+    # wildcard/symbol/module/local/bound.  Python executes module
+    # statements in order and the last binding of a name wins, so a
+    # local def or explicit import *before* `from mod import *` is
+    # shadowed by the wildcard when mod exports the name (and stands
+    # when it does not), while one after it shadows the wildcard.
+    # byte_pos is when the binding takes effect (end of the defining
+    # statement; start of the body for for/with/except targets), so
+    # immediate (module/class-body) references only see earlier
+    # bindings and deferred (function-body) references see them all.
+    binding_events: list[tuple] = []
     # bare name -> [qualified names defined in this file], e.g.
     # "run" -> ["A.run", "B.run"].  IDs are file::Container.name so
     # same-named methods in different classes stay distinct symbols.
     defined: dict[str, list[str]] = {}
 
-    def collect(node: Any, container: tuple = ()) -> None:
+    def collect(node: Any, container: tuple = (),
+                deferred: bool = False, in_lambda: bool = False) -> None:
         nonlocal src
         child_container = container
         if node.type in ("function_definition", "class_definition"):
@@ -284,6 +300,9 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 child_container = container + (name,)
                 local_names.add(name)
                 defined.setdefault(name, []).append(qualified)
+                if not container and not in_lambda:
+                    binding_events.append(
+                        (node.end_byte, "local", name, qualified))
                 kind = "function" if node.type == "function_definition" else "class"
                 symbols.append((f"{rel_path}::{qualified}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
@@ -310,7 +329,9 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             if base_node is not None:
                                 class_parents.setdefault(
                                     qualified, []).append(
-                                        node_text(src, base_node))
+                                        (node_text(src, base_node),
+                                         node.start_byte, deferred,
+                                         container))
         elif node.type == "import_from_statement":
             # PR 2: Support relative imports (from . / ..sub), aliased, and wildcard
             mod_node = node.child_by_field_name("module_name")
@@ -344,6 +365,10 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         local_names.add(nm)
                         imported_symbols[nm] = (target_file, nm)
                         reexports[nm] = (target_file, nm)
+                        if not container and not in_lambda:
+                            binding_events.append(
+                                (node.end_byte, "symbol", nm,
+                                 (target_file, nm)))
 
                     elif child.type == "aliased_import":
                         orig_n = child.child_by_field_name("name")
@@ -354,10 +379,18 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             local_names.add(alias)
                             imported_symbols[alias] = (target_file, orig)
                             reexports[alias] = (target_file, orig)
+                            if not container and not in_lambda:
+                                binding_events.append(
+                                    (node.end_byte, "symbol", alias,
+                                     (target_file, orig)))
 
                     elif child.type == "wildcard_import":
                         wildcard_imports_list.append(target_file)
                         wildcard_imports.append(target_file)
+                        if not container and not in_lambda:
+                            binding_events.append(
+                                (node.end_byte, "wildcard", None,
+                                 target_file))
         elif node.type == "import_statement":
             for child in node.children:
                 if child.type in ("dotted_name", "identifier"):
@@ -369,6 +402,10 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     for i in range(1, len(parts) + 1):
                         chain = ".".join(parts[:i])
                         imported_modules[chain] = dotted_to_file(chain)
+                    if not container and not in_lambda:
+                        binding_events.append(
+                            (node.end_byte, "module", parts[0],
+                             dotted_to_file(parts[0])))
                 elif child.type == "aliased_import":
                     # import pkg.mod as m binds m to pkg/mod.py
                     name_n = child.child_by_field_name("name")
@@ -378,8 +415,75 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         local_names.add(alias)
                         imported_modules[alias] = dotted_to_file(
                             node_text(src, name_n))
+                        if not container and not in_lambda:
+                            binding_events.append(
+                                (node.end_byte, "module", alias,
+                                 imported_modules[alias]))
+        elif not container and not in_lambda and node.type in (
+                "assignment", "augmented_assignment", "for_statement",
+                "named_expression", "delete_statement",
+                "as_pattern_target"):
+            # A module-level assignment/for/with/except/walrus/del
+            # rebinds the name to something with no symbol ID: it
+            # shadows an earlier wildcard/import/def, and is itself
+            # shadowed by a later wildcard that exports the name.
+            def target_names(n: Any) -> list:
+                if n.type == "identifier":
+                    return [node_text(src, n)]
+                if n.type in ("pattern_list", "tuple_pattern",
+                              "list_pattern", "as_pattern_target"):
+                    names = []
+                    for c in n.children:
+                        names.extend(target_names(c))
+                    return names
+                return []
+            if node.type in ("assignment", "augmented_assignment"):
+                # Annotated assignment without a value (`x: int`)
+                # does not bind; tree-sitter gives it no right side.
+                left = node.child_by_field_name("left")
+                if left is not None and \
+                        node.child_by_field_name("right") is not None:
+                    for nm in target_names(left):
+                        binding_events.append(
+                            (node.end_byte, "bound", nm, None))
+            elif node.type == "for_statement":
+                left = node.child_by_field_name("left")
+                body = node.child_by_field_name("body")
+                pos = body.start_byte if body is not None \
+                    else node.start_byte
+                if left is not None:
+                    for nm in target_names(left):
+                        binding_events.append((pos, "bound", nm, None))
+            elif node.type == "named_expression":
+                name_n = node.child_by_field_name("name")
+                if name_n is not None:
+                    binding_events.append(
+                        (node.end_byte, "bound",
+                         node_text(src, name_n), None))
+            elif node.type == "delete_statement":
+                for child in node.children:
+                    for nm in target_names(child):
+                        binding_events.append(
+                            (node.end_byte, "bound", nm, None))
+            elif node.type == "as_pattern_target":
+                # with/except target: binds before the body runs.
+                for nm in target_names(node):
+                    binding_events.append(
+                        (node.end_byte, "bound", nm, None))
         for child in node.children:
-            collect(child, child_container)
+            child_deferred = deferred
+            child_lambda = in_lambda
+            if node.type == "function_definition":
+                # Decorators/defaults/annotations evaluate in the
+                # enclosing context; only the body is deferred.
+                child_deferred = True if child.type == "block" \
+                    else deferred
+            elif node.type == "lambda":
+                child_lambda = True
+                if child.type not in ("lambda_parameters",):
+                    child_deferred = True
+            collect(child, child_container, child_deferred,
+                    child_lambda)
 
     collect(tree.root_node)
 
@@ -435,9 +539,89 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             return True, None
         return False, None
 
+    # Sentinel: no module-level binding decides this reference, so
+    # the caller applies its existing heuristic (nested/method
+    # definitions, unknown-receiver fallback, plain placeholder).
+    _USE_EXISTING = object()
+
+    def resolve_reference(segments: list, pos: int, deferred: bool,
+                          require_head_binding: bool = False):
+        """Resolve a dotted reference by module binding order.
+
+        Returns a concrete symbol ID, a `__wildcard__::` placeholder
+        carrying the fallback binding chain as JSON, None (bound to
+        something with no symbol / explicit container without the
+        member), or _USE_EXISTING.  The last module-level binding
+        wins: a wildcard that exports the head name shadows every
+        earlier local/explicit binding, one that does not export it
+        leaves the earlier binding standing, and an undeterminable
+        wildcard (`__all__` dynamic/conditional) makes the reference
+        unresolved rather than falling back.  That decision needs
+        the target file's exports, so it is deferred to
+        resolve_wildcard_edges() via the placeholder spec.
+        """
+        head = segments[0]
+        qualified = ".".join(segments)
+        events = [e for e in binding_events
+                  if (deferred or e[0] < pos)
+                  and (e[1] == "wildcard" or e[2] == head)]
+        head_events = [e for e in events if e[1] != "wildcard"]
+        has_wildcard = any(e[1] == "wildcard" for e in events)
+        if not head_events:
+            if require_head_binding or not has_wildcard:
+                return _USE_EXISTING
+            if head in local_names and not any(
+                    e[1] != "wildcard" and e[2] == head
+                    for e in binding_events):
+                # Nested/method/function-local definition or import:
+                # not a module binding, keep the existing heuristic.
+                # (A top-level binding that only takes effect after
+                # this immediate reference does not count: the
+                # wildcard is what binds the name here.)
+                return _USE_EXISTING
+        remainder = ("." + ".".join(segments[1:])
+                     if len(segments) > 1 else "")
+
+        def concrete(event) -> Optional[str]:
+            _, kind, _name, data = event
+            if kind == "symbol":
+                target_file, original = data
+                return f"{target_file}::{original}{remainder}"
+            if kind == "local":
+                if len(segments) == 1:
+                    return f"{rel_path}::{qualified}"
+                # Explicit local container without the member: no
+                # fabricated edge (it may be inherited).
+                if qualified in defined.get(segments[-1], []):
+                    return f"{rel_path}::{qualified}"
+                return None
+            if kind == "module":
+                if len(segments) == 1:
+                    return None  # calling/subclassing a module
+                for i in range(len(segments) - 1, 0, -1):
+                    prefix = ".".join(segments[:i])
+                    if prefix in imported_modules:
+                        rest = ".".join(segments[i:])
+                        return f"{imported_modules[prefix]}::{rest}"
+                return f"{data}::{'.'.join(segments[1:])}"
+            return None  # "bound": assigned/for/with/del target
+
+        spec: dict = {"id": None}
+        for event in events:
+            if event[1] == "wildcard":
+                spec = {"wildcard": event[3], "qualified": qualified,
+                        "fallback": spec}
+            else:
+                spec = {"id": concrete(event)}
+        if "wildcard" in spec:
+            return "__wildcard__::" + json.dumps(
+                spec, separators=(",", ":"))
+        return spec["id"]
+
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
-                   enclosing_class: Optional[str] = None) -> None:
+                   enclosing_class: Optional[str] = None,
+                   deferred: bool = False) -> None:
         nonlocal src
         if node.type in ("function_definition", "class_definition"):
             m = re.search(r"(?:def|class)\s+(\w+)", node_text(src, node))
@@ -451,15 +635,24 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             callee_id = None
             if func_node and func_node.type == "identifier":
                 callee = node_text(src, func_node)
-                if callee in local_names:
-                    # Bare call: prefer a sibling in the caller's container
-                    # (container minus the enclosing function itself).
-                    callee_id = resolve_bare(callee, container[:-1])
-                elif wildcard_imports:
-                    # Possibly bound by `from mod import *`: emit a
-                    # placeholder for resolve_wildcard_edges(), which
-                    # maps it to an exported symbol or drops it.
-                    callee_id = f"__wildcard__::{callee}"
+                nested = f"{enclosing}.{callee}" if enclosing else None
+                if nested and nested in defined.get(callee, []):
+                    # Function-local def shadows the module namespace.
+                    callee_id = f"{rel_path}::{nested}"
+                else:
+                    ref = resolve_reference(
+                        [callee], node.start_byte, deferred)
+                    if ref is not _USE_EXISTING:
+                        callee_id = ref
+                    elif callee in local_names:
+                        # Bare call: prefer a sibling in the caller's
+                        # container (minus the enclosing function).
+                        callee_id = resolve_bare(callee, container[:-1])
+                    elif wildcard_imports:
+                        # Possibly bound by `from mod import *`: emit
+                        # a placeholder for resolve_wildcard_edges(),
+                        # which maps it to a symbol or drops it.
+                        callee_id = f"__wildcard__::{callee}"
             elif func_node and func_node.type == "attribute":
                 obj_node = func_node.child_by_field_name("object")
                 attr_node = func_node.child_by_field_name("attribute")
@@ -477,36 +670,63 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     # B().method(): constructor chain names the container.
                     ctor = obj_node.child_by_field_name("function")
                     if ctor and ctor.type in ("identifier", "attribute"):
-                        handled, callee_id = resolve_explicit_chain(
-                            node_text(src, ctor), callee)
-                        if not handled and wildcard_imports:
-                            # Widget().run() with Widget from `import *`.
-                            callee_id = (f"__wildcard__::"
-                                         f"{node_text(src, ctor)}.{callee}")
-                        elif not handled:
-                            callee_id = resolve_bare(callee, ())
+                        ctor_text = node_text(src, ctor)
+                        ref = resolve_reference(
+                            ctor_text.split(".") + [callee],
+                            node.start_byte, deferred)
+                        if ref is not _USE_EXISTING:
+                            callee_id = ref
+                        else:
+                            handled, callee_id = resolve_explicit_chain(
+                                ctor_text, callee)
+                            if not handled and wildcard_imports:
+                                # Widget().run(), Widget from `import *`.
+                                callee_id = (f"__wildcard__::"
+                                             f"{ctor_text}.{callee}")
+                            elif not handled:
+                                callee_id = resolve_bare(callee, ())
                     else:
                         callee_id = resolve_bare(callee, ())
                 elif callee:
                     # mod.run() / mod.A.run() / B.run() / ClassName.run():
                     # the object chain names module/container explicitly.
-                    handled, callee_id = resolve_explicit_chain(obj, callee)
-                    if not handled and callee in local_names:
-                        # obj.method() with unknown receiver type: resolve
-                        # only when unambiguous in this file.
-                        callee_id = resolve_bare(callee, ())
-                    elif not handled and wildcard_imports and \
-                            obj_node is not None and obj_node.type in (
-                                "identifier", "attribute"):
-                        # Widget.run() with Widget from `import *`; the
-                        # placeholder is dropped unless Widget is
-                        # actually exported by a wildcard target.
-                        callee_id = f"__wildcard__::{obj}.{callee}"
+                    ref = _USE_EXISTING
+                    if obj_node is not None and obj_node.type in (
+                            "identifier", "attribute"):
+                        ref = resolve_reference(
+                            obj.split(".") + [callee],
+                            node.start_byte, deferred,
+                            require_head_binding=True)
+                    if ref is not _USE_EXISTING:
+                        callee_id = ref
+                    else:
+                        handled, callee_id = resolve_explicit_chain(
+                            obj, callee)
+                        if not handled and callee in local_names:
+                            # obj.method() with unknown receiver type:
+                            # resolve only when unambiguous in this file.
+                            callee_id = resolve_bare(callee, ())
+                        elif not handled and wildcard_imports and \
+                                obj_node is not None and \
+                                obj_node.type in ("identifier",
+                                                  "attribute"):
+                            # Widget.run() with Widget from `import *`;
+                            # dropped unless Widget is actually
+                            # exported by a wildcard target.
+                            callee_id = f"__wildcard__::{obj}.{callee}"
             if callee_id:
                 caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
                 edges.append((caller_id, callee_id, "calls"))
         for child in node.children:
-            find_calls(child, container, enclosing, enclosing_class)
+            child_deferred = deferred
+            if node.type == "function_definition":
+                child_deferred = True if child.type == "block" \
+                    else deferred
+            elif node.type == "lambda" and \
+                    child.type != "lambda_parameters":
+                child_deferred = True
+            find_calls(child, container, enclosing, enclosing_class,
+                       child_deferred)
 
     find_calls(tree.root_node)
 
@@ -517,27 +737,38 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                       "set", "tuple", "bool", "type", "Exception",
                       "BaseException")
     for child_name, base_exprs in class_parents.items():
-        for expr in base_exprs:
+        for expr, pos, base_deferred, base_container in base_exprs:
             parent_id = None
-            if "." in expr:
-                chain, _, last = expr.rpartition(".")
-                handled, parent_id = resolve_explicit_chain(chain, last)
-                if not handled and wildcard_imports:
-                    parent_id = f"__wildcard__::{expr}"
-                # An explicit chain naming no known module/container
-                # (external.Base) is unresolved: no fabricated edge.
-            elif expr in imported_symbols:
-                target_file, original = imported_symbols[expr]
-                parent_id = f"{target_file}::{original}"
-            elif len(defined.get(expr, [])) == 1:
-                parent_id = f"{rel_path}::{defined[expr][0]}"
-            elif expr in _builtin_bases:
-                continue
-            elif wildcard_imports:
-                # Possibly bound by `from mod import *`.
-                parent_id = f"__wildcard__::{expr}"
+            nested = ".".join(base_container + (expr,)) \
+                if base_container and "." not in expr else None
+            if nested and nested in defined.get(expr, []):
+                parent_id = f"{rel_path}::{nested}"
             else:
-                parent_id = f"{rel_path}::{expr}"
+                ref = resolve_reference(
+                    expr.split("."), pos, base_deferred)
+                if ref is not _USE_EXISTING:
+                    parent_id = ref
+                elif "." in expr:
+                    chain, _, last = expr.rpartition(".")
+                    handled, parent_id = resolve_explicit_chain(
+                        chain, last)
+                    if not handled and wildcard_imports:
+                        parent_id = f"__wildcard__::{expr}"
+                    # An explicit chain naming no known
+                    # module/container (external.Base) is
+                    # unresolved: no fabricated edge.
+                elif expr in imported_symbols:
+                    target_file, original = imported_symbols[expr]
+                    parent_id = f"{target_file}::{original}"
+                elif len(defined.get(expr, [])) == 1:
+                    parent_id = f"{rel_path}::{defined[expr][0]}"
+                elif expr in _builtin_bases:
+                    continue
+                elif wildcard_imports:
+                    # Possibly bound by `from mod import *`.
+                    parent_id = f"__wildcard__::{expr}"
+                else:
+                    parent_id = f"{rel_path}::{expr}"
             if parent_id:
                 edges.append((f"{rel_path}::{child_name}", parent_id,
                               "extends"))
@@ -944,55 +1175,138 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
-    # local name -> (target file, original name), so
+    # Names imported from std/core/alloc: explicitly external, so
+    # HashMap::new() / Display impls get no fabricated edge.
+    external_names: set[str] = set()
+    # local name -> [(target file, original name), ...], so
     # `use helper::cube as cb` resolves cb() to helper.rs::cube.
-    imported_names: dict[str, tuple[str, str]] = {}
-    # Module imports: local name -> target file, so `use helper;`
-    # resolves helper::square() into helper.rs.
-    imported_modules: dict[str, str] = {}
+    # Several candidate files are kept (helper.rs vs
+    # helper/mod.rs, main.rs vs lib.rs for the crate root, a symbol
+    # in the parent module vs a submodule file): one file cannot
+    # tell which interpretation is real, so extraction emits every
+    # candidate edge and resolve_rust_edges() drops the ones whose
+    # target symbol does not exist at index time, like Go.  That is
+    # what keeps external crates (`use external_crate::foo`,
+    # `serde_json::json!`, `crate::nonexistent::bar`) from
+    # fabricating phantom `external_crate.rs::foo` edges: the
+    # guessed file/symbol is not in the index, so the edge drops.
+    imported_names: dict[str, list[tuple[str, str]]] = {}
+    # Module imports: local name -> [candidate target files], so
+    # `use helper;` resolves helper::square() into helper.rs.
+    imported_modules: dict[str, list[str]] = {}
     # bare name -> [qualified names], e.g. "run" -> ["A::run", "B::run"].
     defined: dict[str, list[str]] = {}
+    # (type path segments, trait path segments) from impl blocks,
+    # resolved after collect() so use declarations anywhere in the
+    # file are known.
+    pending_impls: list[tuple[list, list]] = []
 
-    def module_file(segments: list) -> Optional[str]:
-        """Module path segments -> project-relative .rs file, or None.
+    # File-as-module semantics: src/main.rs and src/lib.rs are the
+    # crate root, src/foo/mod.rs is module `foo`, and src/helper.rs
+    # is module `helper` whose submodules live in src/helper/.
+    # module_parts is this file's module path from the crate root
+    # ([] for the root itself); root_dir is where crate-root
+    # submodule files live.
+    rel_posix = rel_path.replace("\\", "/")
+    dir_parts = [p for p in posixpath.dirname(rel_posix).split("/")
+                 if p and p != "."]
+    stem = posixpath.basename(rel_posix)
+    stem = stem[:-3] if stem.endswith(".rs") else stem
+    if "src" in dir_parts:
+        crate_dir = dir_parts[:dir_parts.index("src") + 1]
+        from_root = dir_parts[len(crate_dir):]
+    else:
+        crate_dir = []
+        from_root = dir_parts
+    if stem in ("main", "lib") and not from_root:
+        module_parts: list = []
+        root_dir = crate_dir
+    elif len(from_root) == 1 and from_root[0] in (
+            "bin", "tests", "examples", "benches") and stem != "mod":
+        # src/bin/foo.rs / tests/foo.rs: its own crate root, with
+        # submodules under foo/.
+        module_parts = []
+        root_dir = dir_parts if stem == "main" else dir_parts + [stem]
+    elif stem == "main" and len(from_root) == 2 and \
+            from_root[0] == "bin":
+        module_parts = []
+        root_dir = dir_parts
+    elif stem == "mod":
+        module_parts = from_root
+        root_dir = crate_dir
+    else:
+        module_parts = from_root + [stem]
+        root_dir = crate_dir
 
-        `crate::helper` / plain `helper` resolve from the crate root
-        (the `src/` directory when the path has one, else this file's
-        directory); `self::` from this file's directory, `super::`
-        from its parent.  std/core/alloc are external: None, so their
-        imports produce no fabricated edge.  The file convention is
-        `<path>.rs`; a `mod.rs` layout is not resolved (README).
+    def files_for_parts(parts: list) -> list:
+        """Candidate files defining the module at `parts`."""
+        if not parts:
+            if not module_parts:
+                return [rel_posix]  # this file is the crate root
+            cands = [posixpath.join(*(root_dir + ["main.rs"])),
+                     posixpath.join(*(root_dir + ["lib.rs"]))]
+        else:
+            base = root_dir + parts
+            cands = [posixpath.join(*base) + ".rs",
+                     posixpath.join(*(base + ["mod.rs"]))]
+        return list(dict.fromkeys(cands))
+
+    def module_candidates(segments: list) -> list:
+        """Module path segments -> candidate .rs files (maybe []).
+
+        `crate::helper` / plain `helper` resolve from the crate
+        root; `self::inner` from this module (so in src/helper.rs
+        it is src/helper/inner.rs, in src/foo/mod.rs src/foo/bar.rs
+        for self::bar, in src/main.rs src/helper.rs for
+        self::helper); `super::helper` from the parent module (so
+        in src/sub.rs it is src/helper.rs, not helper.rs at the
+        project root).  Bare `crate`/`self`/`super` name the root /
+        this / parent module file itself, so `use super::root_fn`
+        and `crate::root_fn()` resolve to a symbol in the parent /
+        root file.  std/core/alloc and super above the root are
+        external: no candidates.
         """
         if not segments or segments[0] in ("std", "core", "alloc"):
-            return None
-        rel_dir = posixpath.dirname(rel_path.replace("\\", "/"))
-        dir_parts = [p for p in rel_dir.split("/") if p and p != "."]
+            return []
         if segments[0] == "crate":
-            base = (dir_parts[:dir_parts.index("src") + 1]
-                    if "src" in dir_parts else dir_parts)
-            rest = segments[1:]
-        elif segments[0] == "self":
+            return files_for_parts(segments[1:])
+        if segments[0] == "self":
             if len(segments) == 1:
-                return rel_path.replace("\\", "/")
-            base, rest = dir_parts, segments[1:]
-        elif segments[0] == "super":
+                return [rel_posix]
+            rest = segments[1:]
+            while rest and rest[0] == "self":
+                rest = rest[1:]
+            return files_for_parts(module_parts + rest)
+        if segments[0] == "super":
             ups = 0
             while ups < len(segments) and segments[ups] == "super":
                 ups += 1
-            base, rest = dir_parts[:-ups], segments[ups:]
-            if rest and rest[0] == "self":
+            if ups > len(module_parts):
+                return []
+            base = module_parts[:-ups] if ups else module_parts
+            rest = segments[ups:]
+            while rest and rest[0] == "self":
                 rest = rest[1:]
-        else:
-            base = (dir_parts[:dir_parts.index("src") + 1]
-                    if "src" in dir_parts else dir_parts)
-            rest = segments
-        if not rest:
-            return None
-        return posixpath.join(*(base + rest)) + ".rs"
+            return files_for_parts(base + rest)
+        return files_for_parts(segments)
+
+    def submodule_files(base_file: str, parts: list) -> list:
+        """Candidate files for submodule `parts` of `base_file`."""
+        base_dir = [p for p in posixpath.dirname(base_file).split("/")
+                    if p and p != "."]
+        base_stem = posixpath.basename(base_file)
+        base_stem = base_stem[:-3] if base_stem.endswith(".rs") \
+            else base_stem
+        sub_dir = base_dir if base_stem in ("main", "lib", "mod") \
+            else base_dir + [base_stem]
+        base = sub_dir + parts
+        return [posixpath.join(*base) + ".rs",
+                posixpath.join(*(base + ["mod.rs"]))]
 
     def flatten_scoped(node: Any) -> list:
         """crate::helper::square -> ['crate', 'helper', 'square']."""
-        if node.type in ("identifier", "crate", "self", "super"):
+        if node.type in ("identifier", "crate", "self", "super",
+                         "type_identifier"):
             return [node_text(src, node)]
         if node.type == "scoped_identifier":
             path = node.child_by_field_name("path")
@@ -1006,23 +1320,34 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     def record_leaf(full: list, local: str) -> None:
         """Record one imported leaf: `use a::b::c [as local]`.
 
-        The leaf may be a symbol in a::b.rs or itself a module
-        (a/b/c.rs) — one file cannot tell, so both interpretations
-        are recorded and the call site decides: c() uses the symbol,
-        c::f() uses the module.  External paths record nothing.
+        The leaf may be a symbol in a::b's file or itself a module
+        (a/b/c.rs or a/b/c/mod.rs) — both interpretations are
+        recorded as candidates and the index-time existence check
+        keeps the real one: c() uses the symbol, c::f() the module.
+        std/core/alloc paths record an external name instead.
         """
         recorded = False
         if len(full) >= 2:
-            target = module_file(full[:-1])
-            if target:
-                imported_names[local] = (target, full[-1])
+            symbol_files = module_candidates(full[:-1])
+            if symbol_files:
+                imported_names[local] = [
+                    (f, full[-1]) for f in symbol_files]
                 recorded = True
-        mod_target = module_file(full)
-        if mod_target:
-            imported_modules[local] = mod_target
+        module_files = module_candidates(full)
+        if module_files:
+            imported_modules[local] = module_files
             recorded = True
         if recorded:
             local_names.add(local)
+            external_names.discard(local)
+        else:
+            external_names.add(local)
+
+    def record_module(local: Optional[str], files: list) -> None:
+        if local and files:
+            imported_modules[local] = files
+            local_names.add(local)
+            external_names.discard(local)
 
     def record_use(node: Any, prefix: list) -> None:
         """Walk a use tree: nested lists, aliases, self, wildcards.
@@ -1040,12 +1365,18 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             else:
                 record_leaf([name], name)  # use helper; -> module
         elif node.type == "self":
-            # use helper::sub::{self};  ->  module import of sub
+            # use helper::sub::{self}; -> module import of sub;
+            # use self::{self} / super::{self} bind this / the
+            # parent module under its own name.
+            local = None
             if prefix and prefix[-1] not in ("crate", "self", "super"):
-                target = module_file(prefix)
-                if target:
-                    imported_modules[prefix[-1]] = target
-                    local_names.add(prefix[-1])
+                local = prefix[-1]
+            elif prefix == ["self"] and module_parts:
+                local = module_parts[-1]
+            elif prefix and all(p == "super" for p in prefix) and \
+                    len(prefix) < len(module_parts):
+                local = module_parts[-len(prefix) - 1]
+            record_module(local, module_candidates(prefix))
         elif node.type == "scoped_identifier":
             full = prefix + flatten_scoped(node)
             if full:
@@ -1057,10 +1388,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 return
             local = node_text(src, alias)
             if path.type == "self":
-                target = module_file(prefix)
-                if target:
-                    imported_modules[local] = target
-                    local_names.add(local)
+                record_module(local, module_candidates(prefix))
             else:
                 record_leaf(prefix + flatten_scoped(path), local)
         elif node.type == "scoped_use_list":
@@ -1077,6 +1405,15 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         elif node.type == "use_wildcard":
             pass  # explicitly unresolved (see docstring)
 
+    def path_segments(text: str) -> list:
+        """'foo::Bar<T>' -> ['foo', 'Bar']; 'Bar' -> ['Bar']."""
+        text = text.split("<")[0].strip()
+        text = text.removeprefix("&").strip()
+        for kw in ("dyn ", "impl "):
+            if text.startswith(kw):
+                text = text[len(kw):].strip()
+        return [p.strip() for p in text.split("::") if p.strip()]
+
     def collect(node: Any, container: Optional[str] = None) -> None:
         nonlocal src
         child_container = container
@@ -1084,30 +1421,33 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             name_node = node.child_by_field_name("name")
             if name_node:
                 name = node_text(src, name_node)
-                # Methods are qualified once, as Type::method; the generic
-                # recursion below must not also add an unqualified copy.
+                # Methods are qualified once, as Type::method; the
+                # generic recursion below must not also add an
+                # unqualified copy.
                 qualified = f"{container}::{name}" if container else name
                 child_container = qualified
                 local_names.add(name)
                 defined.setdefault(name, []).append(qualified)
                 kind = "method" if container else "function"
-                symbols.append((f"{rel_path}::{qualified}", name, kind, rel_path,
-                                node.start_point[0] + 1, node.end_point[0] + 1))
+                symbols.append((f"{rel_path}::{qualified}", name, kind,
+                                rel_path, node.start_point[0] + 1,
+                                node.end_point[0] + 1))
         elif node.type == "impl_item":
             # impl Trait for Type { ... }
             type_node = node.child_by_field_name("type")
             trait_node = node.child_by_field_name("trait")
             if type_node:
-                type_name = node_text(src, type_node).split("<")[0].strip()
-                # Strip module paths: impl foo::Bar -> Bar
-                type_name = type_name.rsplit("::", 1)[-1]
-                child_container = type_name
-                if trait_node:
-                    trait_name = node_text(src, trait_node).split("<")[0].strip()
-                    trait_name = trait_name.rsplit("::", 1)[-1]
-                    # Edge: type implements trait
-                    edges.append((f"{rel_path}::{type_name}", f"{rel_path}::{trait_name}", "implements"))
-        elif node.type in ("trait_item", "enum_item", "type_item", "struct_item"):
+                type_segs = path_segments(node_text(src, type_node))
+                if type_segs:
+                    child_container = type_segs[-1]
+                    if trait_node:
+                        trait_segs = path_segments(
+                            node_text(src, trait_node))
+                        if trait_segs:
+                            pending_impls.append(
+                                (type_segs, trait_segs))
+        elif node.type in ("trait_item", "enum_item", "type_item",
+                           "struct_item", "union_item"):
             name_node = node.child_by_field_name("name")
             if name_node:
                 name = node_text(src, name_node)
@@ -1116,16 +1456,18 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 if node.type == "trait_item":
                     child_container = name
                 kind = node.type.replace("_item", "")
-                symbols.append((f"{rel_path}::{name}", name, kind, rel_path,
-                                node.start_point[0] + 1, node.end_point[0] + 1))
+                symbols.append((f"{rel_path}::{name}", name, kind,
+                                rel_path, node.start_point[0] + 1,
+                                node.end_point[0] + 1))
         elif node.type == "macro_definition":
             name_node = node.child_by_field_name("name")
             if name_node:
                 name = node_text(src, name_node)
                 local_names.add(name)
                 defined.setdefault(name, []).append(name)
-                symbols.append((f"{rel_path}::{name}", name, "macro", rel_path,
-                                node.start_point[0] + 1, node.end_point[0] + 1))
+                symbols.append((f"{rel_path}::{name}", name, "macro",
+                                rel_path, node.start_point[0] + 1,
+                                node.end_point[0] + 1))
         elif node.type == "use_declaration":
             # Simple, aliased, and nested use trees alike go through
             # record_use; macro invocations are handled in find_calls
@@ -1138,49 +1480,136 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
     collect(tree.root_node)
 
-    def resolve_bare(callee: str) -> Optional[str]:
-        """Bare callee -> qualified ID, or None when ambiguous (several
+    def resolve_bare(callee: str) -> list:
+        """Bare callee -> candidate IDs ([] when ambiguous: several
         impl blocks define it and the receiver type is unknown)."""
         if callee in imported_names:
-            target_file, original = imported_names[callee]
-            return f"{target_file}::{original}"
+            return [f"{f}::{original}"
+                    for f, original in imported_names[callee]]
         candidates = defined.get(callee, [])
         if len(candidates) == 1:
-            return f"{rel_path}::{candidates[0]}"
-        return None
+            return [f"{rel_path}::{candidates[0]}"]
+        return []
 
     def resolve_scoped(segments: list, callee: str,
-                       self_container: Optional[str]) -> Optional[str]:
-        """path::callee -> qualified ID, or None when unresolved.
+                       self_container: Optional[str]) -> list:
+        """path::callee -> candidate IDs ([] when unresolved).
 
         Self::/Type:: resolve against local definitions; an imported
-        module root (use helper; helper::square()) and explicit
-        crate::/self::/super:: module paths resolve into that
-        module's file.  Anything else (an external crate path, a
-        std:: path) is unresolved rather than a fabricated edge,
-        unless the callee itself was imported by name.
+        module/symbol root, explicit crate::/self::/super:: paths,
+        and plain module paths (root-relative, or relative to this
+        module for `mod inner; inner::deep()`) each contribute
+        candidate files, as does the interpretation where the last
+        path segment is a type in its parent module
+        (crate::Widget::new).  Candidates whose symbol does not
+        exist are dropped at index time, so an external crate path
+        (external_crate::foo, serde_json::json!) yields no stored
+        edge unless a local module really defines it.  std/core/
+        alloc paths and explicit local containers without the
+        method are unresolved outright.
         """
+        if not segments or segments[0] in ("std", "core", "alloc"):
+            return []
         path = "::".join(segments)
-        if path == "Self" and self_container:
-            qualified = f"{self_container}::{callee}"
-            if qualified in defined.get(callee, []):
-                return f"{rel_path}::{qualified}"
-            return None
+        if path == "Self":
+            if self_container:
+                qualified = f"{self_container}::{callee}"
+                if qualified in defined.get(callee, []):
+                    return [f"{rel_path}::{qualified}"]
+            return []
         if f"{path}::{callee}" in defined.get(callee, []):
-            return f"{rel_path}::{path}::{callee}"
-        if segments and segments[0] in defined:
-            return None  # explicit local container lacks the method
-        if segments and segments[0] in imported_modules:
-            rest = segments[1:] + [callee]
-            return f"{imported_modules[segments[0]]}::{'::'.join(rest)}"
-        if segments and segments[0] in ("crate", "self", "super"):
-            target = module_file(segments)
-            if target:
-                return f"{target}::{callee}"
-            return None
-        if callee in local_names:
-            return resolve_bare(callee)
-        return None
+            return [f"{rel_path}::{path}::{callee}"]
+        if segments[0] in defined:
+            return []  # explicit local container lacks the method
+        if len(segments) == 1 and segments[0] in external_names:
+            return []  # e.g. HashMap::new from std
+        candidates: list = []
+
+        def add(file: str, qualified: str) -> None:
+            cand = f"{file}::{qualified}"
+            if cand not in candidates:
+                candidates.append(cand)
+
+        head = segments[0]
+        rest = segments[1:]
+        if head in imported_modules:
+            for base_file in imported_modules[head]:
+                add(base_file, "::".join(rest + [callee]))
+                # rest may itself be a submodule path:
+                # helper::sub::func -> helper/sub.rs::func.
+                for i in range(1, len(rest) + 1):
+                    for sub_file in submodule_files(
+                            base_file, rest[:i]):
+                        add(sub_file,
+                            "::".join(rest[i:] + [callee]))
+        if head in imported_names:
+            # Widget::new with Widget imported by name, or
+            # sub::func with sub imported as a symbol of its parent.
+            for base_file, original in imported_names[head]:
+                add(base_file,
+                    "::".join([original] + rest + [callee]))
+        if head in ("crate", "self", "super"):
+            for base_file in module_candidates(segments):
+                add(base_file, callee)
+            if len(segments) >= 2:
+                # Last segment is a type in its parent module:
+                # crate::Widget::new -> root file::Widget::new.
+                for base_file in module_candidates(segments[:-1]):
+                    add(base_file, f"{segments[-1]}::{callee}")
+        elif head not in imported_modules and \
+                head not in imported_names:
+            # Plain path: crate-root module, this module's
+            # submodule, or a type in a parent module.
+            for base_file in module_candidates(segments):
+                add(base_file, callee)
+            for base_file in files_for_parts(module_parts + segments):
+                add(base_file, callee)
+            if len(segments) >= 2:
+                for base_file in module_candidates(segments[:-1]):
+                    add(base_file, f"{segments[-1]}::{callee}")
+                for base_file in files_for_parts(
+                        module_parts + segments[:-1]):
+                    add(base_file, f"{segments[-1]}::{callee}")
+            if callee in local_names:
+                for cand in resolve_bare(callee):
+                    if cand not in candidates:
+                        candidates.append(cand)
+        return candidates
+
+    def name_candidates(segments: list) -> list:
+        """Type/trait path -> candidate symbol IDs for impl edges."""
+        if not segments or segments[0] in ("std", "core", "alloc"):
+            return []
+        if len(segments) >= 2:
+            cands = []
+            for base_file in module_candidates(segments[:-1]):
+                cand = f"{base_file}::{segments[-1]}"
+                if cand not in cands:
+                    cands.append(cand)
+            if segments[0] not in ("crate", "self", "super"):
+                for base_file in files_for_parts(
+                        module_parts + segments[:-1]):
+                    cand = f"{base_file}::{segments[-1]}"
+                    if cand not in cands:
+                        cands.append(cand)
+            return cands
+        name = segments[0]
+        if name in defined:
+            return [f"{rel_path}::{name}"]
+        if name in imported_names:
+            return [f"{f}::{original}"
+                    for f, original in imported_names[name]]
+        if name in external_names:
+            return []
+        # Unknown (prelude/external type or trait): a candidate in
+        # this file that the existence check drops unless a local
+        # definition was missed above.
+        return [f"{rel_path}::{name}"]
+
+    for type_segs, trait_segs in pending_impls:
+        for type_id in name_candidates(type_segs):
+            for trait_id in name_candidates(trait_segs):
+                edges.append((type_id, trait_id, "implements"))
 
     def find_calls(node: Any, enclosing: Optional[str] = None,
                    container: Optional[str] = None,
@@ -1189,9 +1618,10 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         if node.type == "impl_item":
             type_node = node.child_by_field_name("type")
             if type_node:
-                container = node_text(src, type_node).split("<")[0].strip()
-                container = container.rsplit("::", 1)[-1]
-                self_container = container
+                segs = path_segments(node_text(src, type_node))
+                if segs:
+                    container = segs[-1]
+                    self_container = container
         elif node.type == "trait_item":
             name_node = node.child_by_field_name("name")
             if name_node:
@@ -1203,13 +1633,13 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 name = node_text(src, name_node)
                 enclosing = f"{container}::{name}" if container else name
                 container = enclosing
+        callee_ids: list = []
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
-            callee_id = None
             if func_node and func_node.type == "identifier":
                 callee = node_text(src, func_node)
                 if callee in local_names:
-                    callee_id = resolve_bare(callee)
+                    callee_ids = resolve_bare(callee)
             elif func_node and func_node.type == "field_expression":
                 # obj.method() / self.method()
                 p_node = func_node.child_by_field_name("field")
@@ -1219,44 +1649,45 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 if callee and obj == "self" and self_container:
                     qualified = f"{self_container}::{callee}"
                     if qualified in defined.get(callee, []):
-                        callee_id = f"{rel_path}::{qualified}"
-                    # Explicit container without the method: no fallback
-                    # to a unique unrelated definition.
+                        callee_ids = [f"{rel_path}::{qualified}"]
+                    # Explicit container without the method: no
+                    # fallback to a unique unrelated definition.
                 elif callee and callee in local_names:
-                    callee_id = resolve_bare(callee)
+                    callee_ids = resolve_bare(callee)
             elif func_node and func_node.type == "scoped_identifier":
                 # mod::func() or Type::method() or Self::method()
                 p_node = func_node.child_by_field_name("name")
                 path_node = func_node.child_by_field_name("path")
                 callee = node_text(src, p_node) if p_node else None
                 if callee and path_node is not None:
-                    callee_id = resolve_scoped(
-                        flatten_scoped(path_node), callee, self_container)
-            if callee_id:
-                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
-                if callee_id != caller_id:
-                    edges.append((caller_id, callee_id, "calls"))
+                    callee_ids = resolve_scoped(
+                        flatten_scoped(path_node), callee,
+                        self_container)
         elif node.type == "macro_invocation":
-            # name!(...) / path::name!(...): edge to the macro only
-            # when it is defined locally or imported by name/module.
-            # External macros (println!, format!) are explicitly
-            # unresolved — no phantom edge to a guessed file.
+            # name!(...) / path::name!(...): candidate edges to the
+            # macro when it is defined locally, imported, or in a
+            # local module path; external macros (println!,
+            # serde_json::json!) are dropped by the index-time
+            # existence check — no phantom edge to a guessed file.
             name_node = node.child_by_field_name("macro")
-            callee_id = None
-            if name_node is not None and name_node.type == "identifier":
+            if name_node is not None and \
+                    name_node.type == "identifier":
                 macro_name = node_text(src, name_node)
                 if macro_name in local_names:
-                    callee_id = resolve_bare(macro_name)
+                    callee_ids = resolve_bare(macro_name)
             elif name_node is not None and \
                     name_node.type == "scoped_identifier":
                 p_node = name_node.child_by_field_name("name")
                 path_node = name_node.child_by_field_name("path")
                 callee = node_text(src, p_node) if p_node else None
                 if callee and path_node is not None:
-                    callee_id = resolve_scoped(
-                        flatten_scoped(path_node), callee, self_container)
-            if callee_id:
-                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                    callee_ids = resolve_scoped(
+                        flatten_scoped(path_node), callee,
+                        self_container)
+        if callee_ids:
+            caller_id = f"{rel_path}::{enclosing}" if enclosing \
+                else f"{rel_path}::file"
+            for callee_id in callee_ids:
                 if callee_id != caller_id:
                     edges.append((caller_id, callee_id, "calls"))
         for child in node.children:
@@ -1265,7 +1696,6 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     find_calls(tree.root_node)
     symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
-
 
 def extract_symbols_and_edges(code: str, file_path: str, rel_path: str, lang: str = "python") -> tuple[list[Symbol], list[Edge]]:
     if lang == "python":
@@ -1333,6 +1763,20 @@ def _literal_str_list(node: Any) -> Optional[list]:
     return None
 
 
+def _ast_target_names(node: Any) -> list:
+    """Names bound by an assignment/for/with target node."""
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        names = []
+        for elt in node.elts:
+            names.extend(_ast_target_names(elt))
+        return names
+    if isinstance(node, ast.Starred):
+        return _ast_target_names(node.value)
+    return []
+
+
 def _python_wildcard_exports(project_dir: str, target_file: str,
                              symbols_set: set) -> tuple:
     """What `from <target> import *` binds, read from the target file.
@@ -1340,12 +1784,18 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
     Returns (exports, reexports, actual_file): exports is the set of
     names the wildcard binds, or None when that cannot be determined
     statically (target file missing/external, unparseable, or a
-    non-literal `__all__`) — callers treat None as explicitly
-    unresolved rather than guessing.  With a literal `__all__` it is
-    exactly that list; without one it is the public (non-underscore)
-    top-level names, defined or re-exported.  reexports maps a bound
-    name to (source_file, original_name) for names the target itself
-    imported; original_name is None for a bound submodule.
+    non-literal, conditional, or otherwise nested `__all__`) —
+    callers treat None as explicitly unresolved rather than guessing
+    from public names.  Only a plain top-level literal `__all__`
+    (optionally extended by a literal `+=`) is determinable; an
+    `__all__` assigned inside if/try/for/with, imported, deleted,
+    mutated (append/extend/...), or assigned through a `global`
+    declaration may or may not be the module's `__all__` at import
+    time.  With a literal `__all__` exports is exactly that list;
+    without one it is the public (non-underscore) module-level
+    names: defined, assigned, or re-exported.  reexports maps a
+    bound name to (source_file, original_name) for names the target
+    itself imported; original_name is None for a bound submodule.
     Reading the file (not just newly parsed symbols) keeps this
     correct on incremental runs where the target is unchanged.
     """
@@ -1368,6 +1818,180 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
     all_names: Optional[set] = None
     dynamic_all = False
     reexports: dict[str, tuple] = {}
+    bound_names: set = set()
+    direct = {id(stmt) for stmt in tree.body}
+
+    def record_import(stmt) -> None:
+        if isinstance(stmt, ast.ImportFrom):
+            if stmt.level:
+                src_file = _resolve_relative_module(
+                    actual, stmt.level, stmt.module)
+            elif stmt.module:
+                src_file = dotted_to_file(stmt.module)
+            else:
+                return
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue  # chained wildcard: not followed
+                reexports[alias.asname or alias.name] = (
+                    src_file, alias.name)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.asname:
+                    reexports[alias.asname] = (
+                        dotted_to_file(alias.name), None)
+                else:
+                    first = alias.name.split(".")[0]
+                    reexports[first] = (dotted_to_file(first), None)
+
+    def visit_module(node) -> None:
+        """Walk module-level code (not function/class bodies).
+
+        Collects bound/re-exported names from conditional blocks as
+        well as plain top-level statements, and flags any `__all__`
+        binding that is not a plain top-level literal assignment.
+        """
+        nonlocal dynamic_all
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                  ast.ClassDef, ast.Lambda)):
+                # Decorators/defaults/bases still evaluate at module
+                # level: a walrus `__all__` there is a module binding.
+                # A walrus in the body is function/class local.
+                header: list = []
+                if isinstance(child, (ast.FunctionDef,
+                                      ast.AsyncFunctionDef,
+                                      ast.ClassDef)):
+                    header.extend(child.decorator_list)
+                if isinstance(child, (ast.FunctionDef,
+                                      ast.AsyncFunctionDef,
+                                      ast.Lambda)):
+                    header.extend(child.args.defaults)
+                    header.extend(d for d in child.args.kw_defaults
+                                  if d is not None)
+                if isinstance(child, ast.ClassDef):
+                    header.extend(child.bases)
+                    header.extend(k.value for k in child.keywords)
+                for part in header:
+                    for sub in ast.walk(part):
+                        if isinstance(sub, ast.NamedExpr) and \
+                                isinstance(sub.target, ast.Name) and \
+                                sub.target.id == "__all__":
+                            dynamic_all = True
+                if isinstance(child, (ast.FunctionDef,
+                                      ast.AsyncFunctionDef)):
+                    # `global __all__` + assignment in the body can
+                    # replace the module __all__ when called.
+                    stack = list(child.body)
+                    has_global = False
+                    assigns_all = False
+                    while stack:
+                        n = stack.pop()
+                        if isinstance(n, (ast.FunctionDef,
+                                          ast.AsyncFunctionDef,
+                                          ast.ClassDef, ast.Lambda)):
+                            continue
+                        if isinstance(n, ast.Global) and \
+                                "__all__" in n.names:
+                            has_global = True
+                        if isinstance(n, (ast.Assign, ast.AnnAssign,
+                                          ast.AugAssign)):
+                            tgts = n.targets if isinstance(
+                                n, ast.Assign) else [n.target]
+                            if any("__all__" in _ast_target_names(t)
+                                   for t in tgts):
+                                assigns_all = True
+                        stack.extend(ast.iter_child_nodes(n))
+                    if has_global and assigns_all:
+                        dynamic_all = True
+                continue
+            plain_all_stmt = id(child) in direct and isinstance(
+                child, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+            if isinstance(child, (ast.Assign, ast.AnnAssign,
+                                  ast.AugAssign)):
+                tgts = child.targets if isinstance(
+                    child, ast.Assign) else [child.target]
+                names = [nm for t in tgts
+                         for nm in _ast_target_names(t)]
+                if isinstance(child, ast.AnnAssign) and \
+                        child.value is None:
+                    # Annotation alone does not bind the name.
+                    names = []
+                bound_names.update(names)
+                if "__all__" in names and not plain_all_stmt:
+                    dynamic_all = True
+                if isinstance(child, ast.AugAssign) and \
+                        "__all__" in names and \
+                        not isinstance(child.op, ast.Add):
+                    dynamic_all = True
+            elif isinstance(child, (ast.For, ast.AsyncFor)):
+                names = _ast_target_names(child.target)
+                bound_names.update(names)
+                if "__all__" in names:
+                    dynamic_all = True
+            elif isinstance(child, (ast.With, ast.AsyncWith)):
+                for item in child.items:
+                    if item.optional_vars is not None:
+                        names = _ast_target_names(item.optional_vars)
+                        bound_names.update(names)
+                        if "__all__" in names:
+                            dynamic_all = True
+            elif isinstance(child, ast.ExceptHandler):
+                if child.name:
+                    bound_names.add(child.name)
+                    if child.name == "__all__":
+                        dynamic_all = True
+            elif isinstance(child, ast.NamedExpr):
+                names = _ast_target_names(child.target)
+                bound_names.update(names)
+                if "__all__" in names:
+                    dynamic_all = True
+            elif isinstance(child, ast.Delete):
+                for t in child.targets:
+                    if "__all__" in _ast_target_names(t):
+                        dynamic_all = True
+                    if isinstance(t, ast.Subscript) and \
+                            isinstance(t.value, ast.Name) and \
+                            t.value.id == "__all__":
+                        dynamic_all = True
+            elif isinstance(child, (ast.Import, ast.ImportFrom)):
+                record_import(child)
+                for alias in child.names:
+                    bound = alias.asname or (
+                        alias.name.split(".")[0]
+                        if isinstance(child, ast.Import)
+                        else alias.name)
+                    if bound == "__all__":
+                        dynamic_all = True
+            elif isinstance(child, (ast.MatchAs, ast.MatchStar)):
+                if child.name:
+                    bound_names.add(child.name)
+                    if child.name == "__all__":
+                        dynamic_all = True
+            elif isinstance(child, ast.MatchMapping):
+                if child.rest:
+                    bound_names.add(child.rest)
+                    if child.rest == "__all__":
+                        dynamic_all = True
+            # Mutating __all__ in place (append/extend/insert/...)
+            # or by subscript makes its contents undeterminable here.
+            if isinstance(child, ast.Call) and \
+                    isinstance(child.func, ast.Attribute) and \
+                    isinstance(child.func.value, ast.Name) and \
+                    child.func.value.id == "__all__":
+                dynamic_all = True
+            if isinstance(child, (ast.Assign, ast.AugAssign,
+                                  ast.AnnAssign)):
+                tgts = child.targets if isinstance(
+                    child, ast.Assign) else [child.target]
+                if any(isinstance(t, ast.Subscript) and
+                       isinstance(t.value, ast.Name) and
+                       t.value.id == "__all__" for t in tgts):
+                    dynamic_all = True
+            visit_module(child)
+
+    visit_module(tree)
+    # Plain top-level literal __all__ handling, in statement order.
     for stmt in tree.body:
         targets: list = []
         value = None
@@ -1388,33 +2012,15 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
                 all_names.update(literal)
             else:
                 all_names = set(literal)
-        elif isinstance(stmt, ast.ImportFrom):
-            if stmt.level:
-                src_file = _resolve_relative_module(
-                    actual, stmt.level, stmt.module)
-            elif stmt.module:
-                src_file = dotted_to_file(stmt.module)
-            else:
-                continue
-            for alias in stmt.names:
-                if alias.name == "*":
-                    continue  # chained wildcard: not followed
-                reexports[alias.asname or alias.name] = (
-                    src_file, alias.name)
-        elif isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                if alias.asname:
-                    reexports[alias.asname] = (
-                        dotted_to_file(alias.name), None)
-                else:
-                    first = alias.name.split(".")[0]
-                    reexports[first] = (dotted_to_file(first), None)
 
     if dynamic_all:
         return None, reexports, actual
     if all_names is not None:
         return all_names, reexports, actual
-    exports = {name for name in reexports if not name.startswith("_")}
+    exports = {name for name in reexports
+               if not name.startswith("_")}
+    exports.update(name for name in bound_names
+                   if not name.startswith("_"))
     prefix = actual + "::"
     for sym_id in symbols_set:
         if sym_id.startswith(prefix):
@@ -1427,59 +2033,86 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
 
 def resolve_wildcard_edges(edges: list, symbols_set: set,
                            project_dir: str) -> tuple[list, int]:
-    """Resolve `__wildcard__::name` placeholder edges to real symbols.
+    """Resolve `__wildcard__::` placeholder edges to real symbols.
 
     extract_python emits a placeholder when a bare/attribute call or
-    class base in a `from mod import *` file names something not
-    defined or explicitly imported there.  The last wildcard target
-    that exports the name wins (later imports shadow earlier ones,
-    as in Python); a target whose exports cannot be determined
-    statically, or that exports the name without a matching symbol
-    (a constant, a chained wildcard), makes the edge explicitly
-    unresolved.  Unresolved placeholders are dropped, never stored.
+    class base in a `from mod import *` file may be bound by the
+    wildcard.  The placeholder payload is either a plain qualified
+    name (legacy: resolve against the caller's wildcard targets,
+    last exporting target wins) or a JSON binding-chain spec from
+    resolve_reference(): each wildcard layer either binds the name
+    (it exports it: edge to that symbol, or unresolved when the
+    exported name has no symbol, e.g. a constant), leaves the
+    earlier binding standing (it does not export the name: fall
+    through to the fallback spec), or makes the reference
+    unresolved (exports undeterminable: dynamic/conditional
+    `__all__`, missing/external target — no fallback guessing).
+    Unresolved placeholders are dropped, never stored.
     Returns (kept_edges, resolved_count).
     """
     cache: dict[str, tuple] = {}
+
+    def exports_of(target: str) -> tuple:
+        if target not in cache:
+            cache[target] = _python_wildcard_exports(
+                project_dir, target, symbols_set)
+        return cache[target]
+
+    def eval_spec(spec: dict) -> Optional[str]:
+        if "id" in spec:
+            return spec["id"]
+        target = spec["wildcard"]
+        qualified = spec["qualified"]
+        first, sep, rest = qualified.partition(".")
+        remainder = "." + rest if sep else ""
+        exports, reexports, actual = exports_of(target)
+        if exports is None:
+            return None  # undeterminable: unresolved, no guessing
+        if first not in exports:
+            return eval_spec(spec.get("fallback") or {"id": None})
+        candidate = f"{actual}::{first}{remainder}"
+        if candidate in symbols_set:
+            return candidate
+        if first in reexports:
+            src_file, original = reexports[first]
+            if original is not None:
+                cand = f"{src_file}::{original}{remainder}"
+                if cand in symbols_set:
+                    return cand
+                if src_file.endswith(".py"):
+                    pkg_cand = (src_file[:-3] + "/__init__.py::"
+                                + original + remainder)
+                    if pkg_cand in symbols_set:
+                        return pkg_cand
+            elif remainder:
+                # Bound submodule: sub.func() -> sub.py::func.
+                cand = f"{src_file}::{remainder[1:]}"
+                if cand in symbols_set:
+                    return cand
+        # Exported but no matching symbol (a constant, an assigned
+        # alias, a chained wildcard): it shadows the fallback
+        # binding, so the reference is unresolved, not the fallback.
+        return None
+
     kept: list = []
     resolved = 0
     for frm, to, kind in edges:
         if not to.startswith("__wildcard__::"):
             kept.append((frm, to, kind))
             continue
-        qualified = to[len("__wildcard__::"):]
-        first, sep, rest = qualified.partition(".")
-        remainder = "." + rest if sep else ""
-        caller_file = frm.partition("::")[0]
-        resolved_id = None
-        for target in reversed(_WILDCARD_IMPORTS.get(caller_file, [])):
-            if target not in cache:
-                cache[target] = _python_wildcard_exports(
-                    project_dir, target, symbols_set)
-            exports, reexports, actual = cache[target]
-            if exports is None:
-                break  # undeterminable: unresolved, no guessing
-            if first not in exports:
+        payload = to[len("__wildcard__::"):]
+        if payload.startswith("{"):
+            try:
+                spec = json.loads(payload)
+            except ValueError:
                 continue
-            candidate = f"{actual}::{first}{remainder}"
-            if candidate in symbols_set:
-                resolved_id = candidate
-            elif first in reexports:
-                src_file, original = reexports[first]
-                if original is not None:
-                    cand = f"{src_file}::{original}{remainder}"
-                    if cand in symbols_set:
-                        resolved_id = cand
-                    elif src_file.endswith(".py"):
-                        pkg_cand = (src_file[:-3] + "/__init__.py::"
-                                    + original + remainder)
-                        if pkg_cand in symbols_set:
-                            resolved_id = pkg_cand
-                elif remainder:
-                    # Bound submodule: sub.func() -> sub.py::func.
-                    cand = f"{src_file}::{remainder[1:]}"
-                    if cand in symbols_set:
-                        resolved_id = cand
-            break  # the exporting target shadows earlier wildcards
+        else:
+            caller_file = frm.partition("::")[0]
+            spec = {"id": None}
+            for target in _WILDCARD_IMPORTS.get(caller_file, []):
+                spec = {"wildcard": target, "qualified": payload,
+                        "fallback": spec}
+        resolved_id = eval_spec(spec)
         if resolved_id is not None:
             kept.append((frm, resolved_id, kind))
             resolved += 1
@@ -1554,6 +2187,144 @@ def resolve_go_edges(edges: list, symbols_set: set,
     return kept, resolved
 
 
+def resolve_rust_edges(edges: list, symbols_set: set) -> tuple[list, int]:
+    """Drop Rust candidate edges whose target does not exist.
+
+    extract_rust emits every plausible candidate for a scoped or
+    imported path (helper.rs vs helper/mod.rs, main.rs vs lib.rs,
+    symbol-in-parent vs submodule file, local module vs external
+    crate) because one file cannot tell which is real.  Here, with
+    the whole project's symbol set, a candidate is kept only when
+    its target symbol actually exists — the same existence check
+    Go placeholders get.  External crates/macros
+    (`use external_crate::foo; foo()`, `serde_json::json!`,
+    `crate::nonexistent::bar()`) therefore produce no stored
+    phantom edge, while a local module that really defines the
+    name keeps its edge.  `implements` edges also require the
+    implementing type to exist, so `impl Display for String`
+    fabricates neither end.  Returns (kept_edges, dropped_count).
+    """
+    kept: list = []
+    dropped = 0
+    for frm, to, kind in edges:
+        if frm.partition("::")[0].endswith(".rs") and (
+                to not in symbols_set
+                or (kind == "implements" and frm not in symbols_set)):
+            dropped += 1
+            continue
+        kept.append((frm, to, kind))
+    return kept, dropped
+
+
+def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
+    """Files whose change can change this file's stored edges.
+
+    Returns dependency tokens: exact project-relative paths, or a
+    directory prefix ending in "/" for Go packages (any file in the
+    package directory).  Incremental indexing reindexes the
+    transitive importers of a changed/new/deleted file, because
+    several resolutions are decided at index time from other files:
+    Python wildcard exports (and re-export chains), Rust candidate
+    existence, Go package membership.  Without this, changing a
+    wildcard target while the caller is unchanged left the caller's
+    old edge in place (or missing a new one) where a force index
+    would drop/add it.
+
+    For Python this also refreshes _REEXPORTS[rel_path] from the
+    file's imports, so re-export resolution works when the
+    re-exporting file itself is unchanged.
+    """
+    deps: set = set()
+    rel_posix = rel_path.replace("\\", "/")
+
+    def add_py_module(target_file: str) -> None:
+        deps.add(target_file)
+        if target_file.endswith(".py"):
+            deps.add(target_file[:-3] + "/__init__.py")
+
+    if lang == "python":
+        reexports: dict[str, tuple] = {}
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, ValueError):
+            _REEXPORTS[rel_path] = reexports
+            return deps
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.level:
+                    target_file = _resolve_relative_module(
+                        rel_posix, node.level, node.module)
+                elif node.module:
+                    target_file = dotted_to_file(node.module)
+                else:
+                    continue
+                add_py_module(target_file)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    reexports[alias.asname or alias.name] = (
+                        target_file, alias.name)
+                    # `from pkg import sub` may bind pkg/sub.py.
+                    if target_file.endswith(".py"):
+                        base = target_file[:-3]
+                        deps.add(f"{base}/{alias.name}.py")
+                        deps.add(f"{base}/{alias.name}/__init__.py")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split(".")
+                    for i in range(1, len(parts) + 1):
+                        add_py_module(
+                            dotted_to_file(".".join(parts[:i])))
+        _REEXPORTS[rel_path] = reexports
+        return deps
+    if lang == "rust":
+        _symbols, edges = extract_rust(code, rel_path)
+        for _frm, to, _kind in edges:
+            target_file = to.partition("::")[0]
+            if target_file.endswith(".rs") and \
+                    target_file != rel_posix:
+                deps.add(target_file)
+        return deps
+    if lang == "go":
+        _symbols, edges = extract_go(code, rel_path)
+        for _frm, to, _kind in edges:
+            import_path = to.partition("::")[0]
+            if import_path.endswith(".go"):
+                continue
+            # Package directory is a suffix of the import path
+            # (exact with go.mod, longest suffix without): depend
+            # on every suffix directory; false positives only cost
+            # a reindex of this file.
+            parts = import_path.split("/")
+            for i in range(len(parts)):
+                deps.add("/".join(parts[i:]) + "/")
+        return deps
+    if lang in ("javascript", "typescript"):
+        _symbols, edges = extract_js_ts(code, rel_path, lang)
+        for _frm, to, _kind in edges:
+            target_file = to.partition("::")[0]
+            if target_file != rel_posix:
+                deps.add(target_file)
+        # Import/re-export specifiers with no call edge still make
+        # this file's resolution depend on the target file.
+        file_dir = posixpath.dirname(rel_posix)
+        for m in re.finditer(
+                r"""(?:from\s+|import\s*\(?\s*|require\s*\(\s*)"""
+                r"""['"](\.[^'"]+)['"]""", code):
+            spec = m.group(1)
+            joined = posixpath.normpath(
+                posixpath.join(file_dir, spec)) if file_dir else \
+                posixpath.normpath(spec)
+            if joined.startswith("../"):
+                continue
+            deps.add(joined)
+            for ext in (".js", ".ts", ".tsx"):
+                deps.add(joined + ext)
+                deps.add(joined + "/index" + ext)
+        return deps
+    return deps
+
+
 def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
     # Validate before opening (let alone pruning) any DB: a typo'd
     # project path walks zero files, and without this check the
@@ -1574,6 +2345,23 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
     conn = connect(db_path)
     cur = conn.cursor()
+
+    global _REEXPORTS, _WILDCARD_IMPORTS, _IMPORT_MAP
+    # import_map=None means auto-detect `.litecodegraph.json` at the
+    # project root (not cwd); pass {} to explicitly disable it.
+    _IMPORT_MAP = load_import_map(None, project_dir) \
+        if import_map is None else import_map
+    # Resolution also depends on go.mod (Go package mapping) and the
+    # import map; if either changes, stored edges may be stale in
+    # ways per-file invalidation cannot see, so force one reindex.
+    try:
+        with open(os.path.join(project_dir, "go.mod"),
+                  errors="replace") as f:
+            _go_mod = f.read()
+    except OSError:
+        _go_mod = ""
+    config_fingerprint = hashlib.sha256(json.dumps(
+        [_IMPORT_MAP, _go_mod], sort_keys=True).encode()).hexdigest()
 
     if not force:
         # ID-version guard: a populated DB without the current
@@ -1596,12 +2384,21 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
             "SELECT value FROM meta WHERE key = 'project_root'").fetchone()
         if has_symbols and root_row is not None and root_row[0] != project_dir:
             force = True
+        config_row = cur.execute(
+            "SELECT value FROM meta WHERE key = 'config_fingerprint'"
+        ).fetchone()
+        if has_symbols and config_row is not None and \
+                config_row[0] != config_fingerprint:
+            force = True
 
     if force:
         cur.execute("DELETE FROM edges")
         cur.execute("DELETE FROM symbols")
         cur.execute("DELETE FROM files")
         cur.execute("DELETE FROM symbols_fts")
+        cur.execute(
+            "DELETE FROM meta WHERE key LIKE 'deps:%' "
+            "OR key LIKE 'reexports:%'")
         conn.commit()
         existing: dict[str, tuple] = {}
     else:
@@ -1616,34 +2413,60 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
             if Path(f).suffix.lower() in supported_exts:
                 py_files.append(os.path.join(root, f))
 
-    global _REEXPORTS, _WILDCARD_IMPORTS, _IMPORT_MAP
     _REEXPORTS = {}
     _WILDCARD_IMPORTS = {}
-    # import_map=None means auto-detect `.litecodegraph.json` at the
-    # project root (not cwd); pass {} to explicitly disable it.
-    _IMPORT_MAP = load_import_map(None, project_dir) if import_map is None else import_map
     all_symbols: list[Symbol] = []
     all_edges: list[Edge] = []
     all_files: list[tuple[str, str, float, int, str]] = []
+    # Per-file dependency tokens / re-export tables persisted in
+    # meta (`deps:<rel>`, `reexports:<rel>`), so an incremental run
+    # knows which unchanged importers a changed file invalidates
+    # without re-parsing the whole project.  DBs predating this
+    # have no entries: those files are scanned once below and the
+    # entries stored for next time.
+    stored_deps: dict[str, set] = {}
+    meta_updates: dict[str, str] = {}
+    meta_deletes: set = set()
+    current_rel_paths = {os.path.relpath(f, project_dir)
+                         for f in py_files}
+    deleted_paths = set(existing.keys()) - current_rel_paths
+    if not force:
+        for key, value in cur.execute(
+                "SELECT key, value FROM meta WHERE key LIKE 'deps:%' "
+                "OR key LIKE 'reexports:%'"):
+            rel = key.partition(":")[2]
+            if rel not in current_rel_paths:
+                continue
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                continue
+            if key.startswith("deps:"):
+                stored_deps[rel] = set(parsed)
+            elif isinstance(parsed, dict):
+                _REEXPORTS[rel] = {
+                    name: tuple(entry)
+                    for name, entry in parsed.items()}
 
     t0 = time.time()
-    # Identify files to re-index (changed or new)
-
-    # Prune deleted files
-    current_rel_paths = {os.path.relpath(f, project_dir) for f in py_files}
-    deleted_paths = set(existing.keys()) - current_rel_paths
+    # Prune deleted files.  Incoming edges are re-resolved by
+    # invalidating their importers below (dependency tokens name
+    # the deleted file), keeping incremental == force indexing:
+    # a wildcard/Rust/Go edge to a deleted target drops, an
+    # explicit Python import edge is re-emitted as force would.
     if deleted_paths:
         for dp in deleted_paths:
             cur.execute("DELETE FROM files WHERE path = ?", (dp,))
             cur.execute("DELETE FROM symbols WHERE file = ?", (dp,))
-            # Outgoing edges only: incoming edges are source-faithful
-            # (callers still import the deleted module) and heal if the
-            # file is recreated, keeping incremental == force indexing.
             cur.execute(
                 "DELETE FROM edges WHERE substr(from_id, 1, length(?) + 2) = ? || '::'",
                 (dp, dp),
             )
+            meta_deletes.add(f"deps:{dp}")
+            meta_deletes.add(f"reexports:{dp}")
     to_reindex = []
+    unchanged = []
+    unchanged_deps: dict[str, set] = {}
     code_cache: dict[str, str] = {}
     for full in py_files:
         rel = os.path.relpath(full, project_dir)
@@ -1657,9 +2480,49 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
                 continue
             file_hash = hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()
             if existing[rel][1] is not None and file_hash == existing[rel][1]:
+                unchanged.append((full, rel, st))
+                if rel in stored_deps:
+                    unchanged_deps[rel] = stored_deps[rel]
+                else:
+                    # No persisted dependencies (older DB): scan
+                    # once so invalidation below is still correct.
+                    lang = detect_language(full) or "unknown"
+                    deps = _dependency_targets(code, rel, lang)
+                    unchanged_deps[rel] = deps
+                    meta_updates[f"deps:{rel}"] = json.dumps(
+                        sorted(deps))
+                    reexports = _REEXPORTS.get(rel, {})
+                    if reexports:
+                        meta_updates[f"reexports:{rel}"] = json.dumps(
+                            {k: list(v)
+                             for k, v in reexports.items()})
                 continue
             code_cache[rel] = code
         to_reindex.append((full, rel, st))
+
+    # Invalidate unchanged importers of changed/new/deleted files,
+    # transitively: their stored edges were resolved against the
+    # old state of those files (wildcard exports, Rust candidate
+    # existence, Go package membership, re-export chains), so
+    # leaving them would make incremental != force.  E.g. lib.py
+    # renames the helper app.py wildcard-imports: app.py is
+    # unchanged but must be re-resolved or its stale edge remains.
+    affected = {rel for _full, rel, _st in to_reindex} | deleted_paths
+    invalidated = []
+    remaining = {rel: (full, st) for full, rel, st in unchanged}
+    progress = True
+    while progress:
+        progress = False
+        for rel in list(remaining):
+            deps = unchanged_deps.get(rel, set())
+            if any(token == path or (token.endswith("/")
+                                     and path.startswith(token))
+                   for token in deps for path in affected):
+                full, st = remaining.pop(rel)
+                invalidated.append((full, rel, st))
+                affected.add(rel)
+                progress = True
+    to_reindex.extend(invalidated)
 
     # Purge old data for files being re-indexed
     if to_reindex and not force:
@@ -1681,10 +2544,24 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
                 continue
         file_hash = hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()
         lang = detect_language(full) or "unknown"
+        # Drop any persisted re-export/wildcard state for this file
+        # before re-extracting, so stale entries from its previous
+        # contents cannot leak into resolution.
+        _REEXPORTS.pop(rel, None)
+        _WILDCARD_IMPORTS.pop(rel, None)
         symbols, edges = extract_symbols_and_edges(code, full, rel, lang)
         all_symbols.extend(symbols)
         all_edges.extend(edges)
         all_files.append((rel, lang, st.st_mtime, st.st_size, file_hash))
+        deps = _dependency_targets(code, rel, lang)
+        meta_updates[f"deps:{rel}"] = json.dumps(sorted(deps))
+        reexports = _REEXPORTS.get(rel, {}) if lang == "python" else {}
+        if reexports:
+            meta_updates[f"reexports:{rel}"] = json.dumps(
+                {k: list(v) for k, v in reexports.items()})
+            meta_deletes.discard(f"reexports:{rel}")
+        else:
+            meta_deletes.add(f"reexports:{rel}")
 
     # Resolve re-export chains for targets that don't resolve directly.
     # The symbol set includes unchanged files still in the DB (after
@@ -1699,6 +2576,10 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     # Go cross-package placeholders -> real IDs or dropped (never stored).
     all_edges, go_edges_resolved = resolve_go_edges(
         all_edges, symbols_set, project_dir)
+    # Rust candidate edges -> kept only when the target symbol
+    # exists (external crates/macros drop, never stored phantom).
+    all_edges, rust_edges_dropped = resolve_rust_edges(
+        all_edges, symbols_set)
 
     # Batch inserts
     cur.executemany(
@@ -1718,10 +2599,16 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     cur.execute("INSERT INTO symbols_fts(rowid, name, file, kind) SELECT rowid, name, file, kind FROM symbols")
     indexed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     cur.executemany(
+        "DELETE FROM meta WHERE key = ?",
+        [(k,) for k in sorted(meta_deletes - set(meta_updates))],
+    )
+    cur.executemany(
         "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
         [("id_version", ID_VERSION),
          ("project_root", project_dir),
-         ("indexed_at", indexed_at)],
+         ("indexed_at", indexed_at),
+         ("config_fingerprint", config_fingerprint)]
+        + sorted(meta_updates.items()),
     )
     conn.commit()
     conn.close()
@@ -1735,6 +2622,8 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         "reexports_followed": reexports_followed,
         "wildcard_edges_resolved": wildcard_edges_resolved,
         "go_edges_resolved": go_edges_resolved,
+        "rust_edges_dropped": rust_edges_dropped,
+        "invalidated": len(invalidated),
         "elapsed_s": round(elapsed, 2),
         "db": db_path,
         "project_root": project_dir,

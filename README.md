@@ -46,10 +46,10 @@ no probabilistic ranking.
 
 | Language | Status | Notes |
 |---|---|---|
-| Python | ◐ Partial | functions, classes, methods, imports (incl. aliases and `import *`, honoring a literal `__all__` or public exports), attribute calls, AST class bases (keyword arguments and subscript type arguments are not bases); dynamic dispatch and `from . import submodule` module-vs-symbol ambiguity are unresolved |
+| Python | ◐ Partial | functions, classes, methods, imports (incl. aliases and `import *`, honoring a plain top-level literal `__all__` or public exports, with module binding order: a wildcard shadows earlier local/explicit bindings it exports), attribute calls, AST class bases (keyword arguments and subscript type arguments are not bases); dynamic dispatch, conditional/dynamic `__all__`, and `from . import submodule` module-vs-symbol ambiguity are unresolved |
 | JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports (incl. aliases), TSX; bare/external imports are unresolved (no fabricated edge); no `require`, namespace-import, re-export, or heritage edges yet |
 | Go | ◐ Partial | functions, methods, imports (incl. aliases); cross-package calls within the module resolve to real symbols, external/unresolved imports produce no edge |
-| Rust | ◐ Partial | functions, structs, traits/impls, `use` imports incl. nested/aliased trees (`use crate::helper::{square, cube as cb}`), cross-module calls, local/imported macro invocations; wildcard `use` and external crates/macros are unresolved, and module files follow the `<path>.rs` convention (`mod.rs` layout not resolved) |
+| Rust | ◐ Partial | functions, structs, traits/impls, `use` imports incl. nested/aliased trees (`use crate::helper::{square, cube as cb}`), cross-module calls with file-as-module `self::`/`super::` semantics (`main.rs`/`lib.rs` root, `mod.rs`, `helper.rs` submodules in `helper/`), local/imported macro invocations; wildcard `use` is unresolved and external crates/macros produce no edge (candidate targets are dropped at index time when the symbol does not exist) |
 
 ## Install
 
@@ -172,7 +172,10 @@ queries are indexed SQLite lookups. No benchmark harness is published yet,
 so no index-time numbers are claimed here.
 
 Incremental indexing: re-running `index` skips unchanged files (mtime +
-content-hash check). Use `--force` to clear and rebuild.
+content-hash check), but re-resolves unchanged importers of a
+changed/new/deleted file (transitively), so changing a wildcard target
+or a Rust/Go target symbol updates callers exactly as a force index
+would. Use `--force` to clear and rebuild.
 
 ## Architecture
 

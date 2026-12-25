@@ -37,6 +37,22 @@ All notable changes to litecodegraph.
   once, at its shortest hop; cycles no longer repeat nodes) and
   chunks its `IN (...)` placeholders. README downgrades Python
   from "Full" to "Partial" with the remaining limitations named.
+  Follow-up review fixes on the same PR: Rust candidate edges are
+  dropped at index time when the target symbol does not exist
+  (external crates/macros and `crate::nonexistent` fabricate no
+  phantom edge, like Go), and `self::`/`super::` follow
+  file-as-module semantics (`src/helper.rs` submodules in
+  `src/helper/`, `super::` from `src/sub.rs` is `src/helper.rs`,
+  `mod.rs` layouts resolve). Python wildcard resolution honors
+  module binding order (an earlier local/explicit binding is
+  shadowed by a wildcard that exports the name and stands when it
+  does not; a conditional/nested/dynamic `__all__` is unresolved,
+  not a public-names fallback). Incremental indexing persists
+  per-file dependency tokens and re-resolves transitive importers
+  of changed/new/deleted files, so a wildcard (or Rust/Go) target
+  change with an unchanged caller matches a force index;
+  `index_project` also reports `rust_edges_dropped` and
+  `invalidated` counts.
 - **JS/TS + Go resolver honesty** (Phase 3 PR B): `.tsx` files are
   parsed with the TSX grammar (selected by extension), so JSX no
   longer eats symbols. `import {original as alias}` calls now edge
