@@ -5,6 +5,53 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+### Fixed
+- **Docs honesty pass, completed** (external audit D01–D04): the FAQ,
+  how-it-works, and languages pages (plus issue/PR templates and
+  CONTRIBUTING) no longer promise "never fabricates an edge",
+  force-index equivalence, or single-pass indexing more strongly
+  than the README; all now carry the same qualified wording
+  (conservative resolution as intent, known exceptions named).
+  MCP docs now state that indexing does not bind later queries —
+  pass the returned `db` explicitly or launch the server inside
+  the project — and the privacy wording names the MCP-client
+  boundary.
+- **DB-controlled project root is validated, not trusted** (S02):
+  `show` checks the stored root exists, is a directory, and
+  matches the binding the DB was resolved through before reading
+  source; a crafted DB cannot redirect source reads to a root of
+  its own choosing, and source is only returned when its content
+  hash matches the indexed hash.
+- **Queries are read-only** (S03): CLI/MCP query tools, `export`,
+  and `diff` open the DB with SQLite `mode=ro`, run no schema
+  creation or migration, and error on a missing or non-index
+  explicit `--db` without mutating it. Legacy DBs without
+  `meta`/FTS still answer queries.
+- **Symlinked files escaping the project root are not indexed**
+  (S04): directory symlinks are never followed; a file symlink
+  resolving inside the root is indexed under the link's path; one
+  resolving outside is neither indexed nor read and is reported
+  in `skipped_outside_root`. The same policy covers `watch`,
+  config reads, and `show`.
+- **`--force` refuses non-index destinations** (S07): indexing
+  into an existing file that is not a litecodegraph database (a
+  plain-text file, a foreign SQLite file) errors and leaves it
+  untouched instead of overwriting it.
+- **Unreadable `go.mod` is not treated as absent** (N06): Go
+  cross-package edges drop instead of being guessed by
+  directory-suffix matching, and indexing reports incomplete.
+- **Deleted source is not reported fresh** (N09): `show` reports
+  `stale: true` with an explicit `source_status`
+  (`fresh`/`modified`/`missing`/`unreadable`/`outside_project`/
+  `unverified`) and withholds unverified source.
+- **Incompleteness is persisted and surfaced** (N05): the DB
+  records `index_complete`/`index_failed`, `stats` JSON gains
+  `complete`/`failed` and `show` JSON gains
+  `index_complete`/`index_failed` (additive; `complete: null`
+  means a pre-tracking DB), the CLI `index` command exits nonzero
+  on an incomplete index after printing the result, and the MCP
+  index tool returns `isError` for one.
+
 ## 0.5.2 — 2026-12-25
 
 ### Fixed

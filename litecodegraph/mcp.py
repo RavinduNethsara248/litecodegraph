@@ -25,7 +25,7 @@ import os
 from litecodegraph import __version__
 from litecodegraph.core import (
     default_db_path,
-    connect,
+    connect_readonly,
     index_project,
     query_callers,
     query_blast,
@@ -100,17 +100,21 @@ def _handle_tool(name: str, args: dict) -> str:
         try:
             out_db = db_path or default_db_path(args["path"])
             result = index_project(args["path"], out_db, force=args.get("force", False))
-            return json.dumps(result, indent=2), False
+            # An incomplete index is an error result, not apparent
+            # success; the payload still carries failed/complete.
+            return json.dumps(result, indent=2), bool(result.get("failed"))
         except Exception as e:
             return f"ERROR: {e}", True
 
     # For query tools, resolve the db
     try:
         resolved = _find_db(db_path)
-    except FileNotFoundError as e:
+        # Queries are read-only: no schema creation/migration,
+        # and a non-index file errors instead of being mutated.
+        conn = connect_readonly(resolved)
+    except Exception as e:
         return f"ERROR: {e}", True
 
-    conn = connect(resolved)
     try:
         if name == "codegraph_search":
             return query_search(conn, args["query"]), False
@@ -120,6 +124,8 @@ def _handle_tool(name: str, args: dict) -> str:
             return query_blast(conn, args["target"], hops=args.get("hops", 2)), False
         if name == "codegraph_stats":
             return query_stats(conn), False
+    except Exception as e:
+        return f"ERROR: {e}", True
     finally:
         conn.close()
     return f"ERROR: unknown tool '{name}'", True

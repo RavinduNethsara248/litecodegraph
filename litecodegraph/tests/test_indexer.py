@@ -1887,3 +1887,345 @@ def test_show_withholds_stale_source(tmp_path):
     assert stale["source"] == "", stale
     assert "changed since indexing" in query_show(conn, "alpha")
     conn.close()
+
+
+# ── PR A: trust boundary + docs honesty (Astra v3 D01-D04, S02-S04,
+#    S07, N05, N06, N09) ────────────────────────────────────────────────────
+
+def test_docs_do_not_promise_what_readme_qualified():
+    """D01-D04: supporting docs/templates must not promise
+    no-fabricated-edges, force equivalence, or single-pass indexing
+    more strongly than the README, and MCP docs must not imply
+    indexing binds later queries."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    docs = {name: (root / name).read_text() for name in (
+        "README.md", "docs/faq.md", "docs/how-it-works.md",
+        "docs/languages.md", "docs/mcp.md", "CONTRIBUTING.md",
+        ".github/ISSUE_TEMPLATE/feature_request.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md")}
+    for name, text in docs.items():
+        assert "never fabricates an edge" not in text, name
+        assert "single local pass" not in text, name
+        assert "matches a `--force` rebuild" not in text, name
+        assert "exactly as a force index would" not in text, name
+    for name in ("docs/faq.md", "docs/how-it-works.md",
+                 "docs/languages.md"):
+        assert "not yet a" in docs[name] and "guarantee" in docs[name], name
+        assert "unique-name heuristic" in docs[name], name
+    assert "does **not** change the server's working" in docs["docs/mcp.md"]
+    assert "your\nAI client controls" in docs["docs/faq.md"]
+
+
+def test_crafted_db_root_cannot_redirect_source_reads(tmp_path, monkeypatch):
+    """S02: meta.project_root is DB-controlled.  A stored root that
+    disagrees with the independently established binding, does not
+    exist, or contradicts the default DB filename binding must not
+    enable reading source from elsewhere; the legitimate root
+    still reads fresh."""
+    from litecodegraph.core import connect_readonly
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    secret_dir = tmp_path / "elsewhere"
+    secret_dir.mkdir()
+    (secret_dir / "secret.py").write_text(
+        "def secret_fn():\n    return 'outside-the-project'\n")
+    conn.execute(
+        "UPDATE meta SET value = ? WHERE key = 'project_root'",
+        (str(secret_dir),))
+    conn.execute(
+        "INSERT OR REPLACE INTO symbols"
+        " (id, name, kind, file, line_start, line_end)"
+        " VALUES ('secret.py::secret_fn', 'secret_fn', 'function',"
+        " 'secret.py', 1, 2)")
+    conn.commit()
+    shown = json.loads(query_show(
+        conn, "secret_fn", as_json=True, expected_root=str(proj)))
+    assert shown["source"] == "", shown
+    assert shown["source_status"] == "outside_project", shown
+    assert shown["stale"] is True, shown
+    assert "outside-the-project" not in json.dumps(shown)
+
+    # Nonexistent stored root: unverified, no caller-root fallback.
+    conn.execute(
+        "UPDATE meta SET value = ? WHERE key = 'project_root'",
+        (str(tmp_path / "no-such-dir"),))
+    conn.commit()
+    shown = json.loads(query_show(conn, "alpha", as_json=True))
+    assert shown["source"] == "" and shown["stale"] is True, shown
+    assert shown["source_status"] == "unverified", shown
+
+    # Restore the legitimate root: fresh source again.
+    conn.execute(
+        "UPDATE meta SET value = ? WHERE key = 'project_root'",
+        (str(proj.resolve()),))
+    conn.commit()
+    conn.close()
+    shown = json.loads(query_show(
+        connect_readonly(db), "alpha", as_json=True,
+        expected_root=str(proj)))
+    assert shown["source_status"] == "fresh", shown
+    assert "def alpha" in shown["source"], shown
+
+    # A default-location DB whose filename hash contradicts its
+    # stored root is not trusted for source reads.
+    home = tmp_path / "home"
+    cg_dir = home / ".codegraph"
+    cg_dir.mkdir(parents=True)
+    crafted = cg_dir / "proj-0000000000.db"
+    shutil.copyfile(db, crafted)
+    monkeypatch.setenv("HOME", str(home))
+    conn = connect_readonly(str(crafted))
+    shown = json.loads(query_show(conn, "alpha", as_json=True))
+    conn.close()
+    assert shown["source"] == "", shown
+    assert shown["source_status"] == "outside_project", shown
+
+
+def test_query_paths_are_read_only_and_reject_non_index_files(tmp_path):
+    """S03: queries open the DB read-only — no schema creation or
+    migration, byte-identical file afterwards — and a plain-text
+    explicit DB errors on every read path, untouched.  A legacy
+    DB without meta/FTS still answers, unmutated."""
+    from litecodegraph.core import connect_readonly
+    import litecodegraph.mcp as mcp
+
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    conn.close()
+    before = open(db, "rb").read()
+    conn = connect_readonly(db)
+    assert json.loads(query_stats(conn, as_json=True))["complete"] is True
+    assert "alpha" in query_search(conn, "alpha")
+    conn.close()
+    assert "alpha" in export_graph(db, fmt="json")
+    assert json.loads(diff_indexes(db, db, as_json=True))[
+        "symbols"]["added"] == 0
+    assert open(db, "rb").read() == before
+
+    plain = tmp_path / "plain.db"
+    plain.write_text("not a database\n")
+    with pytest.raises(sqlite3.DatabaseError,
+                       match="Not a litecodegraph database"):
+        connect_readonly(str(plain))
+    with pytest.raises(sqlite3.DatabaseError,
+                       match="Not a litecodegraph database"):
+        export_graph(str(plain), fmt="json")
+    result, is_error = mcp._handle_tool(
+        "codegraph_stats", {"db": str(plain)})
+    assert is_error and "Not a litecodegraph database" in result
+    assert plain.read_text() == "not a database\n"
+
+    legacy = tmp_path / "legacy.db"
+    raw = sqlite3.connect(str(legacy))
+    raw.executescript(
+        "CREATE TABLE files (path TEXT PRIMARY KEY);"
+        "CREATE TABLE symbols (id TEXT PRIMARY KEY, name TEXT,"
+        " kind TEXT, file TEXT, line_start INTEGER,"
+        " line_end INTEGER);"
+        "CREATE TABLE edges (from_id TEXT, to_id TEXT, kind TEXT);"
+        "INSERT INTO files VALUES ('mod.py');"
+        "INSERT INTO symbols VALUES ('mod.py::alpha', 'alpha',"
+        " 'function', 'mod.py', 1, 2);")
+    raw.commit()
+    raw.close()
+    before = open(legacy, "rb").read()
+    conn = connect_readonly(str(legacy))
+    stats = json.loads(query_stats(conn, as_json=True))
+    assert stats["complete"] is None, stats
+    assert stats["project_root"] is None, stats
+    assert "alpha" in query_search(conn, "alpha")
+    conn.close()
+    assert open(legacy, "rb").read() == before
+
+
+def test_symlinked_file_outside_root_not_indexed_inside_is(tmp_path):
+    """S04: a file symlink resolving outside the project root is
+    neither indexed nor read (reported in skipped_outside_root);
+    a symlink resolving inside the root is indexed under the
+    link's path; directory symlinks are never followed."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "real.py").write_text("def alpha():\n    return 1\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text(
+        "def omega():\n    return 'outside'\n")
+    try:
+        (proj / "link_out.py").symlink_to(outside / "secret.py")
+        (proj / "link_in.py").symlink_to(proj / "real.py")
+        (proj / "dir_link").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks not supported here")
+    db = str(tmp_path / "t.db")
+    result = index_project(str(proj), db, force=True)
+    assert result["complete"] is True, result
+    assert result["skipped_outside_root"] == ["link_out.py"], result
+    conn = connect(db)
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    conn.close()
+    assert "real.py::alpha" in ids, ids
+    assert "link_in.py::alpha" in ids, ids
+    assert not any("omega" in i or "secret" in i for i in ids), ids
+
+
+def test_force_refuses_to_overwrite_non_index_destination(tmp_path):
+    """S07: --force (and incremental indexing) refuse a destination
+    that exists but is not a litecodegraph DB; the file is left
+    byte-for-byte untouched.  New and existing-DB destinations
+    still work."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "mod.py").write_text("def alpha():\n    return 1\n")
+    dest = tmp_path / "notes.txt"
+    dest.write_text("keep me\n")
+    for force in (True, False):
+        with pytest.raises(OSError,
+                           match="not a litecodegraph database"):
+            index_project(str(proj), str(dest), force=force)
+        assert dest.read_text() == "keep me\n"
+    fresh = str(tmp_path / "fresh.db")
+    assert index_project(str(proj), fresh, force=True)["complete"]
+    assert index_project(str(proj), fresh, force=True)["complete"]
+
+
+def test_unreadable_go_mod_is_not_treated_as_absent(tmp_path, monkeypatch):
+    """N06: an unreadable go.mod must not fall back to directory-
+    suffix guessing (which would resolve demo/utils by suffix):
+    the cross-package edge drops, indexing reports incomplete,
+    completeness is persisted, and a later readable go.mod
+    re-resolves cleanly."""
+    proj = tmp_path / "proj"
+    (proj / "utils").mkdir(parents=True)
+    (proj / "go.mod").write_text("module demo\n\ngo 1.21\n")
+    (proj / "utils" / "utils.go").write_text(
+        "package utils\n\nfunc Compute(s string) int { return len(s) }\n")
+    (proj / "main.go").write_text(
+        "package main\n\n"
+        'import "demo/utils"\n\n'
+        'func main() { utils.Compute("x") }\n')
+    db = str(tmp_path / "t.db")
+    _unreadable(monkeypatch, "go.mod")
+    result = index_project(str(proj), db, force=True)
+    assert result["complete"] is False, result
+    assert result["failed"] == ["go.mod"], result
+    conn = connect(db)
+    edges, ids = _edges_and_ids(conn)
+    stats = json.loads(query_stats(conn, as_json=True))
+    conn.close()
+    assert "utils/utils.go::Compute" in ids, ids
+    assert ("main.go::main", "utils/utils.go::Compute") not in edges, edges
+    assert stats["complete"] is False and stats["failed"] == ["go.mod"]
+
+    monkeypatch.undo()
+    result = index_project(str(proj), db)
+    assert result["complete"] is True, result
+    conn = connect(db)
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert ("main.go::main", "utils/utils.go::Compute") in edges, edges
+
+
+def test_deleted_source_reports_missing_not_fresh(tmp_path):
+    """N09: a deleted source file reports stale=true with
+    source_status=missing (never stale=false with empty source);
+    a missing stored hash reports unverified."""
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    fresh = json.loads(query_show(conn, "alpha", as_json=True))
+    assert fresh["stale"] is False, fresh
+    assert fresh["source_status"] == "fresh", fresh
+    (proj / "mod.py").unlink()
+    shown = json.loads(query_show(conn, "alpha", as_json=True))
+    assert shown["stale"] is True, shown
+    assert shown["source_status"] == "missing", shown
+    assert shown["source"] == "", shown
+    assert "missing" in query_show(conn, "alpha")
+    conn.close()
+
+    (tmp_path / "second").mkdir()
+    proj, db, conn = _index_files(tmp_path / "second", {
+        "mod.py": "def alpha():\n    return 1\n"})
+    conn.execute("UPDATE files SET hash = NULL")
+    conn.commit()
+    shown = json.loads(query_show(conn, "alpha", as_json=True))
+    assert shown["stale"] is True, shown
+    assert shown["source_status"] == "unverified", shown
+    assert shown["source"] == "", shown
+    conn.close()
+
+
+def test_incompleteness_persisted_and_surfaced_in_stats_and_show(
+        tmp_path, monkeypatch):
+    """N05: incompleteness is persisted in DB meta, so later
+    stats/show queries distinguish an incomplete graph from a
+    complete one with no callers."""
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n",
+        "other.py": "def other():\n    return 2\n"})
+    conn.close()
+    target = proj / "mod.py"
+    target.write_text("def beta():\n    return 3\n")
+    later = target.stat().st_mtime + 10
+    os.utime(target, (later, later))
+    _unreadable(monkeypatch, "mod.py")
+    result = index_project(str(proj), db)
+    monkeypatch.undo()
+    assert result["complete"] is False, result
+
+    conn = connect(db)
+    stats = json.loads(query_stats(conn, as_json=True))
+    assert stats["complete"] is False, stats
+    assert stats["failed"] == ["mod.py"], stats
+    assert "Index incomplete" in query_stats(conn)
+    shown = json.loads(query_show(conn, "alpha", as_json=True))
+    assert shown["index_complete"] is False, shown
+    assert shown["index_failed"] == ["mod.py"], shown
+    conn.close()
+
+
+def test_cli_incomplete_index_exits_nonzero(tmp_path, monkeypatch, capsys):
+    """N05: the CLI prints the incomplete result (JSON included)
+    and exits nonzero instead of reporting success."""
+    import sys
+    from litecodegraph.cli import main as cli_main
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    conn.close()
+    target = proj / "mod.py"
+    target.write_text("def beta():\n    return 3\n")
+    later = target.stat().st_mtime + 10
+    os.utime(target, (later, later))
+    _unreadable(monkeypatch, "mod.py")
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "index", str(proj), "--db", db, "--json"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main()
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["complete"] is False
+    assert "incomplete" in captured.err
+
+
+def test_mcp_incomplete_index_is_error(tmp_path, monkeypatch):
+    """N05: MCP codegraph_index returns isError for an incomplete
+    index (payload still carries failed/complete), and success
+    for a complete one."""
+    import litecodegraph.mcp as mcp
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    conn.close()
+    result, is_error = mcp._handle_tool(
+        "codegraph_index", {"path": str(proj), "db": db})
+    assert is_error is False, result
+    target = proj / "mod.py"
+    target.write_text("def beta():\n    return 3\n")
+    later = target.stat().st_mtime + 10
+    os.utime(target, (later, later))
+    _unreadable(monkeypatch, "mod.py")
+    result, is_error = mcp._handle_tool(
+        "codegraph_index", {"path": str(proj), "db": db})
+    assert is_error is True, result
+    payload = json.loads(result)
+    assert payload["complete"] is False, payload
+    assert payload["failed"] == ["mod.py"], payload

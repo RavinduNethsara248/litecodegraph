@@ -85,8 +85,10 @@ Fair credit: ripgrep needs zero setup and searches anything; Sourcegraph
 does precise cross-repository navigation at a scale this tool doesn't
 attempt; embeddings find conceptually similar code that no symbol graph
 can. litecodegraph's niche is narrower: a deterministic call graph for
-one local project, queryable by an agent over MCP, with nothing leaving
-the machine.
+one local project, queryable by an agent over MCP. litecodegraph
+itself makes no network calls; when used through MCP, your AI
+client controls how returned context is processed and
+transmitted.
 
 ## Languages
 
@@ -158,7 +160,9 @@ SQLite lookups. Re-running `index` is incremental: unchanged files are
 skipped, and importers of a changed/new/deleted file are re-resolved
 transitively, aiming to match a force index; that equivalence is a
 design goal with known gaps, so `--force` remains the from-scratch
-rebuild when in doubt. `codegraph watch` keeps the DB fresh by polling
+rebuild when in doubt. An index that could not read some files is
+reported incomplete (nonzero CLI exit, persisted in the DB, and
+surfaced by `stats`/`show`) rather than silently partial. `codegraph watch` keeps the DB fresh by polling
 (no external deps), and `codegraph diff before.db after.db` summarises
 two indexes — counts and capped samples of new/removed symbols and
 edges, plus per-file impact — handy in PR review.

@@ -2,10 +2,14 @@
 
 ## Does my code leave my machine?
 
-No. Indexing and querying are entirely local: tree-sitter parses your
-files, the graph is stored in a SQLite file under `~/.codegraph/`, and
-the MCP server is a local stdio process. There is no cloud component,
-no telemetry, and no LLM in the indexer.
+litecodegraph itself makes no network calls: tree-sitter parses your
+files locally, the graph is stored in a SQLite file under
+`~/.codegraph/`, and the MCP server is a local stdio process. There
+is no cloud component, no telemetry, and no LLM in the indexer.
+One boundary to be clear about: when you use it through MCP, your
+AI client controls how the context litecodegraph returns is
+processed and transmitted — a local MCP server does not by itself
+keep returned context local.
 
 ## Why does a query say it can't find a database / project?
 
@@ -19,12 +23,18 @@ is bound to and when it was last indexed.
 
 ## Why is there no edge for a call I can see in the source?
 
-Because the target couldn't be resolved honestly, and litecodegraph
-never fabricates an edge. Common cases, by language, are listed in
-[languages.md](languages.md) — e.g. Python dynamic dispatch, JS/TS
-bare/external imports (`react`), Go external packages, Rust wildcard
-`use` and external crates. A missing edge means "not statically
-resolvable", not "not called".
+Usually because the target couldn't be resolved statically.
+Resolution is conservative in intent — many unresolvable targets
+produce no edge rather than a guessed one — but it is not yet a
+guarantee: some import-derived edges can still point at symbols
+that were not indexed (for example a renamed JS default import or
+an import of a missing module), and some unknown-receiver calls
+are attributed by a unique-name heuristic. Common unresolved
+cases, by language, are listed in [languages.md](languages.md) —
+e.g. Python dynamic dispatch, JS/TS bare/external imports
+(`react`), Go external packages, Rust wildcard `use` and external
+crates. Absence of an edge is not proof that a call does not
+exist, and presence of an edge is a strong hint, not a proof.
 
 If your import names don't match your filesystem layout, an
 [import-prefix remap](how-it-works.md#import-prefix-remapping)
@@ -50,9 +60,21 @@ callers separately per candidate. Disambiguate with a qualified name
 
 Re-running `codegraph index` is incremental: unchanged files are
 skipped, and importers of changed/new/deleted files are re-resolved
-transitively, so the result matches a `--force` rebuild. Or run
-`codegraph watch <dir>` to keep it fresh by polling while you work
-(`--once` for a single CI-friendly check).
+transitively, aiming to match a `--force` rebuild; that equivalence
+is a design goal with known gaps, so `--force` remains the
+from-scratch rebuild when in doubt. Or run `codegraph watch <dir>`
+to keep it fresh by polling while you work (`--once` for a single
+CI-friendly check).
+
+If some files (or `go.mod`) cannot be read, the index is
+incomplete: `index` prints the result, warns on stderr, and exits
+nonzero, and the incompleteness is stored in the DB so later
+`stats`/`show` queries surface it (`complete: false` /
+`index_complete: false` in JSON) instead of silently answering
+from a partial graph. `show` likewise reports an explicit
+`source_status` (`fresh`, `modified`, `missing`, `unreadable`,
+`outside_project`, `unverified`) and withholds source that is not
+verified fresh.
 
 ## Why no embeddings / semantic search?
 

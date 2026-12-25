@@ -7,7 +7,8 @@ body:
     attributes:
       value: |
         litecodegraph is deliberately narrow: deterministic, local,
-        zero-cloud, and no fabricated edges. Features that fit that
+        zero-cloud, with conservative resolution (no guessed edges
+        as a design goal). Features that fit that
         shape are much more likely to land — see CONTRIBUTING.md.
   - type: textarea
     id: problem
