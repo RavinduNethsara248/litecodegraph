@@ -13,7 +13,8 @@
 - [ ] New/changed behavior has tests (resolver changes: a fixture case
       for the edge that now resolves **and** a nearby case that still
       correctly produces no edge)
-- [ ] No fabricated edges: unresolvable targets still store no edge
+- [ ] Conservative resolution: unresolvable targets store no edge
+      where the resolver can tell (known exceptions stay documented)
 - [ ] Docs updated where behavior changed (README / `docs/`, including
       the ◐ Partial language table if coverage changed)
 - [ ] `CHANGELOG.md` entry added under "Unreleased"

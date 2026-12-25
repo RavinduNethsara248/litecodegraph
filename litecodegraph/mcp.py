@@ -25,7 +25,7 @@ import os
 from litecodegraph import __version__
 from litecodegraph.core import (
     default_db_path,
-    connect,
+    connect_readonly,
     index_project,
     query_callers,
     query_blast,
@@ -65,13 +65,16 @@ TOOLS = [
     ),
     _tool_schema(
         "codegraph_search",
-        "FTS5 full-text search over symbols.",
+        "FTS5 full-text search over symbols. Warns when the index "
+        "is incomplete or its completeness is unknown.",
         {"query": {"type": "string", "description": "Search term", "required": True},
          "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(
         "codegraph_callers",
-        "Find all symbols that call the given symbol. Accepts a bare name, "
+        "Find all symbols that call the given symbol. Warns when the "
+        "index is incomplete or its completeness is unknown. "
+        "Accepts a bare name, "
         "a qualified name ('Class.method'), or a full ID ('file.py::Class.method'); "
         "an ambiguous bare name reports all candidates with callers per candidate.",
         {"symbol": {"type": "string", "description": "Symbol name, qualified name, or full ID", "required": True},
@@ -80,6 +83,7 @@ TOOLS = [
     _tool_schema(
         "codegraph_blast",
         "N-hop blast radius: which symbols are affected by changes to a symbol. "
+        "Warns when the index is incomplete or its completeness is unknown. "
         "An ambiguous bare name reports candidates instead of picking one.",
         {"target": {"type": "string", "description": "Symbol (bare, qualified, or full ID) or file path", "required": True},
          "hops": {"type": "integer", "description": "Max hops (default 2)"},
@@ -100,17 +104,21 @@ def _handle_tool(name: str, args: dict) -> str:
         try:
             out_db = db_path or default_db_path(args["path"])
             result = index_project(args["path"], out_db, force=args.get("force", False))
-            return json.dumps(result, indent=2), False
+            # An incomplete index is an error result, not apparent
+            # success; the payload still carries failed/complete.
+            return json.dumps(result, indent=2), bool(result.get("failed"))
         except Exception as e:
             return f"ERROR: {e}", True
 
     # For query tools, resolve the db
     try:
         resolved = _find_db(db_path)
-    except FileNotFoundError as e:
+        # Queries are read-only: no schema creation/migration,
+        # and a non-index file errors instead of being mutated.
+        conn = connect_readonly(resolved)
+    except Exception as e:
         return f"ERROR: {e}", True
 
-    conn = connect(resolved)
     try:
         if name == "codegraph_search":
             return query_search(conn, args["query"]), False
@@ -120,6 +128,8 @@ def _handle_tool(name: str, args: dict) -> str:
             return query_blast(conn, args["target"], hops=args.get("hops", 2)), False
         if name == "codegraph_stats":
             return query_stats(conn), False
+    except Exception as e:
+        return f"ERROR: {e}", True
     finally:
         conn.close()
     return f"ERROR: unknown tool '{name}'", True

@@ -19,7 +19,7 @@ from litecodegraph import __version__
 
 from litecodegraph.core import (
     default_db_path,
-    connect,
+    connect_readonly,
     index_project,
     query_callers,
     query_blast,
@@ -30,7 +30,8 @@ from litecodegraph.core import (
     watch_project,
     diff_indexes,
     load_import_map,
-    _find_db,
+    _find_db_bound,
+    _completeness_warning,
 )
 
 
@@ -167,8 +168,10 @@ def main():
             _fail(e, "check the project path and --import-map JSON")
         except OSError as e:
             # e.g. an incomplete force rebuild refusing to replace
-            # the previous index (unreadable files).
-            _fail(e, "fix the unreadable file(s) and re-run")
+            # the previous index (unreadable files), or a --db
+            # destination that is not a litecodegraph database.
+            _fail(e, "fix the unreadable file(s) or choose another "
+                     "--db path, then re-run")
         except sqlite3.Error as e:
             _fail(f"database error: {e}", "try --force to rebuild the index")
         if args.json:
@@ -180,22 +183,28 @@ def main():
                 f"{result['edges']} edges | "
                 f"{result['elapsed_s']}s → {result['db']}"
             )
-            if result.get("failed"):
-                print("warning: could not read "
-                      + ", ".join(result["failed"])
-                      + " (previous index rows kept; "
-                        "index is incomplete)",
-                      file=sys.stderr)
+        if result.get("failed"):
+            print("warning: could not read "
+                  + ", ".join(result["failed"])
+                  + " (previous index rows kept; "
+                    "index is incomplete)",
+                  file=sys.stderr)
+            # Incomplete indexing is not success: scripts and CI
+            # must be able to tell.  The result above is still
+            # printed (JSON included) before exiting nonzero.
+            sys.exit(1)
         return
 
     # ── query commands ──
     try:
-        db_path = _find_db(args.db)
+        db_path, expected_root = _find_db_bound(args.db)
     except FileNotFoundError as e:
         _fail(e, "run `codegraph index <dir>` first, or pass --db PATH")
 
     try:
-        conn = connect(db_path)
+        # Queries are read-only: no schema creation/migration,
+        # and a non-index file errors instead of being mutated.
+        conn = connect_readonly(db_path)
     except sqlite3.Error as e:
         _fail(f"cannot open index DB {db_path}: {e}",
               "run `codegraph index <dir>` to rebuild it")
@@ -208,8 +217,18 @@ def main():
             print(query_blast(conn, args.target, hops=args.hops, as_json=as_json))
         elif args.command == "search":
             print(query_search(conn, args.query, as_json))
+            if as_json:
+                # search --json stdout is a bare list (kept for
+                # compatibility), so completeness cannot ride in
+                # the payload; warn on stderr instead of silently
+                # answering from a partial graph.  Text search
+                # already carries the warning inline.
+                warning = _completeness_warning(conn)
+                if warning:
+                    print(warning, file=sys.stderr)
         elif args.command == "show":
-            print(query_show(conn, args.symbol, as_json))
+            print(query_show(conn, args.symbol, as_json,
+                             expected_root=expected_root))
         elif args.command == "stats":
             print(query_stats(conn, as_json))
     except sqlite3.Error as e:

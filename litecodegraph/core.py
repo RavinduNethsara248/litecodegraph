@@ -145,6 +145,11 @@ def _db_meta(db_path: str) -> dict:
 
 
 def connect(db_path: str) -> sqlite3.Connection:
+    """Write-path connection: creates/migrates the schema.
+
+    Only indexing may use this.  Query paths use connect_readonly()
+    so answering a question never mutates (or creates) a database.
+    """
     db_path = os.path.expanduser(db_path)
     db_path = os.path.abspath(db_path)
     parent = os.path.dirname(db_path)
@@ -157,6 +162,146 @@ def connect(db_path: str) -> sqlite3.Connection:
         conn.execute("ALTER TABLE files ADD COLUMN hash TEXT")
         conn.commit()
     return conn
+
+
+# Tables/columns a queryable index must have.  `meta` and the FTS
+# table are deliberately not required: pre-0.4 legacy DBs lack them
+# and must still answer queries (read-only) instead of being
+# silently migrated by a read.
+_REQUIRED_COLUMNS = {
+    "files": {"path"},
+    "symbols": {"id", "name", "kind", "file", "line_start", "line_end"},
+    "edges": {"from_id", "to_id", "kind"},
+}
+
+
+def _validate_index_schema(conn: sqlite3.Connection, db_path: str) -> None:
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    for table, columns in _REQUIRED_COLUMNS.items():
+        if table not in tables:
+            raise sqlite3.DatabaseError(
+                f"Not a litecodegraph database: {db_path} "
+                f"(missing '{table}' table). Re-run "
+                "`codegraph index <project>` to build an index, or "
+                "pass an existing index DB with --db.")
+        present = {r[1] for r in conn.execute(
+            f"PRAGMA table_info({table})")}
+        if not columns <= present:
+            raise sqlite3.DatabaseError(
+                f"Not a litecodegraph database: {db_path} "
+                f"('{table}' is missing columns "
+                f"{sorted(columns - present)}). Re-run "
+                "`codegraph index <project>` to build an index, or "
+                "pass an existing index DB with --db.")
+
+
+def connect_readonly(db_path: str) -> sqlite3.Connection:
+    """Read-only connection for every query path.
+
+    Opens the DB with SQLite URI `mode=ro` plus `query_only`, runs
+    no schema creation or migration, and validates that the file
+    actually is a litecodegraph index.  A missing explicit DB is an
+    error (never silently created); a plain-text or foreign SQLite
+    file is an error and is left byte-for-byte untouched.
+    """
+    expanded = os.path.expanduser(db_path)
+    if not os.path.isfile(expanded):
+        raise FileNotFoundError(
+            f"Database does not exist: {expanded}. Run "
+            "`codegraph index <project>` first (indexing creates "
+            "the DB), or pass an existing DB with --db.")
+    uri = Path(os.path.abspath(expanded)).as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        _validate_index_schema(conn, expanded)
+    except sqlite3.Error as e:
+        conn.close()
+        if isinstance(e, sqlite3.DatabaseError) and \
+                str(e).startswith("Not a litecodegraph database"):
+            raise
+        raise sqlite3.DatabaseError(
+            f"Not a litecodegraph database: {expanded} ({e}). "
+            "Re-run `codegraph index <project>` to build an index, "
+            "or pass an existing index DB with --db.") from e
+    return conn
+
+
+def _is_litecodegraph_db(db_path: str) -> bool:
+    """True when `db_path` is an existing, queryable index DB."""
+    try:
+        conn = connect_readonly(db_path)
+    except (FileNotFoundError, sqlite3.Error):
+        return False
+    conn.close()
+    return True
+
+
+def _within_root(root_resolved: Path, candidate: Path) -> bool:
+    """True when `candidate` (symlinks resolved) stays in the root."""
+    try:
+        candidate.resolve().relative_to(root_resolved)
+    except (ValueError, RuntimeError):
+        return False
+    return True
+
+
+def _index_completeness(conn: sqlite3.Connection) -> tuple:
+    """Persisted (complete, failed) from meta.
+
+    complete is True/False for DBs indexed since completeness was
+    persisted, None for older DBs that never recorded it — unknown
+    is reported as unknown, never as complete.
+    """
+    try:
+        meta = dict(conn.execute(
+            "SELECT key, value FROM meta WHERE key IN "
+            "('index_complete', 'index_failed')").fetchall())
+    except sqlite3.Error:
+        return None, []
+    if "index_complete" not in meta:
+        return None, []
+    failed = []
+    try:
+        parsed = json.loads(meta.get("index_failed") or "[]")
+        if isinstance(parsed, list):
+            failed = [str(p) for p in parsed]
+    except ValueError:
+        failed = []
+    return meta["index_complete"] == "1", failed
+
+
+def _completeness_fields(conn: sqlite3.Connection) -> dict:
+    """Additive index_complete/index_failed payload fields.
+
+    index_complete is True/False, or None for a DB that predates
+    completeness tracking (unknown, never assumed complete) —
+    the same naming `show` JSON already uses.
+    """
+    complete, failed = _index_completeness(conn)
+    return {"index_complete": complete, "index_failed": failed}
+
+
+def _completeness_warning(conn: sqlite3.Connection) -> Optional[str]:
+    """Text warning for a partial/unknown index, else None.
+
+    Query text renderings (CLI text and the MCP tools, which
+    return the same text) prepend this so callers/blast/search
+    never silently answer from a partial graph.
+    """
+    complete, failed = _index_completeness(conn)
+    if complete is False:
+        detail = (" (could not read " + ", ".join(failed)
+                  + " at last index)") if failed else ""
+        return ("Warning: index is incomplete" + detail
+                + "; results may be partial — re-run "
+                  "`codegraph index`.")
+    if complete is None:
+        return ("Warning: index completeness is unknown (DB "
+                "predates completeness tracking); results may be "
+                "partial — re-run `codegraph index` to record it.")
+    return None
 
 # ── Symbol / Edge data types (tuples) ──────────────────────────────────────────
 Symbol = tuple[str, str, str, str, int, int]
@@ -213,8 +358,19 @@ def load_import_map(path: Optional[str],
     if path is None:
         base = project_dir if project_dir is not None else os.getcwd()
         cand = os.path.join(base, ".litecodegraph.json")
-        if not os.path.exists(cand):
+        if not os.path.lexists(cand):
             return {}
+        # Auto-detected config is repo-controlled input: a symlink
+        # escaping the project root is not followed, and a broken
+        # symlink is an error, not silently "no config".  An
+        # explicitly passed --import-map path is the caller's own
+        # choice and is not restricted this way.
+        if not _within_root(Path(base).expanduser().resolve(),
+                            Path(cand)):
+            raise ValueError(
+                f"Refusing to read {cand}: it resolves outside the "
+                "project root. Replace the symlink with a real "
+                "file, or pass --import-map explicitly.")
         path = cand
     with open(path) as f:
         data = json.load(f)
@@ -1896,6 +2052,12 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
                                 pkg_init.replace("/", os.sep))
         if os.path.isfile(pkg_full):
             actual, full = pkg_init, pkg_full
+    # Same containment policy as indexing/show: a wildcard target
+    # that resolves outside the project root (symlink escape or a
+    # crafted import path) is unresolved, never read.
+    if not _within_root(Path(project_dir).expanduser().resolve(),
+                        Path(full)):
+        return None, {}, actual
     try:
         with open(full, errors="replace") as f:
             tree = ast.parse(f.read())
@@ -2219,8 +2381,53 @@ def resolve_wildcard_edges(edges: list, symbols_set: set,
     return kept, resolved
 
 
+# Sentinels distinguishing "read go.mod from disk" (direct callers)
+# and "go.mod exists but could not be read" from "go.mod is absent"
+# (None) and from its text.  Absent and unreadable are not the
+# same: absent permits the directory-suffix fallback, unreadable
+# must drop cross-package placeholders and report incomplete.
+_UNSET = object()
+_GO_MOD_UNREADABLE = object()
+
+
+def _go_module(go_mod_text: Optional[str]) -> Optional[str]:
+    if not go_mod_text:
+        return None
+    for line in go_mod_text.splitlines():
+        m = re.match(r"module\s+(\S+)", line.strip())
+        if m:
+            return m.group(1)
+    return None
+
+
+def _read_go_mod(project_dir: str) -> tuple:
+    """(text, failed): text is None when go.mod is absent.
+
+    A go.mod that exists but cannot be read — permission error, a
+    directory in its place, a broken symlink, or a symlink
+    resolving outside the project root — returns failed=True so
+    indexing reports incomplete instead of treating the module
+    configuration as absent and guessing package mapping.
+    """
+    path = os.path.join(project_dir, "go.mod")
+    if not os.path.lexists(path):
+        return None, False
+    if not _within_root(Path(project_dir).expanduser().resolve(),
+                        Path(path)):
+        return None, True
+    try:
+        with open(path, errors="replace") as f:
+            return f.read(), False
+    except FileNotFoundError:
+        # Vanished between lexists and open: absent, not unreadable.
+        return (None, True) if os.path.lexists(path) else (None, False)
+    except OSError:
+        return None, True
+
+
 def resolve_go_edges(edges: list, symbols_set: set,
-                     project_dir: str) -> tuple[list, int]:
+                     project_dir: str,
+                     go_mod_text=_UNSET) -> tuple[list, int]:
     """Resolve Go cross-package placeholder edges to real symbol IDs.
 
     extract_go emits `import/path::Fn` because one file cannot know
@@ -2231,19 +2438,24 @@ def resolve_go_edges(edges: list, symbols_set: set,
     one, the longest directory suffix of the import path is used.
     External, ambiguous, or missing targets drop the edge entirely:
     unresolved is honest, a phantom `demo/utils::Compute` ID that no
-    symbol has is not.  Returns (kept_edges, resolved_count).
+    symbol has is not.  An unreadable go.mod (passed in by the
+    indexer, which reports the index incomplete) also drops every
+    cross-package placeholder: configuration failure is not
+    configuration absence, so the suffix fallback must not guess.
+    Returns (kept_edges, resolved_count).
     """
-    module = None
-    try:
-        with open(os.path.join(project_dir, "go.mod"),
-                  errors="replace") as f:
-            for line in f:
-                m = re.match(r"module\s+(\S+)", line.strip())
-                if m:
-                    module = m.group(1)
-                    break
-    except OSError:
-        pass
+    unreadable = go_mod_text is _GO_MOD_UNREADABLE
+    if go_mod_text is _UNSET:
+        text, failed = _read_go_mod(project_dir)
+        if failed:
+            raise OSError(
+                f"Could not read {os.path.join(project_dir, 'go.mod')}; "
+                "refusing to resolve Go packages without it.")
+        module = _go_module(text)
+    elif unreadable:
+        module = None
+    else:
+        module = _go_module(go_mod_text)
     # (dir, top-level name) -> [symbol IDs]; methods (Type::name)
     # are not cross-package call targets.
     package_index: dict[tuple[str, str], list[str]] = {}
@@ -2269,6 +2481,11 @@ def resolve_go_edges(edges: list, symbols_set: set,
             elif import_path.startswith(module + "/"):
                 pkg_dir = import_path[len(module) + 1:]
             # else: external (stdlib/third-party) -> drop below
+        elif unreadable:
+            # go.mod exists but could not be read: no suffix
+            # fallback guessing; the placeholder drops below and
+            # the indexer reports the index incomplete.
+            pkg_dir = None
         else:
             dirs = {d for d, _ in package_index}
             matches = [d for d in dirs
@@ -2328,11 +2545,14 @@ def resolve_rust_edges(edges: list, symbols_set: set,
             members.add(current)
             if project_dir is None:
                 continue
+            member_path = Path(os.path.join(
+                project_dir, current.replace("/", os.sep)))
+            if not _within_root(
+                    Path(project_dir).expanduser().resolve(),
+                    member_path):
+                continue
             try:
-                with open(os.path.join(
-                        project_dir,
-                        current.replace("/", os.sep)),
-                        errors="replace") as f:
+                with open(member_path, errors="replace") as f:
                     code = f.read()
             except OSError:
                 continue
@@ -2644,14 +2864,17 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # Resolution also depends on go.mod (Go package mapping) and the
     # import map; if either changes, stored edges may be stale in
     # ways per-file invalidation cannot see, so force one reindex.
-    try:
-        with open(os.path.join(project_dir, "go.mod"),
-                  errors="replace") as f:
-            _go_mod = f.read()
-    except OSError:
-        _go_mod = ""
+    # An unreadable go.mod is not an absent go.mod: it gets its
+    # own fingerprint (so a later readable go.mod forces a clean
+    # re-resolve) and is reported in result["failed"] with
+    # complete=False, with Go cross-package edges dropped rather
+    # than suffix-guessed (see resolve_go_edges).
+    _go_mod_text, _go_mod_failed = _read_go_mod(project_dir)
     config_fingerprint = hashlib.sha256(json.dumps(
-        [_IMPORT_MAP, _go_mod], sort_keys=True).encode()).hexdigest()
+        [_IMPORT_MAP,
+         "\0go.mod-unreadable" if _go_mod_failed
+         else (_go_mod_text or "")],
+        sort_keys=True).encode()).hexdigest()
 
     if not force:
         # Compatibility guards: a populated DB that is incompatible
@@ -2704,16 +2927,30 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # Files that could not be read/stat'd this run.  Their previously
     # indexed rows are preserved (never purged on a failed read) and
     # they are surfaced in result["failed"] / result["complete"].
-    failed_reads: list[str] = []
+    failed_reads: list[str] = ["go.mod"] if _go_mod_failed else []
     walk_errors: list[str] = []
     py_files: list[str] = []
+    # Symlink policy (documented in docs/how-it-works.md):
+    # directory symlinks are never followed; a file symlink whose
+    # target resolves inside the project root is indexed under the
+    # link's path; a file symlink resolving outside the root is
+    # neither indexed nor read, and is reported in
+    # result["skipped_outside_root"] (not as a read failure — the
+    # graph is complete for the project as defined by its root).
+    skipped_outside_root: list[str] = []
+    root_resolved = Path(project_dir).resolve()
     for root, dirs, files in os.walk(
             project_dir,
             onerror=lambda e: walk_errors.append(e.filename or str(e))):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv")]
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv") and not os.path.islink(os.path.join(root, d))]
         for f in files:
             if Path(f).suffix.lower() in supported_exts:
-                py_files.append(os.path.join(root, f))
+                full = os.path.join(root, f)
+                if not _within_root(root_resolved, Path(full)):
+                    skipped_outside_root.append(
+                        os.path.relpath(full, project_dir))
+                    continue
+                py_files.append(full)
 
     _REEXPORTS = {}
     _WILDCARD_IMPORTS = {}
@@ -2900,7 +3137,9 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     reexports_followed = resolve_reexport_edges(symbols_set, all_edges)
     # Go cross-package placeholders -> real IDs or dropped (never stored).
     all_edges, go_edges_resolved = resolve_go_edges(
-        all_edges, symbols_set, project_dir)
+        all_edges, symbols_set, project_dir,
+        go_mod_text=(_GO_MOD_UNREADABLE if _go_mod_failed
+                     else _go_mod_text))
     # Rust candidate placeholders -> first existing candidate
     # (external crates/macros drop, never stored phantom; several
     # existing candidates dedupe to the prioritised one).
@@ -2924,6 +3163,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     cur.execute("DELETE FROM symbols_fts")
     cur.execute("INSERT INTO symbols_fts(rowid, name, file, kind) SELECT rowid, name, file, kind FROM symbols")
     indexed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    failed_sorted = sorted(set(failed_reads))
     cur.executemany(
         "DELETE FROM meta WHERE key = ?",
         [(k,) for k in sorted(meta_deletes - set(meta_updates))],
@@ -2933,7 +3173,13 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         [("id_version", ID_VERSION),
          ("project_root", project_dir),
          ("indexed_at", indexed_at),
-         ("config_fingerprint", config_fingerprint)]
+         ("config_fingerprint", config_fingerprint),
+         # Completeness is persisted with the graph itself, so a
+         # later queries (CLI or MCP) can tell "complete
+         # graph, no callers" from "incomplete graph, no indexed
+         # callers" instead of only the indexing caller knowing.
+         ("index_complete", "0" if failed_sorted else "1"),
+         ("index_failed", json.dumps(failed_sorted))]
         + sorted(meta_updates.items()),
     )
     conn.commit()
@@ -2942,7 +3188,9 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     elapsed = time.time() - t0
     return {
         "indexed": len(all_files),
-        "skipped": len(py_files) - len(all_files),
+        "skipped": len(py_files) - len(all_files)
+                   + len(skipped_outside_root),
+        "skipped_outside_root": sorted(skipped_outside_root),
         "symbols": len(all_symbols),
         "edges": len(all_edges),
         "reexports_followed": reexports_followed,
@@ -2950,8 +3198,8 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         "go_edges_resolved": go_edges_resolved,
         "rust_edges_dropped": rust_edges_dropped,
         "invalidated": len(invalidated),
-        "failed": sorted(set(failed_reads)),
-        "complete": not failed_reads,
+        "failed": failed_sorted,
+        "complete": not failed_sorted,
         "elapsed_s": round(elapsed, 2),
         "db": db_path,
         "project_root": project_dir,
@@ -3009,6 +3257,18 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     resolved = str(Path(project_dir).expanduser().resolve())
     db = (default_db_path(resolved) if db_path is None
           else os.path.expanduser(db_path))
+    # Destination ownership: an existing destination that is not
+    # a litecodegraph database (a plain-text file, a foreign
+    # SQLite file, a directory) is never overwritten — not by
+    # --force's atomic replace and not incrementally.  A typo'd
+    # --db must not destroy an unrelated file.  A nonexistent
+    # destination is created; an existing index DB (including a
+    # legacy one, or one bound to another project) may be rebuilt.
+    if os.path.lexists(db) and not _is_litecodegraph_db(db):
+        raise OSError(
+            f"Refusing to overwrite {db}: it exists but is not a "
+            "litecodegraph database. Move it aside or choose "
+            "another --db path; the file was left untouched.")
     if force:
         return _atomic_force_rebuild(resolved, db, import_map)
     try:
@@ -3020,20 +3280,22 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
 
 # ── Query helpers ──────────────────────────────────────────────────────────────
 
-def _find_db(db_path: Optional[str] = None,
-             cwd: Optional[str] = None) -> str:
-    """Resolve which DB a query should answer from.
+def _find_db_bound(db_path: Optional[str] = None,
+                   cwd: Optional[str] = None) -> tuple:
+    """(db_path, expected_root) for a query.
 
-    An explicit `db_path` must already exist: this is the read-path
-    resolver (queries, export, diff, MCP query tools), and silently
-    creating an empty DB for a typo'd `--db` would answer "no
-    symbols" instead of erroring.  Indexing is the write path and
-    does not come through here, so `index --db <new>` still creates.
-    Otherwise the DB must be bound to the current directory or one
-    of its ancestors: each ancestor's path-hashed default DB is
-    checked and its stored `project_root` must match that ancestor.
-    The most recently modified DB is never picked — answering from
-    an unrelated project silently is worse than erroring.
+    expected_root is the independently established project root
+    when the DB was auto-bound to the cwd or an ancestor, and
+    None for an explicitly passed DB.  That distinction is the
+    trust boundary for source reads (see _read_source): an
+    auto-bound DB's stored root must match expected_root (and a
+    default-named DB in the default location must match its
+    filename binding), so a crafted DB in those flows cannot
+    redirect reads to a root of its own choosing.  An explicitly
+    passed DB is the caller's own choice, so its stored root is
+    trusted as the project root, subject only to existence,
+    containment, and the indexed-hash gate — and that hash is
+    itself DB-controlled, so only pass --db for a DB you trust.
     """
     if db_path:
         explicit = os.path.expanduser(db_path)
@@ -3042,13 +3304,13 @@ def _find_db(db_path: Optional[str] = None,
                 f"Database does not exist: {explicit}. Run "
                 "`codegraph index <project>` first (indexing creates "
                 "the DB), or pass an existing DB with --db.")
-        return explicit
+        return explicit, None
     start = Path(cwd).resolve() if cwd else Path.cwd().resolve()
     for ancestor in [start, *start.parents]:
         candidate = default_db_path(str(ancestor))
         if os.path.isfile(candidate) and \
                 _db_meta(candidate).get("project_root") == str(ancestor):
-            return candidate
+            return candidate, str(ancestor)
     cg_dir = _codegraph_dir()
     legacy = []
     if os.path.isdir(cg_dir):
@@ -3074,8 +3336,26 @@ def _find_db(db_path: Optional[str] = None,
     raise FileNotFoundError(msg)
 
 
+def _find_db(db_path: Optional[str] = None,
+             cwd: Optional[str] = None) -> str:
+    """Resolve which DB a query should answer from.
+
+    An explicit `db_path` must already exist: this is the read-path
+    resolver (queries, export, diff, MCP query tools), and silently
+    creating an empty DB for a typo'd `--db` would answer "no
+    symbols" instead of erroring.  Indexing is the write path and
+    does not come through here, so `index --db <new>` still creates.
+    Otherwise the DB must be bound to the current directory or one
+    of its ancestors: each ancestor's path-hashed default DB is
+    checked and its stored `project_root` must match that ancestor.
+    The most recently modified DB is never picked — answering from
+    an unrelated project silently is worse than erroring.
+    """
+    return _find_db_bound(db_path, cwd)[0]
+
+
 def _open(db_path: Optional[str] = None) -> sqlite3.Connection:
-    return connect(_find_db(db_path))
+    return connect_readonly(_find_db(db_path))
 
 
 def _fmt_caller(src_id: str) -> str:
@@ -3124,61 +3404,134 @@ def _resolve_symbol(conn: sqlite3.Connection, symbol: str) -> list:
     return rows
 
 
-def _ambiguous(symbol: str, matches: list, as_json: bool = False) -> str:
-    """Report every candidate for an ambiguous lookup; never pick one."""
+def _ambiguous(symbol: str, matches: list, as_json: bool = False,
+               conn: Optional[sqlite3.Connection] = None) -> str:
+    """Report every candidate for an ambiguous lookup; never pick one.
+
+    With `conn`, the payload also carries index completeness
+    (JSON fields / text warning) like every other query answer.
+    """
     candidates = [{"id": r[0], "kind": r[2], "file": r[3], "line_start": r[4]}
                   for r in matches]
     if as_json:
-        return json.dumps({
+        out = {
             "error": f"Ambiguous symbol '{symbol}': {len(matches)} matches. "
                      "Use a qualified name or full ID.",
             "candidates": candidates,
-        }, indent=2)
-    lines = [f"Ambiguous symbol '{symbol}': {len(matches)} matches. "
-             "Use a qualified name or full ID:"]
+        }
+        if conn is not None:
+            out.update(_completeness_fields(conn))
+        return json.dumps(out, indent=2)
+    lines = []
+    if conn is not None:
+        warning = _completeness_warning(conn)
+        if warning:
+            lines.append(warning)
+    lines.append(f"Ambiguous symbol '{symbol}': {len(matches)} matches. "
+                 "Use a qualified name or full ID:")
     for c in candidates:
         lines.append(f"  - {c['id']} ({c['file']}:{c['line_start']})")
     return "\n".join(lines)
 
 
 def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = None,
-                 stale_out: Optional[dict] = None) -> str:
+                 stale_out: Optional[dict] = None,
+                 expected_root: Optional[str] = None) -> str:
     """Read source lines for a symbol from the file.
 
-    Containment: the stored file path is DB-controlled, so it is
-    only read when its fully resolved location (symlinks included)
-    stays inside the project root — the root stored in `meta` at
-    index time when present, else the caller's `project_root`
-    (legacy unbound DBs).  `../` escapes, absolute paths outside
-    the root, and in-project symlinks pointing outside are all
-    refused (empty source), never followed.
+    Trust boundary: both the stored file path and the stored
+    `meta.project_root` are DB-controlled, so neither is trusted
+    blindly.  The root must be a non-empty string naming an
+    existing directory; when the caller independently established
+    the binding (`expected_root`, from auto-binding to the cwd or
+    an ancestor) the stored root must match it; and a DB file
+    using the default `<name>-<root-hash>.db` naming in the
+    default location must have a hash/name consistent with its
+    stored root.  With neither binding — an explicitly passed
+    --db at a custom path — the caller chose that DB file, so
+    its stored root is trusted as the project root, subject to
+    the existence, containment, and hash gates below; the hash
+    is DB-controlled too, so a crafted explicit DB that sets
+    root and hash consistently can direct `show` at source under
+    that root.  Only then is the file read, and only when its
+    fully resolved location
+    (symlinks included) stays inside that root — `../` escapes,
+    absolute paths outside the root, and in-project symlinks
+    pointing outside are all refused, never followed.  Legacy
+    DBs without a stored root fall back to the caller's
+    `project_root` (the cwd), validated the same way.
 
-    Freshness: when the file's current content hash differs from
-    the hash stored at index time, the stored line range may no
-    longer point at this symbol, so the source is withheld and
-    stale_out["stale"] is set (when a dict is passed) instead of
-    confidently returning the wrong lines.
+    Freshness: source is returned only when the file's current
+    content hash matches the hash stored at index time.  Every
+    other outcome withholds the source and reports an explicit
+    status in stale_out (when a dict is passed):
+    stale_out["source_status"] is one of "fresh", "modified",
+    "missing", "unreadable", "outside_project", or "unverified"
+    (no stored hash / invalid root or line range), with
+    stale_out["stale"] True for everything except "fresh" — a
+    deleted or unverifiable source is never reported fresh.
     """
+    def fail(status: str) -> str:
+        if stale_out is not None:
+            stale_out["stale"] = True
+            stale_out["source_status"] = status
+        return ""
+
     cur = db_conn.cursor()
     cur.execute("SELECT file, line_start, line_end FROM symbols WHERE id=?", (sym_id,))
     row = cur.fetchone()
     if not row:
-        return ""
+        return fail("missing")
     file_path, ls, le = row
     try:
         root_row = cur.execute(
             "SELECT value FROM meta WHERE key = 'project_root'").fetchone()
     except sqlite3.Error:
         root_row = None
-    root = (root_row[0] if root_row and root_row[0] else project_root)
+    stored_root = root_row[0] if root_row else None
+    # A stored root that is present but invalid is a refusal, not
+    # a reason to fall back to a caller-supplied root.  With no
+    # stored root (legacy DB), the independently established
+    # expected_root wins over the caller's guess.
+    root = stored_root if stored_root is not None else (
+        expected_root if expected_root is not None else project_root)
     if not isinstance(root, str) or not root \
             or not isinstance(file_path, str) or not file_path:
-        return ""
+        return fail("unverified")
     try:
         ls, le = int(ls), int(le)
     except (TypeError, ValueError):
-        return ""
-    root_resolved = Path(root).expanduser().resolve()
+        return fail("unverified")
+    if ls < 1 or le < ls:
+        return fail("unverified")
+    root_path = Path(root).expanduser()
+    if not root_path.is_dir():
+        return fail("unverified")
+    root_resolved = root_path.resolve()
+    if expected_root is not None and \
+            root_resolved != Path(expected_root).expanduser().resolve():
+        return fail("outside_project")
+    if stored_root is not None:
+        # A default-named DB file binds its root in its filename:
+        # `<basename>-<sha256(root)[:10]>.db`.  A mismatch means
+        # the stored root was not the root this DB was bound to.
+        try:
+            db_rows = cur.execute("PRAGMA database_list").fetchall()
+        except sqlite3.Error:
+            db_rows = []
+        db_file = next((r[2] for r in db_rows if r[1] == "main"), "")
+        m = re.search(r"-([0-9a-f]{10})\.db$", db_file or "")
+        # Only default-location DBs carry that binding promise; a
+        # custom --db filename that happens to match the pattern
+        # is the caller's own choice, gated by the hash check.
+        if m and Path(db_file).parent.resolve() == \
+                Path(_codegraph_dir()).expanduser().resolve():
+            digest = hashlib.sha256(
+                str(root_resolved).encode("utf-8")).hexdigest()[:10]
+            name = os.path.basename(db_file)[:-(len(m.group(0)))]
+            if m.group(1) != digest or \
+                    name != (root_resolved.name or "root"):
+                return fail("outside_project")
     candidate = Path(file_path)
     if not candidate.is_absolute():
         candidate = root_resolved / candidate
@@ -3186,33 +3539,60 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
     # existing component, so all three escape shapes land here.
     candidate = candidate.resolve()
     try:
-        candidate.relative_to(root_resolved)
+        rel_candidate = candidate.relative_to(root_resolved)
     except ValueError:
-        return ""
+        return fail("outside_project")
+    if not candidate.exists():
+        return fail("missing")
     try:
         with open(candidate, "r", errors="replace") as f:
             text = f.read()
+    except FileNotFoundError:
+        return fail("missing")
     except OSError:
-        return ""
-    if stale_out is not None:
+        return fail("unreadable")
+    # The stored hash is the proof this is the indexed content.
+    # No hash row (crafted/legacy DB) means unverified: withhold
+    # rather than return whatever the DB points at.  The lookup
+    # accepts the stored path as-is, root-relative, or absolute,
+    # and a match against any of those rows verifies — picking
+    # one row by set-iteration order made the verdict depend on
+    # hash randomisation when absolute and relative rows for the
+    # same file disagreed.
+    stored_hashes = []
+    for key in dict.fromkeys(
+            (file_path, str(rel_candidate), str(candidate))):
         try:
             hash_row = cur.execute(
                 "SELECT hash FROM files WHERE path = ?",
-                (file_path,)).fetchone()
+                (key,)).fetchone()
         except sqlite3.Error:
             hash_row = None
         if hash_row and hash_row[0]:
-            current_hash = hashlib.md5(
-                text.encode("utf-8", errors="replace")).hexdigest()
-            if current_hash != hash_row[0]:
-                stale_out["stale"] = True
-                return ""
+            stored_hashes.append(hash_row[0])
+    if not stored_hashes:
+        return fail("unverified")
+    current_hash = hashlib.md5(
+        text.encode("utf-8", errors="replace")).hexdigest()
+    if current_hash not in stored_hashes:
+        return fail("modified")
+    if stale_out is not None:
+        stale_out["stale"] = False
+        stale_out["source_status"] = "fresh"
     lines = text.splitlines(keepends=True)
     return "".join(lines[max(ls - 1, 0):le])
+
 
 # ── Query functions ────────────────────────────────────────────────────────────
 
 def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) -> str:
+    # Completeness: the text rendering (CLI text and MCP) carries
+    # a warning line for a partial/unknown index.  The JSON
+    # rendering stays a bare list of symbol rows for compatibility
+    # — it has nowhere additive to put the fields without
+    # breaking list consumers — so the CLI prints the same
+    # warning to stderr for `search --json` instead.
+    warning = None if as_json else _completeness_warning(conn)
     cur = conn.cursor()
     # Qualified name / full ID search resolves exactly (all candidates
     # when a partial qualified name is ambiguous), like show/callers.
@@ -3222,7 +3602,8 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
             results = [(r[2], r[1], r[3], r[4], r[5], r[0]) for r in matches]
             if as_json:
                 return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
-            lines = [f"Symbols matching '{query}':"]
+            lines = ([warning] if warning else []) + \
+                [f"Symbols matching '{query}':"]
             for r in results:
                 qualified = r[5].partition("::")[2] or r[1]
                 lines.append(f"  {r[0]:8s}  {qualified:25s}  {r[2]}:{r[3]}")
@@ -3250,8 +3631,10 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
     if as_json:
         return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
     if not results:
-        return f"No symbols matching '{query}'."
-    lines = [f"Symbols matching '{query}':"]
+        text = f"No symbols matching '{query}'."
+        return f"{warning}\n{text}" if warning else text
+    lines = ([warning] if warning else []) + \
+        [f"Symbols matching '{query}':"]
     for r in results:
         qualified = r[5].partition("::")[2] or r[1]
         lines.append(f"  {r[0]:8s}  {qualified:25s}  {r[2]}:{r[3]}")
@@ -3262,7 +3645,12 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) 
     cur = conn.cursor()
     matches = _resolve_symbol(conn, symbol)
     if not matches:
-        return json.dumps({"error": f"No symbol '{symbol}' found."}) if as_json else f"No symbol '{symbol}' found."
+        if as_json:
+            return json.dumps({"error": f"No symbol '{symbol}' found.",
+                               **_completeness_fields(conn)})
+        warning = _completeness_warning(conn)
+        text = f"No symbol '{symbol}' found."
+        return f"{warning}\n{text}" if warning else text
     out: dict[str, Any] = {"symbol": symbol, "callers": []}
     text_lines = []
     if len(matches) > 1:
@@ -3290,7 +3678,11 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) 
             text_lines.append("  No callers found.")
         text_lines.append("")
     if as_json:
+        out.update(_completeness_fields(conn))
         return json.dumps(out, indent=2)
+    warning = _completeness_warning(conn)
+    if warning:
+        text_lines.insert(0, warning)
     return "\n".join(text_lines).strip()
 
 
@@ -3298,7 +3690,7 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
     cur = conn.cursor()
     matches = _resolve_symbol(conn, target)
     if len(matches) > 1:
-        return _ambiguous(target, matches, as_json)
+        return _ambiguous(target, matches, as_json, conn=conn)
     # No symbol match: treat the target as a file path (existing behavior).
     target_id = matches[0][0] if matches else f"{target}::file"
     target_file = matches[0][3] if matches else target
@@ -3334,17 +3726,27 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
             break
         current_ids = set(callers)
     if as_json:
+        out.update(_completeness_fields(conn))
         return json.dumps(out, indent=2)
+    warning = _completeness_warning(conn)
+    if warning:
+        text_lines.insert(1, warning)
     return "\n".join(text_lines)
 
 
-def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> str:
+def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
+               expected_root: Optional[str] = None) -> str:
     cur = conn.cursor()
     matches = _resolve_symbol(conn, symbol)
     if not matches:
-        return json.dumps({"error": f"No symbol '{symbol}' found."}) if as_json else f"No symbol '{symbol}' found."
+        if as_json:
+            return json.dumps({"error": f"No symbol '{symbol}' found.",
+                               **_completeness_fields(conn)})
+        warning = _completeness_warning(conn)
+        text = f"No symbol '{symbol}' found."
+        return f"{warning}\n{text}" if warning else text
     if len(matches) > 1:
-        return _ambiguous(symbol, matches, as_json)
+        return _ambiguous(symbol, matches, as_json, conn=conn)
     sym_id, name, kind, file, ls, le = matches[0]
 
     # Callers
@@ -3359,38 +3761,20 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> 
     cur.execute("SELECT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='extends'", (sym_id,))
     extends = [r[0].partition("::")[2] or r[0] for r in cur.fetchall()]
 
-    # Project root stored at index time wins: source must be read
-    # from the indexed project, not from wherever the query runs.
-    # Only legacy DBs without the marker fall back to guessing.
-    root_row = cur.execute(
-        "SELECT value FROM meta WHERE key = 'project_root'").fetchone()
-    cur.execute("SELECT path FROM files LIMIT 1")
-    first_file = cur.fetchone()
-    project_root = root_row[0] if root_row else os.getcwd()
-    if first_file and not root_row:
-        first_path = first_file[0]
-        # Check if the file exists at relative path from cwd
-        if os.path.exists(first_path):
-            project_root = os.getcwd()
-        else:
-            # Search common locations for the file
-            for base in [os.getcwd(), os.path.expanduser("~")]:
-                test_path = os.path.join(base, first_path)
-                if os.path.exists(test_path):
-                    project_root = base
-                    break
-            # If still not found, try to match by first directory component
-            if project_root == os.getcwd() and first_path:
-                first_part = first_path.split('/')[0]
-                for base in [os.getcwd(), os.path.expanduser("~")]:
-                    test_base = os.path.join(base, first_part)
-                    if os.path.isdir(test_base):
-                        project_root = base
-                        break
-    
+    # Source is read from the indexed project, not from wherever
+    # the query runs — but the stored root is DB-controlled, so
+    # _read_source validates it (exists, is a directory, matches
+    # expected_root when the DB was auto-bound) instead of
+    # trusting it blindly.  Legacy DBs without a stored root fall
+    # back to the cwd only; the old home-directory probing guess
+    # is gone.
     stale_out: dict = {}
-    source = _read_source(conn, sym_id, project_root, stale_out=stale_out)
+    source = _read_source(conn, sym_id, os.getcwd(),
+                          stale_out=stale_out,
+                          expected_root=expected_root)
     stale = bool(stale_out.get("stale"))
+    source_status = stale_out.get("source_status", "unverified")
+    index_complete, index_failed = _index_completeness(conn)
 
     out = {
         "symbol": sym_id,
@@ -3402,14 +3786,29 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> 
         "callees": callees,
         "source": source,
         "stale": stale,
+        "source_status": source_status,
+        "index_complete": index_complete,
+        "index_failed": index_failed,
     }
     if as_json:
         return json.dumps(out, indent=2)
     qualified = sym_id.partition("::")[2] or name
     lines = [f"=== {qualified} ({file}:{ls}-{le}) ==="]
-    if stale:
+    if source_status == "modified":
         lines.append("Warning: source changed since indexing; "
                      "re-run `codegraph index` (source withheld).")
+    elif source_status == "missing":
+        lines.append("Warning: source file is missing since "
+                     "indexing; re-run `codegraph index` "
+                     "(source withheld).")
+    elif source_status != "fresh":
+        lines.append(f"Warning: source could not be verified "
+                     f"({source_status}); re-run `codegraph index` "
+                     "(source withheld).")
+    if index_complete is False:
+        lines.append("Warning: index is incomplete (could not "
+                     "read " + ", ".join(index_failed) + "); "
+                     "callers/callees may be missing.")
     if extends:
         lines.append(f"Extends: {', '.join(extends)}")
     if callers:
@@ -3438,19 +3837,36 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
     edge_kinds = dict(cur.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind").fetchall())
     # Freshness/binding signal: which project this DB answers for and
     # when it was last indexed (None for legacy unbound DBs).
-    meta = dict(cur.execute(
-        "SELECT key, value FROM meta WHERE key IN ('project_root', 'indexed_at')"
-    ).fetchall())
+    try:
+        meta = dict(cur.execute(
+            "SELECT key, value FROM meta WHERE key IN ('project_root', 'indexed_at')"
+        ).fetchall())
+    except sqlite3.Error:
+        meta = {}  # pre-meta legacy DB: unknown, not an error
+    # Persisted completeness: complete is True/False, or None for
+    # DBs indexed before it was recorded (unknown, never assumed).
+    complete, failed = _index_completeness(conn)
     out = {"files": n_files, "symbols": n_syms, "edges": n_edges,
            "edge_kinds": edge_kinds,
            "project_root": meta.get("project_root"),
-           "indexed_at": meta.get("indexed_at")}
+           "indexed_at": meta.get("indexed_at"),
+           "complete": complete,
+           "failed": failed}
     if as_json:
         return json.dumps(out, indent=2)
-    return (f"Files: {n_files}  Symbols: {n_syms}  Edges: {n_edges}  "
+    text = (f"Files: {n_files}  Symbols: {n_syms}  Edges: {n_edges}  "
             f"Kinds: {edge_kinds}\n"
             f"Project: {out['project_root'] or '(unbound legacy DB)'}  "
             f"Indexed at: {out['indexed_at'] or 'unknown'}")
+    if complete is False:
+        text += ("\nIndex incomplete: could not read "
+                 + ", ".join(failed)
+                 + " at last index; re-run `codegraph index`.")
+    elif complete is None:
+        text += ("\nIndex completeness: unknown (DB predates "
+                 "completeness tracking; re-run `codegraph index` "
+                 "to record it).")
+    return text
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
@@ -3461,11 +3877,19 @@ def export_graph(db_path: Optional[str] = None, fmt: str = "json") -> str:
     GraphML: XML with a node per symbol and an edge per call/extends/import.
     """
     db_file = _find_db(db_path)
-    conn = connect(db_file)
+    conn = connect_readonly(db_file)
     cur = conn.cursor()
 
+    # Legacy DBs may lack files.hash/language/size columns; export
+    # what exists instead of migrating the DB on a read path.
+    file_cols = {r[1] for r in cur.execute("PRAGMA table_info(files)")}
+    hash_expr = "hash" if "hash" in file_cols else "NULL"
+    lang_expr = "language" if "language" in file_cols else "NULL"
+    size_expr = "size" if "size" in file_cols else "NULL"
     files = [{"path": r[0], "language": r[1], "size": r[2], "hash": r[3]}
-             for r in cur.execute("SELECT path, language, size, hash FROM files")]
+             for r in cur.execute(
+                 f"SELECT path, {lang_expr}, {size_expr}, {hash_expr} "
+                 "FROM files")]
     symbols = [{"id": r[0], "name": r[1], "kind": r[2], "file": r[3],
                 "line_start": r[4], "line_end": r[5]}
                for r in cur.execute(
@@ -3537,16 +3961,24 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     supported = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
     config_files = {"go.mod", ".litecodegraph.json"}
 
+    root_resolved = Path(project_dir).resolve()
+
     def snapshot() -> dict:
         snap = {}
         for root, dirs, files in os.walk(project_dir):
+            # Same symlink policy as indexing: directory symlinks
+            # are never followed, and files resolving outside the
+            # project root are neither hashed nor read.
             dirs[:] = [d for d in dirs if not d.startswith(".")
-                      and d not in ("__pycache__", "node_modules", "venv", ".venv")]
+                      and d not in ("__pycache__", "node_modules", "venv", ".venv")
+                      and not os.path.islink(os.path.join(root, d))]
             for f in files:
                 full = os.path.join(root, f)
                 rel = os.path.relpath(full, project_dir)
                 if Path(f).suffix.lower() not in supported \
                         and rel not in config_files:
+                    continue
+                if not _within_root(root_resolved, Path(full)):
                     continue
                 try:
                     st = os.stat(full)
@@ -3612,7 +4044,7 @@ def diff_indexes(before_db: Optional[str] = None, after_db: Optional[str] = None
     """
     before_path = _find_db(before_db)
     after_path = _find_db(after_db)
-    bc, ac = connect(before_path), connect(after_path)
+    bc, ac = connect_readonly(before_path), connect_readonly(after_path)
 
     def symbol_ids(conn):
         return {r[0] for r in conn.execute("SELECT id FROM symbols")}

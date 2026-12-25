@@ -1,17 +1,24 @@
 # How litecodegraph works
 
-Indexing is a single local pass: tree-sitter parses each source file,
-a resolver turns call/import/extends sites into edges between qualified
-symbol IDs, and everything lands in one SQLite file (with an FTS5 index
-for symbol search). Queries are indexed SQLite lookups. There is no
-daemon, no cloud call, and no LLM anywhere in the pipeline — the same
-source always produces the same graph.
+Indexing is local: tree-sitter parses each source file (some
+languages are parsed again to collect dependencies), a resolver
+turns call/import/extends sites into edges between qualified
+symbol IDs, and everything lands in one SQLite file (with an FTS5
+index for symbol search). Queries are indexed SQLite lookups,
+opened read-only. There is no daemon, no cloud call, and no LLM
+anywhere in the pipeline — the same source produces the same
+graph.
 
-The load-bearing design rule is **no fabricated edges**. When a call
-target cannot be determined honestly (dynamic dispatch, an external
-package, an ambiguous receiver), the indexer stores no edge rather than
-guessing one. A missing edge means "not statically resolvable", never
-"probably this one".
+The design rule is **conservative resolution**: when a call target
+cannot be determined statically (dynamic dispatch, an external
+package, an ambiguous receiver), the indexer aims to store no
+edge rather than guess one. That is the intent, not yet a
+guarantee: some import-derived edges can still point at symbols
+that were not indexed (for example a renamed JS default import or
+an import of a missing module), and some unknown-receiver calls
+are attributed by a unique-name heuristic. Absence of an edge is
+not proof that a call does not exist; treat the graph as a
+strong, fast hint and verify before a refactor.
 
 ## Where the database lives (DB binding)
 
@@ -32,6 +39,30 @@ are not used automatically — re-run `codegraph index <project>` to
 create a bound DB (or pass the old file explicitly with `--db`).
 Indexing a different project into an existing DB rebinds it with a full
 reindex rather than merging the two projects.
+
+Queries open the DB read-only (`mode=ro`): a query never creates
+or migrates a database, an explicitly passed `--db` must already
+exist and be a litecodegraph index, and a plain-text or foreign
+file errors instead of being mutated. Symmetrically, indexing
+refuses to overwrite an existing destination that is not a
+litecodegraph database — `--force` will not destroy an unrelated
+file that a typo'd `--db` points at.
+
+The stored project root is DB-controlled input, and how far it
+is trusted depends on how the DB was chosen. For an auto-bound
+DB (a bare query resolved through your cwd or a parent
+directory) the stored root must match that binding, and a
+default-named DB (`<name>-<root-hash>.db`) in the default
+location must match its filename binding — in those flows a
+crafted DB cannot redirect `show` source reads to a root of its
+own choosing. With an explicit `--db` at a custom path, you
+chose that DB file, so its stored root is trusted as the
+project root, subject to the root existing and being a
+directory, the source path staying inside it (symlinks
+resolved), and the content hash matching the indexed hash.
+That hash is itself DB-controlled, so a crafted explicit DB
+that sets root and hash consistently can direct `show` at
+source under that root — only pass `--db` for a DB you trust.
 
 ## Qualified symbol IDs
 
@@ -54,8 +85,11 @@ qualified name or full ID to pick one.
 
 ### Which call sites resolve
 
-- Call sites whose receiver type cannot be determined (e.g. `obj.run()`
-  where two classes define `run`) get no fabricated edge.
+- Call sites whose receiver type cannot be determined and whose
+  method name is ambiguous (e.g. `obj.run()` where two classes
+  define `run`) get no edge. When exactly one class defines the
+  method, a unique-name heuristic attributes the call to it —
+  usually right, not guaranteed.
 - `self.run()`/`this.run()`, `ClassName.method()`, and
   `ClassName().method()` resolve to the named class; an explicit
   container without the method gets no edge rather than a guessed one.
@@ -75,9 +109,36 @@ marker) and force-reindexed once automatically on the next
 
 Re-running `index` skips unchanged files (mtime + content-hash check),
 but re-resolves unchanged importers of a changed/new/deleted file
-(transitively), so changing a wildcard target or a Rust/Go target
-symbol updates callers exactly as a force index would. Use `--force`
-to clear and rebuild from scratch.
+(transitively), aiming to match a force index — changing a
+wildcard target or a Rust/Go target symbol should update callers
+the same way. That equivalence is a design goal with known gaps,
+not a guarantee; use `--force` for a from-scratch rebuild when in
+doubt.
+
+Symlinks: directory symlinks are never followed. A file symlink
+whose target resolves inside the project root is indexed under
+the link's path; a file symlink resolving outside the root is
+neither indexed nor read, and is reported in the index result's
+`skipped_outside_root` list. The same policy applies to `watch`
+snapshots, `go.mod`/`.litecodegraph.json` config reads, and
+`show` source reads.
+
+If files (or `go.mod`) cannot be read, the index is incomplete:
+the result reports `failed`/`complete: false`, the CLI exits
+nonzero (the MCP index tool returns `isError`), and the
+incompleteness is persisted in the DB so later queries surface
+it: `stats` JSON carries `complete`/`failed`, `show`/`callers`/
+`blast` JSON carries `index_complete`/`index_failed`
+(`null` = a DB that predates completeness tracking), and the
+text renderings (CLI text and the MCP search/callers/blast/
+stats tools) carry a warning line when incomplete
+(callers/blast/search/stats also when completeness is
+unknown). The one exception is
+`search --json`, whose stdout stays a bare list of symbol rows
+for compatibility; its completeness warning goes to stderr
+instead. An unreadable `go.mod` is not treated as an
+absent one: Go cross-package edges are dropped rather than
+guessed by directory-suffix matching.
 
 `codegraph watch <dir>` is a polling file watcher (no external deps)
 that keeps the DB fresh as you edit; add `--once` for a single check
@@ -112,8 +173,9 @@ instead of the default `myorg/util/x.py`.
 
 ## Performance
 
-Indexing is a single local pass (tree-sitter parse + SQLite batch
-inserts); queries are indexed SQLite lookups. No benchmark harness is
+Indexing is local tree-sitter parsing (some languages are parsed
+again to collect dependencies) plus SQLite batch inserts;
+queries are indexed SQLite lookups. No benchmark harness is
 published yet, so no index-time or query-time numbers are claimed in
 this documentation. (The `index` command prints the elapsed time of
 your own run — that's your number, on your repo.)

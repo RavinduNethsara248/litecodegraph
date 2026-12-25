@@ -26,9 +26,19 @@ python -m litecodegraph.mcp
 
 For the query tools, omitting `db` resolves the DB bound to the server
 process's current directory or a parent directory — never another
-project's DB. If your agent launches the server from outside the
-indexed project, pass `db` explicitly (or index first with
-`codegraph_index`, which binds the DB to the project root).
+project's DB. Indexing does **not** change the server's working
+directory or establish an active project binding for later calls:
+if your agent launches the server from outside the indexed
+project, pass `db` explicitly on every query (the `db` path in
+the `codegraph_index` result), or launch the server from inside
+the project. An incomplete index (some files or `go.mod`
+unreadable) returns `isError: true` with `failed`/`complete` in
+the payload, and the incompleteness is persisted so later
+queries surface it: `codegraph_stats` reports it, and
+`codegraph_search`/`codegraph_callers`/`codegraph_blast`
+prepend a warning line when the index is incomplete (or its
+completeness is unknown, for a DB that predates tracking)
+instead of silently answering from a partial graph.
 
 A typical agent flow: `codegraph_index` once, then
 `codegraph_search` to find a symbol, `codegraph_callers` /

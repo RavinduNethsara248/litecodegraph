@@ -8,10 +8,13 @@ welcome kind.
 
 These are load-bearing design rules, not style preferences:
 
-1. **No fabricated edges.** If a call/import/extends target cannot be
-   resolved honestly, store no edge. A missing edge means "not
-   statically resolvable" — never guess a target to make the graph
-   look more complete.
+1. **No fabricated edges (design rule).** If a call/import/extends
+   target cannot be resolved honestly, store no edge. A missing
+   edge means "not statically resolvable" — never guess a target
+   to make the graph look more complete. The current
+   implementation does not fully meet this rule yet (the known
+   exceptions are documented in the README/docs); treat them as
+   bugs to close, not as licence to add more guessing.
 2. **Language support stays ◐ Partial until it isn't.** If your change
    adds coverage, update [docs/languages.md](docs/languages.md) and
    the README table with the new coverage *and* the remaining limits.
