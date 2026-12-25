@@ -44,8 +44,14 @@ Details that matter:
 **Unresolved (no resolved edge):** dynamic dispatch,
 conditional/dynamic `__all__`, `from . import submodule`
 module-vs-symbol ambiguity, imports of missing modules/symbols
-(recorded `missing_module`/`missing_symbol`), and
-unknown-receiver calls.
+(recorded `missing_module`/`missing_symbol` — an absent
+stdlib/third-party module looks like a missing local module in
+one file, so it is not labelled `external`), and
+unknown-receiver calls. Known-receiver evidence
+(`x = Client(); x.send()`) is invalidated by any rebinding of
+`x` (parameters in all forms, `for`/comprehension targets,
+unpacking, walrus, `with`/`except` targets, augmented
+assignment, `del`, imports).
 
 ## JavaScript / TypeScript — ◐ Partial
 
@@ -54,9 +60,10 @@ aliases — `import {original as alias}` edges to the original exported
 symbol), TSX (`.tsx` files are parsed with the TSX grammar).
 
 **Unresolved (no resolved edge):** bare/external imports (`react`,
-`@org/pkg`) are unresolved — no `react.js::React` edges are
-invented for them, though an `import_map` prefix remap can still
-resolve them. There are no `require`, namespace-import, re-export,
+`@org/pkg`, including namespace imports) are recorded in
+`unresolved_edges` with reason `external` — no `react.js::React`
+edges are invented for them, though an `import_map` prefix remap
+can still resolve them. There are no `require`, namespace-import, re-export,
 or heritage edges yet. A renamed default import
 (`import transform from "./math.js"` where the default export is
 `calculate`) does not yet resolve to the exported name; it is
@@ -64,7 +71,9 @@ recorded unresolved (`missing_symbol`), as is an import of a
 missing module (`missing_module`). Unknown-receiver calls are
 recorded `unknown_receiver`, never attributed by unique name;
 `this.run()`, `new A().run()`, and `const x = new A(); x.run()`
-resolve.
+resolve, with that evidence invalidated by any rebinding of
+`x` (defaulted/destructured/rest/TS parameters, destructuring
+assignment, `catch` bindings, `for...of` targets).
 
 ## Go — ◐ Partial
 
@@ -81,7 +90,9 @@ not treated as absent: cross-package references are recorded
 `incomplete_index` and the index is reported incomplete.
 Unknown-receiver selector calls are recorded `unknown_receiver`;
 the enclosing method's receiver, a typed parameter, and
-`h := Handler{}; h.Serve()` resolve.
+`h := Handler{}; h.Serve()` resolve, with that evidence
+invalidated by any rebinding of `h` (multi-assign, `range`
+targets, type-switch bindings, func-literal parameters).
 
 ## Rust — ◐ Partial
 
@@ -93,15 +104,19 @@ cross-module calls with file-as-module `self::`/`super::` semantics
 
 **Unresolved (no resolved edge):** wildcard `use` is unresolved,
 and external crates/macros produce no resolved edge and never fall
-back to a same-named local/imported callee (candidate references
-with no existing target are recorded `missing_module` /
-`missing_symbol`). Candidate interpretations of one call site
+back to a same-named local/imported callee. `std`/`core`/`alloc`
+paths and names imported from them are recorded `external`;
+other candidate references with no existing target are recorded
+`missing_module` / `missing_symbol` (an absent external crate
+looks like a missing local module in one file). Candidate interpretations of one call site
 dedupe at index time to the first existing target (submodule before
 crate-root namesake, lib/main by crate membership).
 Unknown-receiver calls are recorded `unknown_receiver`;
 `self.run()` inside `impl Trait for Type` resolves trait-aware
 (inherent and own-trait candidates only), as do typed parameters
-and `let w = Worker; w.run()`.
+and `let w = Worker; w.run()`, with that evidence invalidated by
+any rebinding of `w` (destructuring `let`/assignment, closure
+parameters, `for`/`match`/`if let` pattern bindings).
 
 ## Symbol ID shapes
 

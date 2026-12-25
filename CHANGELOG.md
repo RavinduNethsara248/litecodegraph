@@ -21,6 +21,12 @@ All notable changes to litecodegraph. Format follows
   `owner_file` per edge, `diff` reports unresolved movement, and
   the index result gains `unresolved` / `edges_demoted` /
   `unresolved_promoted`. GraphML contains resolved edges only.
+  JS bare-specifier imports (`react`, `@org/pkg`, incl. namespace
+  imports) and Rust `std`/`core`/`alloc` references are recorded
+  with reason `external`, like Go non-module imports; a Python
+  or Rust import of an absent module is `missing_module`, since
+  a stdlib/third-party module and a missing local module look
+  alike in one file.
 - **Owner-driven purge with foreign keys.** Edges and unresolved
   rows carry `owner_file` (the declaration site's file — for a
   Rust `implements` edge, the impl file). Reindexing/deleting a
@@ -49,8 +55,19 @@ All notable changes to litecodegraph. Format follows
   Known receivers still resolve: `self`/`this`, explicit
   containers, constructor calls, straightforward local
   assignment to a known constructor (`x = Client(); x.send()`
-  and JS/Go/Rust equivalents, invalidated on reassignment),
-  typed Go/Rust parameters, and the Go receiver variable.
+  and JS/Go/Rust equivalents), typed Go/Rust parameters, and
+  the Go receiver variable. That local evidence is invalidated
+  by every rebinding form, not just plain reassignment:
+  parameters in all forms (typed, defaulted, `*args`/`**kwargs`,
+  rest, destructured, TS required/optional), lambda/closure/
+  func-literal parameters, `for`/range/comprehension targets,
+  tuple/destructuring unpacking and assignment, walrus,
+  `with`/`except`/`catch` bindings, augmented assignment,
+  `del`, imports, nested def/class names, Go multi-assign and
+  type-switch bindings, and Rust pattern bindings
+  (`let`/`for`/`match`/`if let`). Block-scoped shadows restore
+  the outer evidence after the block; closures still inherit
+  it. Parametrized regression tests cover each form.
 - **Incremental == force differential test**: a multi-language
   fixture is edited/deleted/renamed/recreated step by step and
   the incremental `symbols`/`edges`/`unresolved_edges`/`files`

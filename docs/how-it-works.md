@@ -122,7 +122,7 @@ qualified name or full ID to pick one.
 - Blast radius reports each caller once, at its shortest hop, so call
   cycles do not repeat nodes across hops.
 
->Databases created before qualified IDs are detected (no `id_version`
+Databases created before qualified IDs are detected (no `id_version`
 marker) and force-reindexed once automatically on the next
 `index`/`watch` run. Databases from before graph integrity are
 migrated atomically when opened for writing (valid rows

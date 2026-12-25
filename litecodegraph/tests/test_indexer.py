@@ -3117,3 +3117,373 @@ def test_queries_and_diff_report_unresolved_additively(tmp_path):
     exported = json.loads(export_graph(legacy, fmt="json"))
     assert exported["unresolved_edges"] == []
     assert exported["edges"][0]["owner_file"] is None
+
+
+# ── known-receiver evidence invalidation on rebinding ───────────────────────
+# Every form below rebinds a name that previously held a known
+# constructor value; the following method call must be recorded
+# unknown_receiver, never attributed to the stale type.
+
+_PY_HEAD = ("class Client:\n    def send(self):\n        return 1\n\n"
+            "def dispatch():\n    x = Client()\n")
+_JS_HEAD = ("class Client { send() { return 1; } }\n"
+            "function dispatch() {\n  let x = new Client();\n")
+_GO_HEAD = ("package main\n\ntype Handler struct{}\n\n"
+            "func (h Handler) Serve() {}\n\n"
+            "func dispatch() {\n    h := Handler{}\n")
+_RS_HEAD = ("struct Worker;\nimpl Worker { fn run(&self) {} }\n"
+            "fn dispatch() {\n    let x = Worker;\n")
+
+_REBIND_CASES = [
+    # Python: parameter forms shadowing an outer known receiver.
+    ("py-param", "mod.py", _PY_HEAD +
+     "    def inner(x):\n        x.send()\n",
+     "mod.py::dispatch.inner", "x.send", "mod.py::Client.send"),
+    ("py-param-typed", "mod.py", _PY_HEAD +
+     "    def inner(x: object):\n        x.send()\n",
+     "mod.py::dispatch.inner", "x.send", "mod.py::Client.send"),
+    ("py-param-default", "mod.py", _PY_HEAD +
+     "    def inner(x=None):\n        x.send()\n",
+     "mod.py::dispatch.inner", "x.send", "mod.py::Client.send"),
+    ("py-param-typed-default", "mod.py", _PY_HEAD +
+     "    def inner(x: object = None):\n        x.send()\n",
+     "mod.py::dispatch.inner", "x.send", "mod.py::Client.send"),
+    ("py-param-args", "mod.py", _PY_HEAD +
+     "    def inner(*x):\n        x.send()\n",
+     "mod.py::dispatch.inner", "x.send", "mod.py::Client.send"),
+    ("py-param-kwargs", "mod.py", _PY_HEAD +
+     "    def inner(**x):\n        x.send()\n",
+     "mod.py::dispatch.inner", "x.send", "mod.py::Client.send"),
+    ("py-lambda-param", "mod.py", _PY_HEAD +
+     "    f = lambda x: x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-lambda-default", "mod.py", _PY_HEAD +
+     "    f = lambda x=None: x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    # Python: rebinding statements.
+    ("py-for", "mod.py", _PY_HEAD +
+     "    for x in items:\n        x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-for-tuple", "mod.py", _PY_HEAD +
+     "    for x, y in pairs:\n        x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-unpack", "mod.py", _PY_HEAD +
+     "    x, y = pair\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-unpack-starred", "mod.py", _PY_HEAD +
+     "    x, *y = pair\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-walrus", "mod.py", _PY_HEAD +
+     "    (x := make())\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-with", "mod.py", _PY_HEAD +
+     "    with open_it() as x:\n        x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-except", "mod.py", _PY_HEAD +
+     "    try:\n        pass\n    except Exception as x:\n"
+     "        x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-augmented", "mod.py", _PY_HEAD +
+     "    x += 1\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-del", "mod.py", _PY_HEAD +
+     "    del x\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-comprehension", "mod.py", _PY_HEAD +
+     "    [x.send() for x in items]\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-match", "mod.py", _PY_HEAD +
+     "    match y:\n        case x:\n            x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-import", "mod.py", _PY_HEAD +
+     "    import os as x\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-from-import", "mod.py", _PY_HEAD +
+     "    from mod import thing as x\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-def-name", "mod.py", _PY_HEAD +
+     "    def x():\n        pass\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-class-name", "mod.py", _PY_HEAD +
+     "    class x:\n        pass\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-global", "mod.py", _PY_HEAD +
+     "    def inner():\n        global x\n        x.send()\n",
+     "mod.py::dispatch.inner", "x.send", "mod.py::Client.send"),
+    # JS/TS: parameter forms.
+    ("js-param-default", "app.js", _JS_HEAD +
+     "  function inner(x = null) { x.send(); }\n}\n",
+     "app.js::dispatch.inner", "x.send", "app.js::Client.send"),
+    ("js-param-destructured-object", "app.js", _JS_HEAD +
+     "  function inner({x}) { x.send(); }\n}\n",
+     "app.js::dispatch.inner", "x.send", "app.js::Client.send"),
+    ("js-param-destructured-array", "app.js", _JS_HEAD +
+     "  function inner([x]) { x.send(); }\n}\n",
+     "app.js::dispatch.inner", "x.send", "app.js::Client.send"),
+    ("js-param-rest", "app.js", _JS_HEAD +
+     "  function inner(...x) { x.send(); }\n}\n",
+     "app.js::dispatch.inner", "x.send", "app.js::Client.send"),
+    ("js-arrow-default", "app.js", _JS_HEAD +
+     "  const inner = (x = null) => x.send();\n}\n",
+     "app.js::dispatch.inner", "x.send", "app.js::Client.send"),
+    ("js-arrow-destructured", "app.js", _JS_HEAD +
+     "  const inner = ({x}) => x.send();\n}\n",
+     "app.js::dispatch.inner", "x.send", "app.js::Client.send"),
+    ("ts-param-required", "app.ts", _JS_HEAD +
+     "  function inner(x: object) { x.send(); }\n}\n",
+     "app.ts::dispatch.inner", "x.send", "app.ts::Client.send"),
+    ("ts-param-optional", "app.ts", _JS_HEAD +
+     "  function inner(x?: object) { x.send(); }\n}\n",
+     "app.ts::dispatch.inner", "x.send", "app.ts::Client.send"),
+    ("ts-param-destructured", "app.ts", _JS_HEAD +
+     "  function inner({x}: any) { x.send(); }\n}\n",
+     "app.ts::dispatch.inner", "x.send", "app.ts::Client.send"),
+    # JS/TS: rebinding statements.
+    ("js-destructure-assign-object", "app.js", _JS_HEAD +
+     "  ({x} = obj);\n  x.send();\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("js-destructure-assign-array", "app.js", _JS_HEAD +
+     "  [x] = arr;\n  x.send();\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("js-destructure-declare", "app.js", _JS_HEAD +
+     "  { const {x} = obj; x.send(); }\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("js-catch", "app.js", _JS_HEAD +
+     "  try {} catch (x) { x.send(); }\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("js-catch-destructured", "app.js", _JS_HEAD +
+     "  try {} catch ({x}) { x.send(); }\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("js-for-of-assign", "app.js", _JS_HEAD +
+     "  for (x of items) { x.send(); }\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("js-for-of-declare", "app.js", _JS_HEAD +
+     "  for (const x of items) { x.send(); }\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("js-augmented", "app.js", _JS_HEAD +
+     "  x += 1;\n  x.send();\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("js-bare-declaration", "app.js", _JS_HEAD +
+     "  { let x; x.send(); }\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    # Go: multi-assign, range, type switch, and friends.
+    ("go-multi-short", "main.go", _GO_HEAD +
+     "    h, err := make2()\n    _ = err\n    h.Serve()\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-multi-assign", "main.go", _GO_HEAD +
+     "    var err error\n    h, err = make2()\n    _ = err\n"
+     "    h.Serve()\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-multi-var", "main.go", _GO_HEAD +
+     "    var h, err = make2()\n    _ = err\n    h.Serve()\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-range-assign", "main.go", _GO_HEAD +
+     "    for h = range items { h.Serve() }\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-range-shadow", "main.go", _GO_HEAD +
+     "    for h := range items { h.Serve() }\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-type-switch-shadow", "main.go", _GO_HEAD +
+     "    switch h := i.(type) {\n"
+     "    case int:\n        h.Serve()\n    }\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-type-switch-assign", "main.go", _GO_HEAD +
+     "    switch h = i.(type) {\n"
+     "    case int:\n        h.Serve()\n    }\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-func-literal-param", "main.go", _GO_HEAD +
+     "    f := func(h int) { h.Serve() }\n    _ = f\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-if-init-shadow", "main.go", _GO_HEAD +
+     "    if h := make(); true { h.Serve() }\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-select-recv-shadow", "main.go", _GO_HEAD +
+     "    select {\n    case h := <-ch:\n        h.Serve()\n"
+     "    }\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-block-shadow", "main.go", _GO_HEAD +
+     "    { h := make(); h.Serve() }\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    # Rust: pattern bindings and closures.
+    ("rs-let-destructure", "lib.rs", _RS_HEAD +
+     "    let (x, y) = pair;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-closure-param", "lib.rs", _RS_HEAD +
+     "    let f = |x| x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-closure-destructured", "lib.rs", _RS_HEAD +
+     "    let f = |(x, y)| x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-for-pattern", "lib.rs", _RS_HEAD +
+     "    for x in items { x.run(); }\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-match-arm", "lib.rs", _RS_HEAD +
+     "    match y { Some(x) => x.run(), _ => {} }\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-if-let", "lib.rs", _RS_HEAD +
+     "    if let Some(x) = y { x.run(); }\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-while-let", "lib.rs", _RS_HEAD +
+     "    while let Some(x) = y { x.run(); }\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-assign-destructure", "lib.rs", _RS_HEAD +
+     "    (x, y) = pair;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-param-destructured", "lib.rs", _RS_HEAD +
+     "    fn inner((x, y): (i32, i32)) { x.run(); }\n}\n",
+     "lib.rs::dispatch::inner", "x.run", "lib.rs::Worker::run"),
+]
+
+
+@pytest.mark.parametrize(
+    "label,filename,code,frm,raw,target",
+    _REBIND_CASES, ids=[c[0] for c in _REBIND_CASES])
+def test_known_receiver_evidence_invalidated_on_rebinding(
+        tmp_path, label, filename, code, frm, raw, target):
+    _, _, conn = _index_files(tmp_path, {filename: code})
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert (frm, target, "calls", filename) not in edges, edges
+    assert (frm, raw, "calls", "unknown_receiver",
+            filename) in unresolved, unresolved
+
+
+def test_known_receiver_closure_and_scope_restoration(tmp_path):
+    """Invalidation must not overreach: closures still inherit
+    known-receiver evidence, block-scoped shadows restore the
+    outer evidence afterwards, and a Python class body neither
+    leaks its bindings nor hides the enclosing function's."""
+    _, _, conn = _index_files(tmp_path, {
+        "mod.py": (
+            "class Client:\n    def send(self):\n        return 1\n\n"
+            "def dispatch():\n    x = Client()\n"
+            "    def inner():\n        x.send()\n"
+            "    [x.send() for x in items]\n"
+            "    x.send()\n"
+            "    class C:\n        x = make()\n"
+            "        def m(self):\n            x.send()\n"
+            "    x.send()\n"),
+        "app.js": (
+            "class Client { send() { return 1; } }\n"
+            "class Other { send() { return 2; } }\n"
+            "function dispatch() {\n"
+            "  let x = new Client();\n"
+            "  const inner = () => x.send();\n"
+            "  { const x = new Other(); x.send(); }\n"
+            "  try {} catch (x) { x.send(); }\n"
+            "  x.send();\n}\n"),
+        "main.go": (
+            "package main\n\ntype Handler struct{}\n\n"
+            "func (h Handler) Serve() {}\n\n"
+            "type Other struct{}\n\n"
+            "func (o Other) Serve() {}\n\n"
+            "func dispatch() {\n    h := Handler{}\n"
+            "    f := func() { h.Serve() }\n    _ = f\n"
+            "    { h := Other{}; h.Serve() }\n"
+            "    for h := range items { h.Serve() }\n"
+            "    h.Serve()\n}\n"),
+        "lib.rs": (
+            "struct Worker;\nimpl Worker { fn run(&self) {} }\n"
+            "struct Other;\nimpl Other { fn run(&self) {} }\n"
+            "fn dispatch() {\n    let x = Worker;\n"
+            "    let f = || x.run();\n"
+            "    { let x = Other; x.run(); }\n"
+            "    x.run();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Closure inheritance still resolves in every language.
+    assert ("mod.py::dispatch.inner", "mod.py::Client.send",
+            "calls", "mod.py") in edges, edges
+    assert ("app.js::dispatch.inner", "app.js::Client.send",
+            "calls", "app.js") in edges, edges
+    assert ("main.go::dispatch", "main.go::Handler::Serve",
+            "calls", "main.go") in edges, edges
+    assert ("lib.rs::dispatch", "lib.rs::Worker::run",
+            "calls", "lib.rs") in edges, edges
+    # Block shadows resolve to the inner type inside the block
+    # and the outer evidence resumes afterwards.
+    assert ("app.js::dispatch", "app.js::Other.send",
+            "calls", "app.js") in edges, edges
+    assert ("main.go::dispatch", "main.go::Other::Serve",
+            "calls", "main.go") in edges, edges
+    assert ("lib.rs::dispatch", "lib.rs::Other::run",
+            "calls", "lib.rs") in edges, edges
+    # Python method sees the enclosing function's x, not the
+    # class body's; the comprehension target does not leak.
+    assert ("mod.py::dispatch.C.m", "mod.py::Client.send",
+            "calls", "mod.py") in edges, edges
+    assert ("mod.py::dispatch", "mod.py::Client.send",
+            "calls", "mod.py") in edges, edges
+    # The shadowed calls themselves are recorded unresolved.
+    assert ("mod.py::dispatch", "x.send", "calls",
+            "unknown_receiver", "mod.py") in unresolved, unresolved
+    assert ("app.js::dispatch", "x.send", "calls",
+            "unknown_receiver", "app.js") in unresolved, unresolved
+    assert ("main.go::dispatch", "h.Serve", "calls",
+            "unknown_receiver", "main.go") in unresolved, unresolved
+
+
+def test_go_receiver_rebinding_invalidates_evidence(tmp_path):
+    """The method receiver is known-receiver evidence too:
+    rebinding it must not keep attributing calls to its type."""
+    _, _, conn = _index_files(tmp_path, {
+        "main.go": (
+            "package main\n\ntype Handler struct{}\n\n"
+            "func (h Handler) Serve() {}\n\n"
+            "func (h Handler) Run() {\n"
+            "    h, err := make2()\n    _ = err\n"
+            "    h.Serve()\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    conn.close()
+    assert ("main.go::Handler::Run", "main.go::Handler::Serve",
+            "calls", "main.go") not in edges, edges
+    assert ("main.go::Handler::Run", "h.Serve", "calls",
+            "unknown_receiver", "main.go") in unresolved, unresolved
+
+
+def test_external_imports_recorded_unresolved_external(tmp_path):
+    """JS bare-specifier and Rust std references are stored in
+    unresolved_edges with reason external (as the docs claim),
+    never as phantom edges and never silently dropped.  A
+    Python import of an absent module is missing_module: in one
+    file a stdlib module and a missing local module look alike."""
+    _, _, conn = _index_files(tmp_path, {
+        "app.js": (
+            "import React, { useState, Component } from 'react';\n"
+            "import * as _ from 'lodash';\n"
+            "function App() {\n"
+            "  useState();\n"
+            "  React.createElement('div');\n"
+            "  _.map([]);\n"
+            "  const c = new Component();\n"
+            "  c.render();\n"
+            "  new Component().render();\n}\n"),
+        "lib.rs": (
+            "use std::collections::HashMap;\n"
+            "use std::process::exit;\n"
+            "fn main() {\n"
+            "    HashMap::new();\n"
+            "    std::mem::drop(1);\n"
+            "    exit(0);\n}\n"),
+        "mod.py": (
+            "import os\n\n"
+            "def run():\n    return os.getcwd()\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for raw in ("useState", "React.createElement", "_.map",
+                "c.render", "new Component().render"):
+        assert ("app.js::App", raw, "calls", "external",
+                "app.js") in unresolved, unresolved
+    for raw in ("HashMap::new", "std::mem::drop", "exit"):
+        assert ("lib.rs::main", raw, "calls", "external",
+                "lib.rs") in unresolved, unresolved
+    assert not any(f in ("app.js::App", "lib.rs::main")
+                   for f, _t, _k, _o in edges), edges
+    assert ("mod.py::run", "os.py::getcwd", "calls",
+            "missing_module", "mod.py") in unresolved, unresolved
