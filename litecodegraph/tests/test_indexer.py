@@ -3817,3 +3817,605 @@ def test_explicit_container_missing_method_recorded(tmp_path):
                 owner) in unresolved, unresolved
     assert not any("missing" in t.lower()
                    for _f, t, _k, _o in edges), edges
+
+
+_PY_SELF_HEAD = (
+    "class Client:\n    def send(self):\n        return 1\n"
+    "    def go(self):\n")
+_PY_CLS_HEAD = (
+    "class Client:\n    def send(self):\n        return 1\n"
+    "    @classmethod\n    def go(cls):\n")
+
+_SELF_REBIND_CASES = [
+    ("py-self-rebind", _PY_SELF_HEAD +
+     "        self = make()\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-augmented", _PY_SELF_HEAD +
+     "        self += 1\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-unpack", _PY_SELF_HEAD +
+     "        self, y = pair\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-for", _PY_SELF_HEAD +
+     "        for self in items:\n            self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-match", _PY_SELF_HEAD +
+     "        match y:\n            case self:\n"
+     "                self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-walrus", _PY_SELF_HEAD +
+     "        (self := make())\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-with", _PY_SELF_HEAD +
+     "        with open_it() as self:\n            self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-except", _PY_SELF_HEAD +
+     "        try:\n            pass\n"
+     "        except Exception as self:\n            self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-del", _PY_SELF_HEAD +
+     "        del self\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-import", _PY_SELF_HEAD +
+     "        import os as self\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-def-name", _PY_SELF_HEAD +
+     "        def self():\n            pass\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-class-name", _PY_SELF_HEAD +
+     "        class self:\n            pass\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-nested-param", _PY_SELF_HEAD +
+     "        def inner(self):\n            self.send()\n",
+     "mod.py::Client.go.inner", "self.send"),
+    ("py-self-lambda-param", _PY_SELF_HEAD +
+     "        f = lambda self: self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-global", _PY_SELF_HEAD +
+     "        def inner():\n            self.send()\n"
+     "            global self\n",
+     "mod.py::Client.go.inner", "self.send"),
+    ("py-self-closure-late-assign", _PY_SELF_HEAD +
+     "        def inner():\n            self.send()\n"
+     "        self = make()\n",
+     "mod.py::Client.go.inner", "self.send"),
+    ("py-self-closure-late-for", _PY_SELF_HEAD +
+     "        def inner():\n            self.send()\n"
+     "        for self in items:\n            pass\n",
+     "mod.py::Client.go.inner", "self.send"),
+    ("py-self-closure-late-match", _PY_SELF_HEAD +
+     "        f = lambda: self.send()\n"
+     "        match y:\n            case self:\n                pass\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-closure-late-walrus", _PY_SELF_HEAD +
+     "        f = lambda: self.send()\n"
+     "        (self := make())\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-closure-late-nonlocal", _PY_SELF_HEAD +
+     "        def inner():\n            self.send()\n"
+     "        def setter():\n            nonlocal self\n"
+     "            self = make()\n",
+     "mod.py::Client.go.inner", "self.send"),
+    ("py-cls-rebind", _PY_CLS_HEAD +
+     "        cls = make()\n        cls.send()\n",
+     "mod.py::Client.go", "cls.send"),
+    ("py-cls-for", _PY_CLS_HEAD +
+     "        for cls in items:\n            cls.send()\n",
+     "mod.py::Client.go", "cls.send"),
+    ("py-self-staticmethod",
+     "class Client:\n    def send(self):\n        return 1\n"
+     "    @staticmethod\n    def go(self):\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+    ("py-self-no-receiver-param",
+     "class Client:\n    def send(self):\n        return 1\n"
+     "    def go(x):\n        self.send()\n",
+     "mod.py::Client.go", "self.send"),
+]
+
+
+@pytest.mark.parametrize(
+    "label,code,frm,raw",
+    _SELF_REBIND_CASES, ids=[c[0] for c in _SELF_REBIND_CASES])
+def test_python_self_cls_receiver_invalidated_on_rebinding(
+        tmp_path, label, code, frm, raw):
+    """self/cls is ordinary known-receiver evidence: every
+    rebinding form invalidates it, exactly like
+    `x = Client(); x.send()` evidence."""
+    _, _, conn = _index_files(tmp_path, {"mod.py": code})
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert (frm, "mod.py::Client.send", "calls",
+            "mod.py") not in edges, edges
+    assert (frm, raw, "calls", "unknown_receiver",
+            "mod.py") in unresolved, unresolved
+
+
+def test_python_self_receiver_legitimate_uses_resolve(tmp_path):
+    """Invalidation must not overreach: direct self/cls, closure
+    capture, comprehension-target restore, reassignment to a
+    known constructor, annotation-only, a renamed receiver,
+    and the first class generation's self all still resolve."""
+    _, _, conn = _index_files(tmp_path, {
+        "mod.py": (
+            "class Client:\n"
+            "    def send(self):\n        return 1\n"
+            "    def go(self):\n"
+            "        self.send()\n"
+            "        [self.send() for self in items]\n"
+            "        self.send()\n"
+            "        def inner():\n            self.send()\n"
+            "        f = lambda: self.send()\n"
+            "        self: object\n        self.send()\n"
+            "    @classmethod\n"
+            "    def cm(cls):\n        cls.send()\n"
+            "    def renamed(this):\n        this.send()\n"
+            "    def reassign(self):\n"
+            "        self = Client()\n        self.send()\n"
+            "    def outer_capture(self):\n"
+            "        class Inner:\n"
+            "            def m(x):\n                self.send()\n"),
+        "redef.py": (
+            "class Client:\n"
+            "    def send(self):\n        return 1\n"
+            "    def go(self):\n        self.send()\n"
+            "class Client:\n"
+            "    def other(self):\n        return 2\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for frm in ("mod.py::Client.go", "mod.py::Client.go.inner",
+                "mod.py::Client.cm", "mod.py::Client.renamed",
+                "mod.py::Client.reassign",
+                "mod.py::Client.outer_capture.Inner.m"):
+        assert (frm, "mod.py::Client.send", "calls",
+                "mod.py") in edges, edges
+    # The comprehension target itself is unknown; the outer
+    # receiver resumes afterwards (edge above).
+    assert ("mod.py::Client.go", "self.send", "calls",
+            "unknown_receiver", "mod.py") in unresolved, unresolved
+    # First generation's self.send survives the redefinition.
+    assert ("redef.py::Client.go", "redef.py::Client.send",
+            "calls", "redef.py") in edges, edges
+
+
+def test_python_module_def_class_binding_order(tmp_path):
+    """Module-level def/class bindings execute in order:
+    immediate references before the definition do not resolve
+    through it, deferred references see the final binding,
+    redefinition members are checked against the final
+    generation, and conditional definitions are unresolved
+    conservatively unless superseded unconditionally."""
+    _, _, conn = _index_files(tmp_path, {
+        "immediate.py": (
+            "Client.send()\n"
+            "run()\n"
+            "class A(Client):\n    pass\n"
+            "class Client:\n"
+            "    def send(self):\n        return 1\n"
+            "def run():\n    return 1\n"),
+        "deferred.py": (
+            "def f():\n    Client.send()\n    run()\n"
+            "class Client:\n"
+            "    def send(self):\n        return 1\n"
+            "def run():\n    return 1\n"),
+        "redef.py": (
+            "class Client:\n"
+            "    def send(self):\n        return 1\n"
+            "class Body:\n    x = Client.send()\n"
+            "class Client:\n"
+            "    def other(self):\n        return 2\n"
+            "def f():\n    Client.send()\n"),
+        "shadow.py": (
+            "class Client:\n"
+            "    def send(self):\n        return 1\n"
+            "def Client():\n    return 1\n"
+            "def f():\n    Client.send()\n"),
+        "legit.py": (
+            "def Client():\n    return 1\n"
+            "class Client:\n"
+            "    def send(self):\n        return 1\n"
+            "def f():\n    Client.send()\n"),
+        "conditional.py": (
+            "if cond:\n"
+            "    class Client:\n"
+            "        def send(self):\n            return 1\n"
+            "else:\n"
+            "    class Client:\n"
+            "        def other(self):\n            return 2\n"
+            "if cond:\n"
+            "    def helper():\n        return 1\n"
+            "def f():\n    Client.send()\n    helper()\n"),
+        "superseded.py": (
+            "if cond:\n"
+            "    class Widget:\n"
+            "        def other(self):\n            return 2\n"
+            "class Widget:\n"
+            "    def send(self):\n        return 1\n"
+            "def f():\n    Widget.send()\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Immediate references before the binding: recorded, no edge.
+    assert not any(f.startswith("immediate.py::")
+                   for f, _t, _k, _o in edges), edges
+    assert ("immediate.py::@module", "Client.send", "calls",
+            "unknown_receiver", "immediate.py") in unresolved, \
+        unresolved
+    assert ("immediate.py::@module", "run", "calls",
+            "missing_symbol", "immediate.py") in unresolved, \
+        unresolved
+    assert ("immediate.py::A", "Client", "extends",
+            "missing_symbol", "immediate.py") in unresolved, \
+        unresolved
+    # Deferred references see the final binding.
+    assert ("deferred.py::f", "deferred.py::Client.send",
+            "calls", "deferred.py") in edges, edges
+    assert ("deferred.py::f", "deferred.py::run",
+            "calls", "deferred.py") in edges, edges
+    # Class body sees the generation bound at that point; the
+    # deferred call sees the redefinition without send.
+    assert ("redef.py::Body", "redef.py::Client.send",
+            "calls", "redef.py") in edges, edges
+    assert ("redef.py::f", "Client.send", "calls",
+            "missing_symbol", "redef.py") in unresolved, unresolved
+    assert not any(f == "redef.py::f" for f, _t, _k, _o in edges), \
+        edges
+    # def shadowing class, and class shadowing def.
+    assert ("shadow.py::f", "Client.send", "calls",
+            "missing_symbol", "shadow.py") in unresolved, unresolved
+    assert ("legit.py::f", "legit.py::Client.send",
+            "calls", "legit.py") in edges, edges
+    # Conditional definitions: conservative unresolved.
+    assert ("conditional.py::f", "Client.send", "calls",
+            "unknown_receiver", "conditional.py") in unresolved, \
+        unresolved
+    assert ("conditional.py::f", "helper", "calls",
+            "ambiguous_symbol", "conditional.py") in unresolved, \
+        unresolved
+    assert not any(f == "conditional.py::f"
+                   for f, _t, _k, _o in edges), edges
+    # Superseded by a later unconditional definition: resolves.
+    assert ("superseded.py::f", "superseded.py::Widget.send",
+            "calls", "superseded.py") in edges, edges
+
+
+def test_js_this_reset_and_static_instance(tmp_path):
+    """`this` resets on non-arrow function and object-method
+    entry (arrows inherit it), and static/instance members are
+    distinct: a static method's this is the class, an instance
+    method's this is the instance, Class.method() is static,
+    and new Class().method() is instance."""
+    _, _, conn = _index_files(tmp_path, {
+        "app.js": (
+            "class Client {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n"
+            "  goInstance() {\n"
+            "    this.send();\n"
+            "    this.stat();\n"
+            "    const f = () => this.send();\n"
+            "    function inner() { this.send(); }\n"
+            "    const o = { m() { this.send(); },\n"
+            "                g: function() { this.send(); } };\n"
+            "  }\n"
+            "  static goStatic() {\n"
+            "    this.stat();\n"
+            "    this.send();\n"
+            "    const f = () => this.stat();\n"
+            "  }\n"
+            "  field = () => this.send();\n"
+            "  static sfield = () => this.stat();\n"
+            "  static { this.stat(); }\n"
+            "}\n"
+            "function f() {\n"
+            "  Client.stat();\n"
+            "  Client.send();\n"
+            "  const x = new Client();\n"
+            "  x.send();\n"
+            "  x.stat();\n"
+            "  new Client().send();\n"
+            "  new Client().stat();\n"
+            "}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::Client.goInstance", "app.js::Client.send",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::Client.goStatic", "app.js::Client.stat",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::Client", "app.js::Client.send",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::Client", "app.js::Client.stat",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::f", "app.js::Client.stat",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::f", "app.js::Client.send",
+            "calls", "app.js") in edges, edges
+    # Wrong-kind members are missing, never edges.
+    assert ("app.js::Client.goInstance", "this.stat", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::Client.goStatic", "this.send", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::f", "Client.send", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::f", "x.stat", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::f", "new Client().stat", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    # Reset this in nested function / object method / function
+    # expression is unknown, not the enclosing instance.
+    assert ("app.js::Client.goInstance", "this.send", "calls",
+            "unknown_receiver", "app.js") in unresolved, unresolved
+    assert not any(f in ("app.js::Client.goInstance.inner",
+                         "app.js::Client.goInstance.m")
+                   for f, _t, _k, _o in edges), edges
+
+
+def test_js_class_expression_inner_name_and_namespace_import(
+        tmp_path):
+    """A class expression's inner name shadows an outer
+    same-named class inside the class body (resolving to the
+    inner generation's static members when qualified), and a
+    relative namespace import resolves into its file while a
+    shadowing parameter records unknown_receiver."""
+    _, _, conn = _index_files(tmp_path, {
+        "utils.js": (
+            "export function compute() { return 1; }\n"
+            "export class Widget {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n}\n"),
+        "app.js": (
+            "import * as utils from './utils.js';\n"
+            "class Client { static send() { return 1; } }\n"
+            "const W = class Client {\n"
+            "  m() { Client.send(); }\n}\n"
+            "const V = class Inner {\n"
+            "  static send() { return 1; }\n"
+            "  m() { Inner.send(); Inner(); }\n}\n"
+            "function shadowed(utils) { utils.compute(); }\n"
+            "function g() {\n"
+            "  utils.compute();\n"
+            "  utils.Widget.stat();\n"
+            "  const x = new utils.Widget();\n"
+            "  x.send();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Inner name shadows the outer Client: no edge to it.
+    assert ("app.js::W.m", "app.js::Client.send",
+            "calls", "app.js") not in edges, edges
+    assert ("app.js::W.m", "Client.send", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    # Qualified inner generation resolves its own statics and
+    # constructor.
+    assert ("app.js::V.m", "app.js::V.send",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::V.m", "app.js::V",
+            "calls", "app.js") in edges, edges
+    # Namespace import resolves; shadowing parameter does not.
+    assert ("app.js::g", "utils.js::compute",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::g", "utils.js::Widget.stat",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::g", "utils.js::Widget.send",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::shadowed", "utils.compute", "calls",
+            "unknown_receiver", "app.js") in unresolved, unresolved
+    assert not any(f == "app.js::shadowed"
+                   for f, _t, _k, _o in edges), edges
+
+
+def test_go_named_results_are_typed_bindings(tmp_path):
+    """Named results are typed bindings in the body: they
+    resolve by type, shadow a package/type of the same name,
+    and lose their evidence on rebinding or closure-late
+    rebinding, exactly like typed parameters."""
+    _, _, conn = _index_files(tmp_path, {
+        "go.mod": "module demo\n\ngo 1.21\n",
+        "utils/utils.go": (
+            "package utils\n\n"
+            "func Compute(s string) int { return len(s) }\n"),
+        "main.go": (
+            "package main\n\n"
+            'import "demo/utils"\n\n'
+            "type Handler struct{}\n\n"
+            "func (h Handler) Serve() {}\n\n"
+            "func named() (h Handler) { h.Serve(); return }\n"
+            "func namedPtr() (h *Handler) { h.Serve(); return }\n"
+            "func multi() (h, o Handler) {\n"
+            "    h.Serve(); o.Serve(); return\n}\n"
+            "func shadowPkg() (utils Handler) {\n"
+            "    utils.Serve(); return\n}\n"
+            "func shadowType() (utils int) {\n"
+            '    utils.Compute("x"); return\n}\n'
+            "func rebind() (h Handler) {\n"
+            "    h = make(); h.Serve(); return\n}\n"
+            "func closureLate() (h Handler) {\n"
+            "    f := func() { h.Serve() }\n    _ = f\n"
+            "    h = make(); return\n}\n"
+            "func legit() { utils.Compute(\"x\") }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for frm in ("main.go::named", "main.go::namedPtr",
+                "main.go::multi", "main.go::shadowPkg"):
+        assert (frm, "main.go::Handler::Serve",
+                "calls", "main.go") in edges, edges
+    assert ("main.go::legit", "utils/utils.go::Compute",
+            "calls", "main.go") in edges, edges
+    assert ("main.go::shadowType", "utils.Compute", "calls",
+            "unknown_receiver", "main.go") in unresolved, \
+        unresolved
+    for frm in ("main.go::rebind", "main.go::closureLate"):
+        assert (frm, "h.Serve", "calls", "unknown_receiver",
+                "main.go") in unresolved, unresolved
+        assert not any(f == frm for f, _t, _k, _o in edges), edges
+
+
+def test_rust_scoped_head_namespace_aware_shadowing(tmp_path):
+    """Scoped-path heads resolve in the type namespace: a
+    local struct/use/type-alias/mod shadows an outer
+    type/module, while a let/parameter/fn/const of the same
+    name (value namespace) does not."""
+    _, _, conn = _index_files(tmp_path, {
+        "helper.rs": (
+            "pub struct Helper;\n"
+            "impl Helper { pub fn run(&self) {} }\n"
+            "pub struct Worker;\n"
+            "impl Worker { pub fn run(&self) {} }\n"
+            "pub fn deep() {}\n"),
+        "lib.rs": (
+            "struct Worker;\n"
+            "impl Worker { fn run(&self) {} }\n"
+            "struct Other;\n"
+            "impl Other { fn run(&self) {} }\n"
+            "type Alias = Other;\n"
+            "mod inner {\n"
+            "    pub fn deep() {}\n"
+            "    pub struct Inner;\n"
+            "    impl Inner { pub fn run(&self) {} }\n"
+            "}\n"
+            "fn local_struct() { struct Worker; Worker::run(); }\n"
+            "fn local_struct_impl() {\n"
+            "    struct Worker;\n"
+            "    impl Worker { fn run(&self) {} }\n"
+            "    Worker::run();\n}\n"
+            "fn block_shadow() {\n"
+            "    { struct Worker; Worker::run(); }\n"
+            "    Worker::run();\n}\n"
+            "fn local_use() {\n"
+            "    use helper::Helper; Helper::run();\n}\n"
+            "fn local_use_shadow() {\n"
+            "    use helper::Worker; Worker::run();\n}\n"
+            "fn local_use_bare() { use helper::deep; deep(); }\n"
+            "fn local_alias() {\n"
+            "    type Worker = Other; Worker::run();\n}\n"
+            "fn top_alias() { Alias::run(); }\n"
+            "fn alias_prim() { type W = i32; W::run(); }\n"
+            "fn let_shadow() {\n"
+            "    let Worker = make(); Worker::run();\n}\n"
+            "fn fn_shadow() { fn Worker() {} Worker::run(); }\n"
+            "fn const_shadow() {\n"
+            "    const Worker: i32 = 1; Worker::run();\n}\n"
+            "fn param_shadow(Worker: i32) { Worker::run(); }\n"
+            "fn local_mod() {\n"
+            "    mod inner { pub fn deep() {} }\n"
+            "    inner::deep();\n}\n"
+            "fn top_mod() { inner::deep(); inner::Inner::run(); }\n"
+            "fn glob() {\n"
+            "    use helper::*;\n"
+            "    Unknown::run();\n"
+            "    Worker::run();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Type-namespace shadows: no edge to the outer Worker.
+    assert ("lib.rs::local_struct", "Worker::run", "calls",
+            "missing_symbol", "lib.rs") in unresolved, unresolved
+    assert not any(f == "lib.rs::local_struct"
+                   for f, _t, _k, _o in edges), edges
+    assert ("lib.rs::block_shadow", "Worker::run", "calls",
+            "missing_symbol", "lib.rs") in unresolved, unresolved
+    # ...but the outer binding resumes after the block, and a
+    # local impl provides the method inside it.
+    assert ("lib.rs::block_shadow", "lib.rs::Worker::run",
+            "calls", "lib.rs") in edges, edges
+    assert ("lib.rs::local_struct_impl", "lib.rs::Worker::run",
+            "calls", "lib.rs") in edges, edges
+    # Local use resolves through its path, shadowing the outer.
+    assert ("lib.rs::local_use", "helper.rs::Helper::run",
+            "calls", "lib.rs") in edges, edges
+    assert ("lib.rs::local_use_shadow", "helper.rs::Worker::run",
+            "calls", "lib.rs") in edges, edges
+    assert ("lib.rs::local_use_bare", "helper.rs::deep",
+            "calls", "lib.rs") in edges, edges
+    # Type aliases (local and top-level) resolve through.
+    for frm in ("lib.rs::local_alias", "lib.rs::top_alias"):
+        assert (frm, "lib.rs::Other::run",
+                "calls", "lib.rs") in edges, edges
+    assert ("lib.rs::alias_prim", "W::run", "calls",
+            "missing_symbol", "lib.rs") in unresolved, unresolved
+    # Value-namespace names do not shadow the type namespace.
+    for frm in ("lib.rs::let_shadow", "lib.rs::fn_shadow",
+                "lib.rs::const_shadow", "lib.rs::param_shadow",
+                "lib.rs::glob"):
+        assert (frm, "lib.rs::Worker::run",
+                "calls", "lib.rs") in edges, edges
+    # Local and top-level inline modules.
+    assert ("lib.rs::local_mod", "lib.rs::deep",
+            "calls", "lib.rs") in edges, edges
+    assert ("lib.rs::top_mod", "lib.rs::deep",
+            "calls", "lib.rs") in edges, edges
+    assert ("lib.rs::top_mod", "lib.rs::Inner::run",
+            "calls", "lib.rs") in edges, edges
+    # Glob import could bind the unknown head: ambiguous.
+    assert ("lib.rs::glob", "Unknown::run", "calls",
+            "ambiguous_symbol", "lib.rs") in unresolved, unresolved
+
+
+def test_rust_mut_self_reassignment_invalidates_receiver(tmp_path):
+    """`mut self` reassignment invalidates self receiver
+    evidence like any known receiver (Self:: is unaffected);
+    a nested fn item and an associated function without a
+    self parameter have no self evidence."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.rs": (
+            "struct Worker;\n"
+            "impl Worker {\n"
+            "    fn run(&self) {}\n"
+            "    fn go(mut self) {\n"
+            "        self.run();\n"
+            "        self = make();\n"
+            "        self.run();\n"
+            "        Self::run();\n"
+            "    }\n"
+            "    fn go_rebind(mut self) {\n"
+            "        self = make();\n"
+            "        self.run();\n"
+            "    }\n"
+            "    fn go_compound(mut self) {\n"
+            "        self += 1;\n"
+            "        self.run();\n"
+            "    }\n"
+            "    fn assoc() { self.run(); Self::run(); }\n"
+            "    fn nested(&self) {\n"
+            "        fn inner() { self.run(); }\n"
+            "    }\n"
+            "    fn closure_late(mut self) {\n"
+            "        let f = || self.run();\n"
+            "        self = make();\n"
+            "    }\n"
+            "    fn closure_ok(&self) {\n"
+            "        let f = || self.run();\n"
+            "    }\n"
+            "}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("lib.rs::Worker::go", "lib.rs::Worker::run",
+            "calls", "lib.rs") in edges, edges
+    assert ("lib.rs::Worker::go", "self.run", "calls",
+            "unknown_receiver", "lib.rs") in unresolved, unresolved
+    for frm in ("lib.rs::Worker::go_rebind",
+                "lib.rs::Worker::go_compound",
+                "lib.rs::Worker::closure_late"):
+        assert (frm, "self.run", "calls", "unknown_receiver",
+                "lib.rs") in unresolved, unresolved
+        assert not any(f == frm for f, _t, _k, _o in edges), edges
+    assert ("lib.rs::Worker::assoc", "self.run", "calls",
+            "unknown_receiver", "lib.rs") in unresolved, unresolved
+    assert ("lib.rs::Worker::assoc", "lib.rs::Worker::run",
+            "calls", "lib.rs") in edges, edges
+    assert ("lib.rs::Worker::nested::inner", "self.run",
+            "calls", "unknown_receiver",
+            "lib.rs") in unresolved, unresolved
+    assert ("lib.rs::Worker::closure_ok", "lib.rs::Worker::run",
+            "calls", "lib.rs") in edges, edges

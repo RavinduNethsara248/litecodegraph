@@ -117,8 +117,12 @@ qualified name or full ID to pick one.
   `ClassName().method()`, a straightforward local assignment to
   a known constructor (`x = ClassName(); x.run()`,
   `const x = new A(); x.run()`, `h := Handler{}; h.Serve()`,
-  `let w = Worker; w.run()`), typed Go/Rust parameters, and the
-  Go receiver variable resolve to the named type; an explicit
+  `let w = Worker; w.run()`), typed Go/Rust parameters, Go
+  named results, and the Go receiver variable resolve to the
+  named type. Python `self`/`cls` and Rust `mut self` are
+  ordinary receiver evidence subject to rebinding invalidation;
+  JS `this` resets in nested non-arrow functions and object
+  methods, with static/instance members kept distinct; an explicit
   container, known local type, or `self`/`this` receiver
   without the method is recorded `missing_symbol` in every
   language (even when the method name is defined nowhere in

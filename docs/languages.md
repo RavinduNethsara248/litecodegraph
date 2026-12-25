@@ -40,6 +40,23 @@ Details that matter:
   `x = ClassName(); x.method()` resolve to the named class. An
   unknown receiver (`client.send()`) is recorded
   `unknown_receiver` even when exactly one class defines `send`.
+  The method receiver parameter (`self`/`cls` by convention) is
+  ordinary known-receiver evidence for that class definition:
+  rebinding it (assignment, `for`/comprehension/match/walrus
+  targets, a nested parameter, closure-late rebinding, …)
+  invalidates it, and a `@staticmethod` receiver is just an
+  argument with no established type.
+- Module-level `def`/`class` bindings are tracked in execution
+  order: an immediate module/class-body/default reference before
+  the definition does not resolve through it, a deferred
+  function-body reference sees the final binding, and a
+  redefinition's members are checked against that generation
+  (a method defined only in an earlier `class Client` is
+  `missing_symbol` after `Client` is redefined without it).
+  A definition inside a conditional construct (`if`/`try`/
+  `for`/`while`/`with`/`match`) may not have executed, so a
+  reference it could decide is unresolved conservatively
+  unless a later unconditional binding supersedes it.
 
 **Unresolved (no resolved edge):** dynamic dispatch,
 conditional/dynamic `__all__`, `from . import submodule`
@@ -70,15 +87,28 @@ symbol), TSX (`.tsx` files are parsed with the TSX grammar).
 `@org/pkg`, including namespace imports) are recorded in
 `unresolved_edges` with reason `external` — no `react.js::React`
 edges are invented for them, though an `import_map` prefix remap
-can still resolve them. There are no `require`, namespace-import, re-export,
-or heritage edges yet. A renamed default import
+can still resolve them. A relative namespace import
+(`import * as utils from "./utils.js"`) resolves
+`utils.compute()` and `utils.Widget.send()` into that file, and
+the namespace name shadows a same-named local container; a
+shadowing local binding of that name is `unknown_receiver`.
+There are no `require`, re-export, or heritage edges yet. A renamed default import
 (`import transform from "./math.js"` where the default export is
 `calculate`) does not yet resolve to the exported name; it is
 recorded unresolved (`missing_symbol`), as is an import of a
 missing module (`missing_module`). Unknown-receiver calls are
 recorded `unknown_receiver`, never attributed by unique name;
 `this.run()`, `new A().run()`, and `const x = new A(); x.run()`
-resolve, with that evidence invalidated by any rebinding of
+resolve. `this` resets on entry to a non-arrow function or an
+object-literal method (arrows inherit it), and static/instance
+members are distinct: a static method's `this` is the class
+(static members only), an instance method's `this` is the
+instance (instance members only), `Class.method()` names a
+static member, and `new Class().method()` an instance member —
+a wrong-kind member is `missing_symbol`. A class expression's
+inner name shadows an outer same-named class inside the class
+body and resolves to that generation's static members. The
+`const x = new A()` evidence is invalidated by any rebinding of
 `x`: plain, augmented, and update (`x++`) reassignment,
 defaulted/destructured/rest/TS parameters, destructuring
 declaration and assignment, `catch` bindings, `for...of`
@@ -106,7 +136,9 @@ of a phantom target. If `go.mod` exists but cannot be read, it is
 not treated as absent: cross-package references are recorded
 `incomplete_index` and the index is reported incomplete.
 Unknown-receiver selector calls are recorded `unknown_receiver`;
-the enclosing method's receiver, a typed parameter, and
+the enclosing method's receiver, a typed parameter, a named
+result (`func f() (h Handler)` — a typed binding that also
+shadows a package/type of the same name), and
 `h := Handler{}; h.Serve()` resolve, with that evidence
 invalidated by any rebinding of `h`: plain, augmented, and
 inc/dec (`h++`) reassignment, multi-assign, `range` targets,
@@ -142,7 +174,19 @@ crate-root namesake, lib/main by crate membership).
 Unknown-receiver calls are recorded `unknown_receiver`;
 `self.run()` inside `impl Trait for Type` resolves trait-aware
 (inherent and own-trait candidates only), as do typed parameters
-and `let w = Worker; w.run()`, with that evidence invalidated by
+and `let w = Worker; w.run()`. A `mut self` reassignment
+invalidates the `self` receiver evidence (`Self::` is
+unaffected), and a nested `fn` item or an associated function
+without a `self` parameter has no `self` evidence. Scoped-path
+heads resolve in the type namespace: a block-local
+struct/enum/union/trait/type alias/`mod`/`use` shadows an outer
+type/module of the same name (`type W = Other; W::run()`
+resolves through the alias), while a `let`, parameter, `fn`,
+`const`, or `static` of that name (value namespace) does not
+shadow it. A glob `use` could bind an otherwise unknown scoped
+head, so that reference is `ambiguous_symbol` (explicit
+local/imported heads take precedence over the glob). The
+`let w = Worker` evidence is invalidated by
 any rebinding of `w`: plain and compound (`w += 1`)
 reassignment, destructuring `let`/assignment (including
 shorthand field patterns, `let Point { w } = p`), closure

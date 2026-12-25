@@ -89,6 +89,27 @@ All notable changes to litecodegraph. Format follows
   closure is created in the enclosing scope (a closure
   captures the variable, not its value at creation).
   Parametrized regression tests cover each form.
+- **Receiver and scoped-head shadowing, round 3**: Python
+  `self`/`cls` is ordinary known-receiver evidence subject to
+  every rebinding form (including nested parameters and
+  closure-late rebinding; `@staticmethod` receivers establish
+  nothing), and module-level `def`/`class` bindings are tracked
+  in execution order — immediate references before a definition
+  do not resolve through it, redefinition members are checked
+  against the final generation, and conditional definitions are
+  unresolved conservatively. JS `this` resets on non-arrow
+  function and object-method entry with static/instance members
+  kept distinct, a class expression's inner name shadows an
+  outer same-named class inside the class body, and relative
+  namespace imports resolve into their file (shadowing a
+  same-named local container). Go named results are typed
+  bindings that resolve by type and shadow packages/types. Rust
+  scoped-path heads are shadow-checked in the type namespace
+  against block-local items, `use` declarations, and type
+  aliases — a `let`/parameter/`fn`/`const` of the same name
+  (value namespace) does not shadow the type — and `mut self`
+  reassignment invalidates `self` receiver evidence (`Self::`
+  unaffected).
 - **Incremental == force differential test**: a multi-language
   fixture is edited/deleted/renamed/recreated step by step and
   the incremental `symbols`/`edges`/`unresolved_edges`/`files`

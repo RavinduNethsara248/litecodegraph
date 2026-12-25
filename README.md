@@ -103,7 +103,7 @@ the exact unresolved cases: [docs/languages.md](docs/languages.md).
 | Language | Status | Covers | Known gaps |
 |---|---|---|---|
 | Python | ◐ Partial | functions, classes, methods, imports incl. aliases and `import *` (literal `__all__` honored), attribute calls, AST class bases | dynamic dispatch; conditional/dynamic `__all__`; `from . import submodule` ambiguity |
-| JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports incl. aliases, TSX | bare/external imports recorded unresolved (`external`); no `require`, namespace-import, re-export, or heritage edges yet |
+| JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports incl. aliases, TSX | bare/external imports recorded unresolved (`external`); relative namespace imports resolve; no `require`, re-export, or heritage edges yet |
 | Go | ◐ Partial | functions, methods, imports incl. aliases; cross-package calls within the module | external/unresolved imports produce no resolved edge (recorded unresolved with a reason) |
 | Rust | ◐ Partial | functions, structs, traits/impls, nested/aliased `use` trees, cross-module calls, local/imported macros | wildcard `use` unresolved; `std`/`core`/`alloc` recorded unresolved (`external`), other external crates/macros produce no resolved edge (`missing_module`) |
 

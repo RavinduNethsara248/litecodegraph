@@ -768,7 +768,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # Wildcard-import target files in source order (`from mod import *`).
     wildcard_imports: list[str] = []
     # Module-level binding events in source order:
-    # (byte_pos, kind, name, data) with kind in
+    # (byte_pos, kind, name, data, conditional) with kind in
     # wildcard/symbol/module/local/bound.  Python executes module
     # statements in order and the last binding of a name wins, so a
     # local def or explicit import *before* `from mod import *` is
@@ -778,7 +778,19 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # statement; start of the body for for/with/except targets), so
     # immediate (module/class-body) references only see earlier
     # bindings and deferred (function-body) references see them all.
+    # A binding inside a conditional construct (if/try/for/while/
+    # with/match at module level) may or may not execute: it is
+    # flagged conditional and references it could decide are
+    # unresolved conservatively, unless a later unconditional
+    # binding supersedes it.  A "local" event's data is the
+    # definition info of that specific def/class generation, so a
+    # redefinition's members are checked against that generation,
+    # not against every same-named definition in the file.
     binding_events: list[tuple] = []
+    # node id -> definition info {qualified, kind, members} for
+    # every def/class; members maps a direct member name to
+    # (member info, conditional-in-class-body).
+    def_info_by_node: dict[int, dict] = {}
     # bare name -> [qualified names defined in this file], e.g.
     # "run" -> ["A.run", "B.run"].  IDs are file::Container.name so
     # same-named methods in different classes stay distinct symbols.
@@ -803,9 +815,12 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         return None
 
     def collect(node: Any, container: tuple = (),
-                deferred: bool = False, in_lambda: bool = False) -> None:
+                deferred: bool = False, in_lambda: bool = False,
+                conditional: bool = False,
+                parent_info: Optional[dict] = None) -> None:
         nonlocal src
         child_container = container
+        child_info = parent_info
         if node.type in ("function_definition", "class_definition"):
             m = re.search(r"(?:def|class)\s+(\w+)", node_text(src, node))
             if m:
@@ -814,10 +829,23 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 child_container = container + (name,)
                 local_names.add(name)
                 defined.setdefault(name, []).append(qualified)
+                kind = "function" if node.type == "function_definition" else "class"
+                info = {"qualified": qualified, "kind": kind,
+                        "members": {}}
+                def_info_by_node[node.id] = info
+                child_info = info
+                if parent_info is not None and \
+                        parent_info["kind"] == "class":
+                    # Direct member of the enclosing class
+                    # generation; a later member of the same
+                    # name in the same body overwrites it, as
+                    # class-body execution does.
+                    parent_info["members"][name] = (info,
+                                                    conditional)
                 if not container and not in_lambda:
                     binding_events.append(
-                        (node.end_byte, "local", name, qualified))
-                kind = "function" if node.type == "function_definition" else "class"
+                        (node.end_byte, "local", name, info,
+                         conditional))
                 if kind == "class":
                     defined_classes.add(qualified)
                 symbols.append((f"{rel_path}::{qualified}", name, kind, rel_path,
@@ -884,7 +912,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         if not container and not in_lambda:
                             binding_events.append(
                                 (node.end_byte, "symbol", nm,
-                                 (target_file, nm)))
+                                 (target_file, nm), conditional))
 
                     elif child.type == "aliased_import":
                         orig_n = child.child_by_field_name("name")
@@ -898,7 +926,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             if not container and not in_lambda:
                                 binding_events.append(
                                     (node.end_byte, "symbol", alias,
-                                     (target_file, orig)))
+                                     (target_file, orig),
+                                     conditional))
 
                     elif child.type == "wildcard_import":
                         wildcard_imports_list.append(target_file)
@@ -906,7 +935,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         if not container and not in_lambda:
                             binding_events.append(
                                 (node.end_byte, "wildcard", None,
-                                 target_file))
+                                 target_file, conditional))
         elif node.type == "import_statement":
             for child in node.children:
                 if child.type in ("dotted_name", "identifier"):
@@ -921,7 +950,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     if not container and not in_lambda:
                         binding_events.append(
                             (node.end_byte, "module", parts[0],
-                             dotted_to_file(parts[0])))
+                             dotted_to_file(parts[0]),
+                             conditional))
                 elif child.type == "aliased_import":
                     # import pkg.mod as m binds m to pkg/mod.py
                     name_n = child.child_by_field_name("name")
@@ -934,7 +964,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         if not container and not in_lambda:
                             binding_events.append(
                                 (node.end_byte, "module", alias,
-                                 imported_modules[alias]))
+                                 imported_modules[alias],
+                                 conditional))
         elif node.type == "type_alias_statement":
             # A module-level `type x = int` rebinds x like an
             # assignment: it shadows an earlier class/import of
@@ -943,7 +974,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 alias = type_alias_name(node)
                 if alias is not None:
                     binding_events.append(
-                        (node.end_byte, "bound", alias, None))
+                        (node.end_byte, "bound", alias, None,
+                         conditional))
         elif node.type == "case_clause":
             # A module-level match capture binds before the case
             # body runs, shadowing an earlier class/import.
@@ -961,7 +993,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     if cur.type == "identifier":
                         binding_events.append(
                             (pos, "bound",
-                             node_text(src, cur), None))
+                             node_text(src, cur), None, True))
                     stack.extend(cur.children)
         elif not container and not in_lambda and node.type in (
                 "assignment", "augmented_assignment", "for_statement",
@@ -989,7 +1021,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         node.child_by_field_name("right") is not None:
                     for nm in target_names(left):
                         binding_events.append(
-                            (node.end_byte, "bound", nm, None))
+                            (node.end_byte, "bound", nm, None,
+                             conditional))
             elif node.type == "for_statement":
                 left = node.child_by_field_name("left")
                 body = node.child_by_field_name("body")
@@ -997,37 +1030,81 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     if body is not None else node.start_byte
                 if left is not None:
                     for nm in target_names(left):
-                        binding_events.append((pos, "bound", nm, None))
+                        binding_events.append(
+                            (pos, "bound", nm, None, True))
             elif node.type == "named_expression":
                 name_n = node.child_by_field_name("name")
                 if name_n is not None:
                     binding_events.append(
                         (node.end_byte, "bound",
-                         node_text(src, name_n), None))
+                         node_text(src, name_n), None,
+                         conditional))
             elif node.type == "delete_statement":
                 for child in node.children:
                     for nm in target_names(child):
                         binding_events.append(
-                            (node.end_byte, "bound", nm, None))
+                            (node.end_byte, "bound", nm, None,
+                             conditional))
             elif node.type == "as_pattern_target":
                 # with/except target: binds before the body runs.
                 for nm in target_names(node):
                     binding_events.append(
-                        (node.end_byte, "bound", nm, None))
+                        (node.end_byte, "bound", nm, None,
+                         conditional))
         for child in node.children:
             child_deferred = deferred
             child_lambda = in_lambda
+            child_conditional = conditional
+            # Only a class body's direct members attach to the
+            # class generation; a def inside a method, or inside
+            # a conditional block in the class body, is not a
+            # direct member (the conditional block's members are
+            # recorded with their conditional flag via the
+            # block's parent_info below).
+            child_parent = None
             if node.type == "function_definition":
                 # Decorators/defaults/annotations evaluate in the
                 # enclosing context; only the body is deferred.
                 child_deferred = True if child.type == "block" \
                     else deferred
+                # Members of a nested scope are unconditional
+                # relative to that scope once it executes.
+                child_conditional = False
+            elif node.type == "class_definition":
+                child_conditional = False
+                if child.type == "block":
+                    child_parent = child_info
             elif node.type == "lambda":
                 child_lambda = True
                 if child.type not in ("lambda_parameters",):
                     child_deferred = True
+            elif node.type in ("if_statement", "try_statement",
+                               "for_statement", "while_statement",
+                               "with_statement",
+                               "match_statement"):
+                # Bodies may not execute (or may execute
+                # repeatedly); conditions/iterables/subjects
+                # evaluate unconditionally in this scope.
+                if child.type in ("block", "case_clause",
+                                  "elif_clause", "else_clause",
+                                  "except_clause",
+                                  "finally_clause"):
+                    child_conditional = True
+                child_parent = parent_info
+            elif node.type in ("elif_clause", "else_clause",
+                               "except_clause", "finally_clause",
+                               "case_clause"):
+                child_conditional = True
+                child_parent = parent_info
+            elif node.type == "block":
+                # A block inside a class body (conditional or
+                # not) still defines class members; a block
+                # elsewhere passes no parent info.
+                child_parent = parent_info
+            elif node.type == "decorated_definition":
+                child_parent = parent_info
             collect(child, child_container, child_deferred,
-                    child_lambda)
+                    child_lambda, child_conditional, child_parent)
 
     collect(tree.root_node)
 
@@ -1097,6 +1174,10 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # the caller applies its existing heuristic (nested/method
     # definitions, unknown-receiver fallback, plain placeholder).
     _USE_EXISTING = object()
+    # Sentinel: a conditional module-level binding could decide
+    # this reference, so it is unresolved conservatively; the
+    # caller formats the unresolved row for its context.
+    _CONDITIONAL = object()
 
     def resolve_reference(segments: list, pos: int, deferred: bool,
                           require_head_binding: bool = False):
@@ -1104,15 +1185,24 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
         Returns a concrete symbol ID, a `__wildcard__::` placeholder
         carrying the fallback binding chain as JSON, None (bound to
-        something with no symbol / explicit container without the
-        member), or _USE_EXISTING.  The last module-level binding
-        wins: a wildcard that exports the head name shadows every
-        earlier local/explicit binding, one that does not export it
-        leaves the earlier binding standing, and an undeterminable
-        wildcard (`__all__` dynamic/conditional) makes the reference
-        unresolved rather than falling back.  That decision needs
-        the target file's exports, so it is deferred to
-        resolve_wildcard_edges() via the placeholder spec.
+        something with no symbol, or not yet bound at an immediate
+        reference), _CONDITIONAL (a conditional binding could
+        decide it), or _USE_EXISTING.  The last module-level
+        binding wins: a wildcard that exports the head name shadows
+        every earlier local/explicit binding, one that does not
+        export it leaves the earlier binding standing, and an
+        undeterminable wildcard (`__all__` dynamic/conditional)
+        makes the reference unresolved rather than falling back.
+        That decision needs the target file's exports, so it is
+        deferred to resolve_wildcard_edges() via the placeholder
+        spec.  Immediate (module/class-body/default/decorator)
+        references only see bindings that have already executed:
+        a def/class later in the file does not bind an earlier
+        reference.  A conditional binding (def/class/import/
+        assignment inside if/try/for/while/with/match) may or may
+        not have executed, so a reference it could decide is
+        _CONDITIONAL unless a later unconditional binding
+        supersedes it.
         """
         head = segments[0]
         qualified = ".".join(segments)
@@ -1122,15 +1212,15 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         head_events = [e for e in events if e[1] != "wildcard"]
         has_wildcard = any(e[1] == "wildcard" for e in events)
         if not events and not deferred and any(
-                e[1] == "wildcard" and e[0] >= pos
+                e[0] >= pos
+                and (e[1] == "wildcard" or e[2] == head)
                 for e in binding_events):
-            # Immediate (module/class-body) reference before the
-            # wildcard import executes: the wildcard cannot bind
-            # this name yet, so it must not resolve through it
-            # (nor through a later local/import binding).  Only a
-            # nested/method/function-local definition, which is
-            # not a module binding at all, keeps the existing
-            # heuristic below.
+            # Immediate reference before any binding of the head
+            # (or a wildcard that could bind it) executes: the
+            # later def/class/import cannot bind this reference.
+            # Only a nested/method/function-local definition,
+            # which is not a module binding at all, keeps the
+            # existing heuristic below.
             if not (head in local_names and not any(
                     e[1] != "wildcard" and e[2] == head
                     for e in binding_events)):
@@ -1150,23 +1240,35 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         remainder = ("." + ".".join(segments[1:])
                      if len(segments) > 1 else "")
 
-        def concrete(event) -> Optional[str]:
-            _, kind, _name, data = event
+        def concrete(event):
+            _, kind, _name, data, _cond = event
             if kind == "symbol":
                 target_file, original = data
                 return f"{target_file}::{original}{remainder}"
             if kind == "local":
                 if len(segments) == 1:
                     return f"{rel_path}::{qualified}"
-                # Explicit local container without the member:
-                # recorded missing_symbol (it may be inherited),
-                # never a fabricated edge and never silently
-                # dropped — the same taxonomy JS applies to an
-                # explicit container.
-                if qualified in defined.get(segments[-1], []):
-                    return f"{rel_path}::{qualified}"
-                return _unresolved_target(
-                    qualified, "missing_symbol")
+                # Check the member against this definition
+                # generation: a method defined only in an
+                # earlier redefinition of the class, or a
+                # function shadowing the class, does not
+                # provide it.  A member defined conditionally
+                # in the class body is _CONDITIONAL.
+                info = data
+                for seg in segments[1:]:
+                    if info["kind"] != "class" or \
+                            seg not in info["members"]:
+                        # Explicit local container without the
+                        # member (it may be inherited): recorded
+                        # missing_symbol, never a fabricated
+                        # edge and never silently dropped.
+                        return _unresolved_target(
+                            qualified, "missing_symbol")
+                    info, member_conditional = \
+                        info["members"][seg]
+                    if member_conditional:
+                        return _CONDITIONAL
+                return f"{rel_path}::{qualified}"
             if kind == "module":
                 if len(segments) == 1:
                     return None  # calling/subclassing a module
@@ -1180,14 +1282,30 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
         spec: dict = {"id": None}
         for event in events:
-            if event[1] == "wildcard":
+            if event[4]:
+                # Conditional binding: it may or may not have
+                # executed, so the outcome is undecidable from
+                # this file alone.  A later unconditional
+                # binding resets the spec below.
+                spec = {"unresolved": "ambiguous_symbol"
+                        if len(segments) == 1
+                        else "unknown_receiver",
+                        "qualified": qualified}
+            elif event[1] == "wildcard":
                 spec = {"wildcard": event[3], "qualified": qualified,
                         "fallback": spec}
             else:
-                spec = {"id": concrete(event)}
+                outcome = concrete(event)
+                if outcome is _CONDITIONAL:
+                    spec = {"unresolved": "unknown_receiver",
+                            "qualified": qualified}
+                else:
+                    spec = {"id": outcome}
         if "wildcard" in spec:
             return "__wildcard__::" + json.dumps(
                 spec, separators=(",", ":"))
+        if "unresolved" in spec:
+            return _CONDITIONAL
         return spec["id"]
 
     def resolve_ctor(ctor_text: str, callee: str, pos: int,
@@ -1196,11 +1314,12 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         ref = resolve_reference(
             ctor_text.split(".") + [callee], pos, deferred)
         if ref is not _USE_EXISTING:
-            if ref is None:
+            if ref is None or ref is _CONDITIONAL:
                 # The constructor head is bound to something with
                 # no symbol (assignment/type alias shadowing a
-                # class or module): unknown receiver, recorded
-                # rather than silently dropped.
+                # class or module), not yet bound at an immediate
+                # reference, or only conditionally bound: unknown
+                # receiver, recorded rather than silently dropped.
                 return _unresolved_target(
                     f"{ctor_text}().{callee}", "unknown_receiver")
             return ref
@@ -1424,14 +1543,15 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
-                   enclosing_class: Optional[str] = None,
                    deferred: bool = False,
                    local_types: Optional[dict] = None,
                    in_function: bool = False,
                    class_base: Optional[dict] = None,
                    local_bound: Optional[set] = None,
                    class_base_bound: Optional[set] = None,
-                   enclosing_function: Any = None) -> None:
+                   enclosing_function: Any = None,
+                   class_member_info: Optional[dict] = None,
+                   decorators: tuple = ()) -> None:
         nonlocal src
         if local_types is None:
             local_types = {}
@@ -1447,6 +1567,11 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         # are not recorded: they are what the explicit chain and
         # binding-order resolution legitimately resolve through.
         scoped = in_function or class_base is not None
+        # Snapshot of the enclosing scope for parts evaluated
+        # there (decorators, defaults, annotations, class bases):
+        # they do not see the new scope's parameters or receiver.
+        outer_types = dict(local_types)
+        outer_bound = set(local_bound)
         if node.type in ("function_definition", "lambda"):
             # Straightforward local assignment to a known
             # constructor is receiver evidence (x = Client();
@@ -1502,6 +1627,67 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 for nm in late & set(local_types):
                     local_types.pop(nm, None)
                     local_bound.add(nm)
+            if node.type == "function_definition":
+                # A `global x` declaration applies to the whole
+                # function: x is the module binding, not the
+                # captured cell, even before the statement.
+                body = node.child_by_field_name("body")
+                stack = [body] if body is not None else []
+                while stack:
+                    cur = stack.pop()
+                    if cur is not body and cur.type in (
+                            "function_definition", "lambda",
+                            "class_definition"):
+                        continue
+                    if cur.type == "global_statement":
+                        for c in cur.children:
+                            if c.type == "identifier":
+                                local_types.pop(
+                                    node_text(src, c), None)
+                                local_bound.add(
+                                    node_text(src, c))
+                    stack.extend(cur.children)
+                if class_member_info is not None and \
+                        "staticmethod" not in decorators:
+                    # The receiver parameter of a direct method
+                    # is ordinary known-receiver evidence for
+                    # this class generation, seeded like
+                    # `x = Client()` so every rebinding form
+                    # (assignment, for, match, walrus,
+                    # comprehension target, nested parameter,
+                    # closure late rebinding, ...) invalidates
+                    # it through the same paths.  A
+                    # @staticmethod receiver is just an argument.
+                    recv = None
+                    if params is not None:
+                        for sub in params.children:
+                            if sub.type == "identifier":
+                                recv = node_text(src, sub)
+                                break
+                            if sub.type == "typed_parameter":
+                                for c in sub.children:
+                                    if c.type == "identifier":
+                                        recv = node_text(src, c)
+                                        break
+                                break
+                            if sub.type in (
+                                    "default_parameter",
+                                    "typed_default_parameter"):
+                                recv_names = target_names(
+                                    sub.child_by_field_name(
+                                        "name"))
+                                recv = recv_names[0] \
+                                    if recv_names else None
+                                break
+                            if sub.type in (
+                                    "list_splat_pattern",
+                                    "dictionary_splat_pattern",
+                                    "keyword_separator"):
+                                break
+                    if recv is not None:
+                        local_types[recv] = (
+                            "__self__", class_member_info)
+                        local_bound.add(recv)
             class_base = None
             class_base_bound = None
             if node.type == "function_definition":
@@ -1517,10 +1703,16 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 if scoped:
                     local_bound.add(node_text(src, name_node))
             if class_base is None:
-                class_base = dict(local_types)
-                class_base_bound = set(local_bound)
-            local_types = dict(class_base)
-            local_bound = set(class_base_bound)
+                # Methods do not see class-body bindings: they
+                # start from this pre-class snapshot of the
+                # enclosing function scope.
+                class_base = dict(outer_types)
+                class_base_bound = set(outer_bound)
+            # The class body itself executes in the enclosing
+            # scope (including an outer class body, and an
+            # enclosing method's receiver).
+            local_types = dict(outer_types)
+            local_bound = set(outer_bound)
         # Rebinding forms that bind before their body runs:
         # for/comprehension targets are handled at the
         # comprehension (scoped) or here, with/except targets,
@@ -1578,8 +1770,6 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             m = re.search(r"(?:def|class)\s+(\w+)", node_text(src, node))
             if m:
                 enclosing = ".".join(container + (m.group(1),))
-                if node.type == "class_definition":
-                    enclosing_class = enclosing
                 container = container + (m.group(1),)
         if node.type == "call":
             func_node = node.child_by_field_name("function")
@@ -1593,8 +1783,19 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 else:
                     ref = resolve_reference(
                         [callee], node.start_byte, deferred)
-                    if ref is not _USE_EXISTING:
-                        callee_id = ref
+                    if ref is _CONDITIONAL:
+                        callee_id = _unresolved_target(
+                            callee, "ambiguous_symbol")
+                    elif ref is not _USE_EXISTING:
+                        if ref is None and callee in local_names:
+                            # Bound to something with no symbol,
+                            # or not yet bound at an immediate
+                            # reference (a later def does not
+                            # bind an earlier module-level call).
+                            callee_id = _unresolved_target(
+                                callee, "missing_symbol")
+                        else:
+                            callee_id = ref
                     elif callee in local_names:
                         # Bare call: prefer a sibling in the caller's
                         # container (minus the enclosing function).
@@ -1609,22 +1810,37 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 attr_node = func_node.child_by_field_name("attribute")
                 callee = node_text(src, attr_node) if attr_node else None
                 obj = node_text(src, obj_node) if obj_node else ""
-                if callee and obj in ("self", "cls") and enclosing_class:
-                    qualified = f"{enclosing_class}.{callee}"
-                    if qualified in defined.get(callee, []):
-                        callee_id = f"{rel_path}::{qualified}"
+                if callee and obj in local_types:
+                    evidence = local_types[obj]
+                    if isinstance(evidence, tuple):
+                        # Method receiver evidence for this
+                        # class generation (see seeding above):
+                        # the member must exist in that
+                        # generation, not merely somewhere in
+                        # the file under the same qualified name.
+                        info = evidence[1]
+                        member = info["members"].get(callee)
+                        if member is not None and member[1]:
+                            callee_id = _unresolved_target(
+                                f"{obj}.{callee}",
+                                "unknown_receiver")
+                        elif member is not None:
+                            callee_id = (
+                                f"{rel_path}::"
+                                f"{info['qualified']}.{callee}")
+                        else:
+                            # Explicit container without the
+                            # method (possibly inherited):
+                            # recorded missing_symbol, never a
+                            # guess at an unrelated unique
+                            # definition and never dropped.
+                            callee_id = _unresolved_target(
+                                f"{obj}.{callee}",
+                                "missing_symbol")
                     else:
-                        # Explicit container without the method
-                        # (possibly inherited): recorded
-                        # missing_symbol, never a guess at an
-                        # unrelated unique definition and never
-                        # silently dropped.
-                        callee_id = _unresolved_target(
-                            f"{obj}.{callee}", "missing_symbol")
-                elif callee and obj in local_types:
-                    callee_id = resolve_ctor(
-                        local_types[obj], callee,
-                        node.start_byte, deferred)
+                        callee_id = resolve_ctor(
+                            evidence, callee,
+                            node.start_byte, deferred)
                 elif callee and obj_node is not None and obj_node.type == "call":
                     # ClassName().method() / mod.A().method() /
                     # B().method(): constructor chain names the container.
@@ -1669,6 +1885,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     # shadowed reference silently.
                     head = obj.split(".")[0]
                     if callee in local_names \
+                            or head in ("self", "cls") \
                             or head in imported_modules \
                             or head in imported_symbols \
                             or head in defined \
@@ -1686,7 +1903,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             node.start_byte, deferred,
                             require_head_binding=True)
                     if ref is not _USE_EXISTING:
-                        if ref is None:
+                        if ref is None or ref is _CONDITIONAL:
                             # Module-level binding order binds
                             # the head to something with no
                             # symbol (assignment/type alias/
@@ -1752,10 +1969,53 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             elif node.type == "lambda" and \
                     child.type != "lambda_parameters":
                 child_deferred = True
-            find_calls(child, container, enclosing, enclosing_class,
-                       child_deferred, child_types, in_function,
-                       class_base, child_bound, class_base_bound,
-                       enclosing_function)
+            # Direct class-body members carry the class
+            # generation (for receiver seeding); conditional
+            # blocks in the class body pass it through, as does
+            # a decorated definition.  Everything else clears it.
+            child_member_info = None
+            child_decorators: tuple = ()
+            if node.type == "class_definition" and \
+                    child.type == "block":
+                child_member_info = def_info_by_node.get(node.id)
+            elif class_member_info is not None and node.type in (
+                    "block", "if_statement", "try_statement",
+                    "for_statement", "while_statement",
+                    "with_statement", "match_statement",
+                    "elif_clause", "else_clause", "except_clause",
+                    "finally_clause", "case_clause"):
+                child_member_info = class_member_info
+            elif node.type == "decorated_definition":
+                child_member_info = class_member_info
+                names = []
+                for c in node.children:
+                    if c.type == "decorator":
+                        for sub in c.children:
+                            if sub.type in ("identifier",
+                                            "attribute"):
+                                names.append(node_text(
+                                    src, sub).split(".")[-1])
+                child_decorators = tuple(names)
+            # Decorators/defaults/annotations and class
+            # bases/keywords evaluate in the enclosing scope,
+            # not the new scope: a default referencing `self`
+            # or `x` sees the outer binding.
+            use_outer = (
+                (node.type in ("function_definition", "lambda")
+                 and child.type != "block"
+                 and not (node.type == "lambda"
+                          and child.type != "lambda_parameters"))
+                or (node.type == "class_definition"
+                    and child.type != "block"))
+            find_calls(child, container, enclosing,
+                       child_deferred,
+                       outer_types if use_outer else child_types,
+                       in_function,
+                       class_base,
+                       outer_bound if use_outer else child_bound,
+                       class_base_bound,
+                       enclosing_function,
+                       child_member_info, child_decorators)
         if scoped_inner is not None:
             _merge_scoped_types(local_types, scoped_inner,
                                 scoped_declared)
@@ -1770,7 +2030,10 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 (in_function or class_base is not None):
             left = node.child_by_field_name("left")
             right = node.child_by_field_name("right")
-            if left is not None and left.type == "identifier":
+            if left is not None and left.type == "identifier" \
+                    and right is not None:
+                # `x: int` without a value does not bind, so it
+                # neither establishes nor invalidates evidence.
                 var = node_text(src, left)
                 ctor_text = None
                 if right is not None and right.type == "call":
@@ -1836,8 +2099,19 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             else:
                 ref = resolve_reference(
                     expr.split("."), pos, base_deferred)
-                if ref is not _USE_EXISTING:
-                    parent_id = ref
+                if ref is _CONDITIONAL:
+                    parent_id = _unresolved_target(
+                        expr, "ambiguous_symbol")
+                elif ref is not _USE_EXISTING:
+                    if ref is None:
+                        # Bound to something with no symbol, or
+                        # not yet bound when the class statement
+                        # executes (a later definition does not
+                        # bind an earlier base).
+                        parent_id = _unresolved_target(
+                            expr, "missing_symbol")
+                    else:
+                        parent_id = ref
                 elif "." in expr:
                     chain, _, last = expr.rpartition(".")
                     handled, parent_id = resolve_explicit_chain(
@@ -1888,11 +2162,30 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     # Names imported from bare/external specifiers: unresolved, and
     # never turned into fabricated `package.js::Name` edges.
     external_names: set[str] = set()
+    # Namespace imports from relative/import-mapped specifiers:
+    # local name -> target file, so `import * as utils from
+    # "./utils.js"; utils.compute()` resolves into that file and
+    # the namespace name shadows any same-named local container.
+    namespace_imports: dict[str, str] = {}
     # bare name -> [qualified names], e.g. "run" -> ["A.run", "B.run"].
     # IDs are file::Container.name so same-named methods stay distinct.
     defined: dict[str, list[str]] = {}
+    defined_classes: set[str] = set()
+    # Qualified "Class.method" names by kind: `this` in a static
+    # method is the class (static members only), `this` in an
+    # instance method is the instance (instance members only),
+    # and an explicit `Class.method()` names a static member.
+    static_members: set[str] = set()
+    instance_members: set[str] = set()
+    # class node id -> {qualified or None, static, instance,
+    # inner_name}: one class generation, so a class expression's
+    # inner name and its methods' `this` resolve against that
+    # generation, not a same-named outer class.
+    class_info_by_node: dict[int, dict] = {}
 
-    def collect(node: Any, container: tuple = ()) -> None:
+    def collect(node: Any, container: tuple = (),
+                parent_class_info: Optional[dict] = None,
+                qualified_hint: Optional[str] = None) -> None:
         nonlocal src
         child_container = container
         if node.type in ("function_declaration", "class_declaration",
@@ -1905,8 +2198,28 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 local_names.add(name)
                 defined.setdefault(name, []).append(qualified)
                 kind = "function" if node.type == "function_declaration" else "class"
+                if kind == "class":
+                    defined_classes.add(qualified)
+                    class_info_by_node[node.id] = {
+                        "qualified": qualified, "static": set(),
+                        "instance": set(), "inner_name": name}
                 symbols.append((f"{rel_path}::{qualified}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
+        elif node.type == "class":
+            # Class expression: the inner name binds only inside
+            # the class body and shadows any outer same-named
+            # binding there.  The qualified name is known only
+            # when bound by a variable declarator.
+            name_node = node.child_by_field_name("name")
+            inner_name = node_text(src, name_node) \
+                if name_node else None
+            if inner_name:
+                local_names.add(inner_name)
+            if qualified_hint is not None:
+                defined_classes.add(qualified_hint)
+            class_info_by_node[node.id] = {
+                "qualified": qualified_hint, "static": set(),
+                "instance": set(), "inner_name": inner_name}
         elif node.type == "method_definition":
             name_node = node.child_by_field_name("name")
             if name_node:
@@ -1915,6 +2228,18 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 child_container = container + (name,)
                 local_names.add(name)
                 defined.setdefault(name, []).append(qualified)
+                if parent_class_info is not None:
+                    kind = "static" if any(
+                        c.type == "static"
+                        for c in node.children) else "instance"
+                    parent_class_info[kind].add(name)
+                    if parent_class_info["qualified"] is not None:
+                        members = static_members \
+                            if kind == "static" \
+                            else instance_members
+                        members.add(
+                            f"{parent_class_info['qualified']}"
+                            f".{name}")
                 symbols.append((f"{rel_path}::{qualified}", name, "method", rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "variable_declarator":
@@ -1986,13 +2311,16 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                                     record(idents[-1], idents[0])
                     elif n.type == "namespace_import":
                         for sub in n.children:
-                            if sub.type == "identifier" and \
-                                    target_file is None:
-                                # import * as React from 'react':
-                                # external namespace object.
+                            if sub.type == "identifier":
                                 name = node_text(src, sub)
                                 local_names.add(name)
-                                external_names.add(name)
+                                if target_file is None:
+                                    # import * as React from
+                                    # 'react': external namespace.
+                                    external_names.add(name)
+                                else:
+                                    namespace_imports[name] = \
+                                        target_file
                     elif n.type == "import_clause":
                         for sub in n.children:
                             find_names(sub)
@@ -2006,7 +2334,27 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 for child in node.children:
                     find_names(child)
         for child in node.children:
-            collect(child, child_container)
+            child_parent = None
+            child_hint = None
+            if node.type in ("class_declaration",
+                             "abstract_class_declaration",
+                             "class") and \
+                    child.type == "class_body":
+                child_parent = class_info_by_node.get(node.id)
+            elif node.type == "class_body":
+                child_parent = parent_class_info
+            if node.type == "variable_declarator":
+                name_node = node.child_by_field_name("name")
+                val_node = node.child_by_field_name("value")
+                if val_node is not None \
+                        and child.id == val_node.id \
+                        and val_node.type == "class" \
+                        and name_node is not None:
+                    child_hint = ".".join(
+                        container
+                        + (node_text(src, name_node),))
+            collect(child, child_container, child_parent,
+                    child_hint)
 
     collect(tree.root_node)
 
@@ -2237,15 +2585,50 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
 
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
-                   enclosing_class: Optional[str] = None,
                    local_types: Optional[dict] = None,
                    local_bound: Optional[set] = None,
-                   ancestors: tuple = ()) -> None:
+                   ancestors: tuple = (),
+                   this_binding: Optional[tuple] = None,
+                   class_info: Optional[dict] = None,
+                   inner_names: Optional[dict] = None) -> None:
         nonlocal src
         if local_types is None:
             local_types = {}
         if local_bound is None:
             local_bound = set()
+        if inner_names is None:
+            inner_names = {}
+        # Enclosing `this` for parts evaluated there (class
+        # heritage, computed property names).
+        outer_this = this_binding
+        if node.type in ("function_declaration",
+                         "function_expression",
+                         "generator_function_declaration",
+                         "generator_function"):
+            # A non-arrow function gets its own `this` from its
+            # call site: unknown here, never the enclosing
+            # class instance/static binding.
+            this_binding = None
+        elif node.type == "method_definition":
+            if class_info is not None:
+                # Class method: `this` is the class in a static
+                # method, the instance otherwise.
+                this_binding = (class_info, "static" if any(
+                    c.type == "static" for c in node.children)
+                    else "instance")
+            else:
+                # Object-literal method: `this` is the object,
+                # whose type is not established.
+                this_binding = None
+        elif node.type in ("field_definition",
+                           "public_field_definition"):
+            if class_info is not None:
+                this_binding = (class_info, "static" if any(
+                    c.type == "static" for c in node.children)
+                    else "instance")
+        elif node.type == "class_static_block":
+            if class_info is not None:
+                this_binding = (class_info, "static")
         if node.type in ("function_declaration", "method_definition",
                          "arrow_function", "function_expression",
                          "generator_function_declaration",
@@ -2272,18 +2655,22 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 if name_node is not None:
                     local_types.pop(node_text(src, name_node), None)
                     local_bound.add(node_text(src, name_node))
+            inner_names = dict(inner_names)
             for nm in pattern_names(
                     node.child_by_field_name("parameters")):
                 local_types.pop(nm, None)
                 local_bound.add(nm)
+                inner_names.pop(nm, None)
             # Single unparenthesised arrow parameter: x => ...
             for nm in pattern_names(
                     node.child_by_field_name("parameter")):
                 local_types.pop(nm, None)
                 local_bound.add(nm)
+                inner_names.pop(nm, None)
             for nm in var_names_in_function(node):
                 local_types.pop(nm, None)
                 local_bound.add(nm)
+                inner_names.pop(nm, None)
             if local_types:
                 # Closure late rebinding (see
                 # late_rebound_names): inherited evidence for
@@ -2310,6 +2697,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             local_bound = set(local_bound)
             if name_node is not None:
                 local_types.pop(node_text(src, name_node), None)
+                # The class name (declaration or expression
+                # inner name) shadows an outer binding of the
+                # same name inside the class body; the
+                # inner_names entry applied to the body below
+                # carries that binding.
+                local_bound.discard(node_text(src, name_node))
         if node.type == "for_in_statement":
             # for (x of ...) / for ({x} of ...) rebinds before the
             # body; declaration forms are scoped below instead.
@@ -2341,51 +2734,115 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             name_node = node.child_by_field_name("name")
             if name_node:
                 enclosing = ".".join(container + (node_text(src, name_node),))
-                if node.type in ("class_declaration", "abstract_class_declaration"):
-                    enclosing_class = enclosing
                 container = container + (node_text(src, name_node),)
         elif node.type == "variable_declarator":
             name_node = node.child_by_field_name("name")
             val_node = node.child_by_field_name("value")
             if name_node and val_node and val_node.type in ("arrow_function", "function_expression", "class"):
                 enclosing = ".".join(container + (node_text(src, name_node),))
-                if val_node.type == "class":
-                    enclosing_class = enclosing
                 container = container + (node_text(src, name_node),)
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             callee_id = None
             if func_node and func_node.type == "identifier":
                 callee = node_text(src, func_node)
-                if callee in local_names:
+                if callee in inner_names:
+                    # Class-expression inner name (or class
+                    # declaration name inside its body): the
+                    # constructor of that class generation,
+                    # never a same-named outer binding.
+                    info = inner_names[callee]
+                    if info["qualified"] is not None:
+                        callee_id = (
+                            f"{rel_path}::{info['qualified']}")
+                    else:
+                        callee_id = _unresolved_target(
+                            callee, "missing_symbol")
+                elif callee in local_names:
                     callee_id = resolve_bare(callee, container[:-1])
             elif func_node and func_node.type in ("member_expression", "member_expression_chain"):
                 obj_node = func_node.child_by_field_name("object")
                 prop_node = func_node.child_by_field_name("property")
                 callee = node_text(src, prop_node) if prop_node else None
                 obj = node_text(src, obj_node) if obj_node else ""
-                if callee and obj == "this" and enclosing_class:
-                    qualified = f"{enclosing_class}.{callee}"
-                    if qualified in defined.get(callee, []):
-                        callee_id = f"{rel_path}::{qualified}"
-                    else:
-                        # Explicit container without the method:
-                        # recorded missing_symbol, no unique-name
-                        # fallback, never silently dropped.
+                if callee and obj == "this":
+                    if this_binding is not None:
+                        info, this_kind = this_binding
+                        if callee in info[this_kind]:
+                            if info["qualified"] is not None:
+                                callee_id = (
+                                    f"{rel_path}::"
+                                    f"{info['qualified']}.{callee}")
+                            else:
+                                # Anonymous class generation: the
+                                # method exists but has no
+                                # qualified symbol to edge to.
+                                callee_id = _unresolved_target(
+                                    f"this.{callee}",
+                                    "unknown_receiver")
+                        else:
+                            # Explicit container without the
+                            # method of this kind (a static
+                            # method is not an instance method
+                            # and vice versa): recorded
+                            # missing_symbol, no unique-name
+                            # fallback, never silently dropped.
+                            callee_id = _unresolved_target(
+                                f"this.{callee}", "missing_symbol")
+                    elif callee in local_names:
+                        # `this` reset by a nested non-arrow
+                        # function or object method, or at
+                        # module level: unknown receiver.
                         callee_id = _unresolved_target(
-                            f"this.{callee}", "missing_symbol")
+                            f"this.{callee}", "unknown_receiver")
                 elif callee and obj in local_types:
                     # const x = new A(); x.run() — known receiver.
                     ctor_name = local_types[obj]
-                    if f"{ctor_name}.{callee}" in defined.get(callee, []):
+                    ctor_head = ctor_name.split(".")[0]
+                    if ctor_head in inner_names and \
+                            "." not in ctor_name:
+                        info = inner_names[ctor_head]
+                        if callee in info["instance"] and \
+                                info["qualified"] is not None:
+                            callee_id = (
+                                f"{rel_path}::"
+                                f"{info['qualified']}.{callee}")
+                        elif callee in info["instance"]:
+                            callee_id = _unresolved_target(
+                                f"{obj}.{callee}",
+                                "unknown_receiver")
+                        else:
+                            callee_id = _unresolved_target(
+                                f"{obj}.{callee}",
+                                "missing_symbol")
+                    elif ctor_head in namespace_imports:
+                        rest = ctor_name.split(".")[1:]
+                        callee_id = (
+                            f"{namespace_imports[ctor_head]}::"
+                            + ".".join(rest + [callee]))
+                    elif f"{ctor_name}.{callee}" in instance_members:
                         callee_id = f"{rel_path}::{ctor_name}.{callee}"
                     elif ctor_name in imported_names:
                         target_file, original = imported_names[ctor_name]
                         callee_id = f"{target_file}::{original}.{callee}"
-                    elif ctor_name.split(".")[0] in external_names:
+                    elif ctor_head in external_names:
                         callee_id = _unresolved_target(
                             f"{obj}.{callee}", "external")
-                    elif ctor_name.split(".")[0] in defined:
+                    elif ctor_name in defined_classes:
+                        # Known local class without the instance
+                        # method (a static method of the name is
+                        # not evidence): missing_symbol.  The
+                        # raw form is the candidate ID only when
+                        # that symbol does not exist; a raw ID
+                        # naming the static method would promote
+                        # back to an edge at index time.
+                        raw = f"{obj}.{callee}" if \
+                            f"{ctor_name}.{callee}" in \
+                            defined.get(callee, []) else \
+                            f"{rel_path}::{ctor_name}.{callee}"
+                        callee_id = _unresolved_target(
+                            raw, "missing_symbol")
+                    elif ctor_head in defined:
                         callee_id = f"{rel_path}::{ctor_name}.{callee}"
                     elif callee in local_names:
                         callee_id = _unresolved_target(
@@ -2394,7 +2851,30 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     # new ClassName().method(): constructor names container.
                     ctor = obj_node.child_by_field_name("constructor")
                     ctor_name = node_text(src, ctor) if ctor else ""
-                    if ctor_name.split(".")[0] in local_bound:
+                    ctor_head = ctor_name.split(".")[0]
+                    if ctor_head in inner_names and \
+                            "." not in ctor_name:
+                        info = inner_names[ctor_head]
+                        if callee in info["instance"] and \
+                                info["qualified"] is not None:
+                            callee_id = (
+                                f"{rel_path}::"
+                                f"{info['qualified']}.{callee}")
+                        elif callee in info["instance"]:
+                            callee_id = _unresolved_target(
+                                f"new {ctor_name}().{callee}",
+                                "unknown_receiver")
+                        else:
+                            callee_id = _unresolved_target(
+                                f"new {ctor_name}().{callee}",
+                                "missing_symbol")
+                    elif ctor_head in namespace_imports and \
+                            ctor_head not in local_bound:
+                        rest = ctor_name.split(".")[1:]
+                        callee_id = (
+                            f"{namespace_imports[ctor_head]}::"
+                            + ".".join(rest + [callee]))
+                    elif ctor_name.split(".")[0] in local_bound:
                         # Constructor head is locally bound
                         # (parameter/declaration shadowing the
                         # class/import): unknown receiver.
@@ -2402,11 +2882,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         if callee in local_names \
                                 or head in defined \
                                 or head in imported_names \
+                                or head in namespace_imports \
                                 or head in external_names:
                             callee_id = _unresolved_target(
                                 f"new {ctor_name}().{callee}",
                                 "unknown_receiver")
-                    elif f"{ctor_name}.{callee}" in defined.get(callee, []):
+                    elif f"{ctor_name}.{callee}" in instance_members:
                         callee_id = f"{rel_path}::{ctor_name}.{callee}"
                     elif ctor_name in imported_names:
                         target_file, original = imported_names[ctor_name]
@@ -2415,6 +2896,13 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         callee_id = _unresolved_target(
                             f"new {ctor_name}().{callee}",
                             "external")
+                    elif ctor_name in defined_classes:
+                        raw = f"new {ctor_name}().{callee}" if \
+                            f"{ctor_name}.{callee}" in \
+                            defined.get(callee, []) else \
+                            f"{rel_path}::{ctor_name}.{callee}"
+                        callee_id = _unresolved_target(
+                            raw, "missing_symbol")
                     elif ctor_name.split(".")[0] in defined:
                         # Explicit local container lacks the method:
                         # candidate fails validation -> unresolved.
@@ -2441,12 +2929,44 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     if callee in local_names \
                             or head in defined \
                             or head in imported_names \
+                            or head in namespace_imports \
                             or head in external_names \
                             or head in local_names:
                         callee_id = _unresolved_target(
                             f"{obj}.{callee}", "unknown_receiver")
-                elif callee and f"{obj}.{callee}" in defined.get(callee, []):
-                    # ClassName.method() names the container explicitly.
+                elif callee and obj.split(".")[0] in inner_names:
+                    # Class-expression inner name shadows any
+                    # outer same-named class/container inside
+                    # the class body: `Inner.send()` is the
+                    # static member of this generation.
+                    info = inner_names[obj.split(".")[0]]
+                    if obj == obj.split(".")[0] and \
+                            callee in info["static"]:
+                        if info["qualified"] is not None:
+                            callee_id = (
+                                f"{rel_path}::"
+                                f"{info['qualified']}.{callee}")
+                        else:
+                            callee_id = _unresolved_target(
+                                f"{obj}.{callee}",
+                                "unknown_receiver")
+                    else:
+                        callee_id = _unresolved_target(
+                            f"{obj}.{callee}", "missing_symbol")
+                elif callee and obj.split(".")[0] in \
+                        namespace_imports:
+                    # Namespace import object: utils.compute()
+                    # and utils.Client.send() resolve into the
+                    # imported file; the namespace name shadows
+                    # any same-named local container.
+                    head = obj.split(".")[0]
+                    rest = obj.split(".")[1:]
+                    callee_id = (
+                        f"{namespace_imports[head]}::"
+                        + ".".join(rest + [callee]))
+                elif callee and f"{obj}.{callee}" in static_members:
+                    # ClassName.method() names a static member
+                    # of the container explicitly.
                     callee_id = f"{rel_path}::{obj}.{callee}"
                 elif callee and obj in imported_names:
                     target_file, original = imported_names[obj]
@@ -2456,6 +2976,17 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     # recorded unresolved, never a phantom edge.
                     callee_id = _unresolved_target(
                         f"{obj}.{callee}", "external")
+                elif callee and obj in defined_classes:
+                    # Explicit local class without the static
+                    # method (an instance method of the name is
+                    # not evidence): missing_symbol, raw form
+                    # as in the known-receiver branch above.
+                    raw = f"{obj}.{callee}" if \
+                        f"{obj}.{callee}" in \
+                        defined.get(callee, []) else \
+                        f"{rel_path}::{obj}.{callee}"
+                    callee_id = _unresolved_target(
+                        raw, "missing_symbol")
                 elif callee and obj.split(".")[0] in defined:
                     # Explicit local container lacks the method:
                     # candidate fails validation -> unresolved.
@@ -2493,11 +3024,36 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     "identifier", "object_pattern",
                     "array_pattern")), None)
             scoped_declared = set(pattern_names(param))
+        def child_state(child):
+            # (this_binding, class_info, inner_names) for a
+            # child: the class generation and its inner name
+            # apply only inside the class body (heritage and
+            # computed names evaluate in the enclosing scope,
+            # with the enclosing `this` and inner names).
+            if node.type in ("class_declaration",
+                             "abstract_class_declaration",
+                             "class"):
+                if child.type == "class_body":
+                    info = class_info_by_node.get(node.id)
+                    names = dict(inner_names)
+                    if info is not None and \
+                            info["inner_name"] is not None:
+                        names[info["inner_name"]] = info
+                    return outer_this, info, names
+                return outer_this, None, inner_names
+            if node.type == "class_body":
+                return outer_this, class_info, inner_names
+            if child.type == "computed_property_name":
+                return outer_this, None, inner_names
+            return this_binding, None, inner_names
+
         if scoped_declared is None:
             for child in node.children:
+                c_this, c_info, c_names = child_state(child)
                 find_calls(child, container, enclosing,
-                           enclosing_class, local_types,
-                           local_bound, ancestors + (node,))
+                           local_types, local_bound,
+                           ancestors + (node,),
+                           c_this, c_info, c_names)
         else:
             # Block-scoped declarations shadow for the whole
             # scope: function declarations hoist and
@@ -2506,12 +3062,19 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             # even for calls textually before the declaration.
             inner = dict(local_types)
             inner_bound = set(local_bound) | scoped_declared
+            inner_scoped_names = {
+                k: v for k, v in inner_names.items()
+                if k not in scoped_declared}
             for nm in scoped_declared:
                 inner.pop(nm, None)
             for child in node.children:
+                c_this, c_info, c_names = child_state(child)
+                if c_names is inner_names:
+                    c_names = inner_scoped_names
                 find_calls(child, container, enclosing,
-                           enclosing_class, inner, inner_bound,
-                           ancestors + (node,))
+                           inner, inner_bound,
+                           ancestors + (node,),
+                           c_this, c_info, c_names)
             _merge_scoped_types(local_types, inner,
                                 scoped_declared)
             _merge_scoped_bound(local_bound, inner_bound,
@@ -2539,12 +3102,14 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     # locally bound and does not name the class.
                     local_types.pop(var, None)
                 local_bound.add(var)
+                inner_names.pop(var, None)
             elif name_node is not None:
                 # Destructuring declaration/assignment rebinds
                 # every name in the pattern.
                 for nm in pattern_names(name_node):
                     local_types.pop(nm, None)
                     local_bound.add(nm)
+                    inner_names.pop(nm, None)
         elif node.type == "augmented_assignment_expression":
             # x += 1 rebinds x to the operation's result, never
             # to a constructor instance: evidence is invalidated
@@ -2975,6 +3540,15 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     local_types.pop(nm, None)
                     local_bound.add(nm)
             apply_params(params, local_types, local_bound)
+            # Named results are typed bindings in the body just
+            # like parameters: `func f() (h Handler)` establishes
+            # h's receiver type (and shadows a package/type of
+            # the same name), `func f() (utils int)` shadows the
+            # package with no established type.  Unnamed results
+            # (`(Handler, error)`) bind nothing — apply_params
+            # only records declarations that carry a name.
+            apply_params(node.child_by_field_name("result"),
+                         local_types, local_bound)
             type_params = node.child_by_field_name(
                 "type_parameters")
             if type_params is not None:
@@ -3252,6 +3826,13 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # back to a bare local/imported callee of the same name.
     inline_mods: set[str] = set()
     declared_mods: set[str] = set()
+    inline_mod_members: dict[str, set] = {}
+    # Top-level type aliases: name -> target path segments, so
+    # `type W = Worker; W::run()` resolves through the alias
+    # instead of treating W as an explicit container without
+    # the method.  Block-local aliases are scope-tracked in
+    # find_calls and shadow this registry.
+    type_aliases: dict[str, list] = {}
 
     # File-as-module semantics: src/main.rs and src/lib.rs are the
     # crate root, src/foo/mod.rs is module `foo`, and src/helper.rs
@@ -3471,7 +4052,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 text = text[len(kw):].strip()
         return [p.strip() for p in text.split("::") if p.strip()]
 
-    def collect(node: Any, container: Optional[str] = None) -> None:
+    def collect(node: Any, container: Optional[str] = None,
+                nested_scope: bool = False) -> None:
         nonlocal src
         child_container = container
         if node.type in ("function_item", "function_signature_item"):
@@ -3536,19 +4118,62 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             name_node = node.child_by_field_name("name")
             if name_node:
                 mod_name = node_text(src, name_node)
-                if node.child_by_field_name("body") is not None:
+                body = node.child_by_field_name("body")
+                if body is not None:
                     inline_mods.add(mod_name)
+                    members = inline_mod_members.setdefault(
+                        mod_name, set())
+                    for item in body.children:
+                        item_name = item.child_by_field_name(
+                            "name")
+                        if item_name is not None:
+                            members.add(
+                                node_text(src, item_name))
+                        elif item.type == "use_declaration":
+                            stack = list(item.children)
+                            while stack:
+                                cur = stack.pop()
+                                if cur.type == "use_as_clause":
+                                    alias = cur.child_by_field_name(
+                                        "alias")
+                                    if alias is not None:
+                                        members.add(node_text(
+                                            src, alias))
+                                    continue
+                                if cur.type == \
+                                        "scoped_identifier":
+                                    segs = flatten_scoped(cur)
+                                    if segs:
+                                        members.add(segs[-1])
+                                    continue
+                                if cur.type == "identifier":
+                                    members.add(
+                                        node_text(src, cur))
+                                    continue
+                                stack.extend(cur.children)
                 else:
                     declared_mods.add(mod_name)
-        elif node.type == "use_declaration":
+        if node.type == "type_item" and not nested_scope:
+            name_node = node.child_by_field_name("name")
+            type_node = node.child_by_field_name("type")
+            if name_node is not None and type_node is not None:
+                type_aliases[node_text(src, name_node)] = \
+                    path_segments(node_text(src, type_node))
+        if node.type == "use_declaration" and not nested_scope:
             # Simple, aliased, and nested use trees alike go through
             # record_use; macro invocations are handled in find_calls
-            # (collect has no enclosing caller to edge from).
+            # (collect has no enclosing caller to edge from).  A
+            # block/module-local use is scope-tracked in
+            # find_calls instead: recording it here would let it
+            # resolve (and shadow) outside its scope.
             for c in node.children:
                 if c.type not in ("use", "visibility_modifier", ";"):
                     record_use(c, [])
         for child in node.children:
-            collect(child, child_container)
+            collect(child, child_container,
+                    nested_scope or node.type in (
+                        "function_item", "impl_item", "trait_item",
+                        "mod_item", "block", "closure_expression"))
 
     collect(tree.root_node)
 
@@ -3721,14 +4346,28 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 # local definitions (symbols are not qualified by
                 # the inline module name).  Imported names of the
                 # same spelling do not count here.
+                members = inline_mod_members.get(head, set())
+                if len(segments) > 1:
+                    # inner::Inner::run(): Inner must be a
+                    # member of the inline module, and the
+                    # method a definition of that type.
+                    qualified = "::".join(
+                        segments[1:] + [callee])
+                    if segments[1] in members and \
+                            qualified in defined.get(callee, []):
+                        add(rel_posix, qualified)
+                        return candidates
+                    return [_unresolved_target(
+                        f"{path}::{callee}", "missing_symbol")]
                 local = [c for c in dict.fromkeys(
                     defined.get(callee, [])) if "::" not in c]
-                if len(local) == 1:
+                if callee in members and len(local) == 1:
                     add(rel_posix, local[0])
                     return candidates
                 # Explicit inline-module container without a
                 # unique member: recorded, never dropped.
                 reason = ("ambiguous_symbol" if len(local) > 1
+                          and callee in members
                           else "missing_symbol")
                 return [_unresolved_target(
                     f"{path}::{callee}", reason)]
@@ -3820,7 +4459,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         while stack:
             cur = stack.pop()
             if cur.type in ("identifier", "field_identifier",
-                            "shorthand_field_identifier"):
+                            "shorthand_field_identifier", "self"):
                 names.append(node_text(src, cur))
             stack.extend(cur.children)
         return names
@@ -3993,6 +4632,328 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         scan(enclosing_node, set(), root=True)
         return found
 
+    def parse_use_bindings(node: Any, prefix: tuple = ()) -> list:
+        """[(local name, full path segments, is_wildcard)] for a use.
+
+        Unlike use_bound_names this keeps the full path, so a
+        block-local `use other::Worker; Worker::run()` resolves
+        through other, not through a same-named outer type.
+        """
+        if node is None:
+            return []
+        if node.type == "use_declaration":
+            out = []
+            for c in node.children:
+                if c.type not in ("use", "visibility_modifier",
+                                  ";"):
+                    out.extend(parse_use_bindings(c, prefix))
+            return out
+        if node.type == "identifier":
+            name = node_text(src, node)
+            return [(name, list(prefix) + [name], False)]
+        if node.type == "self":
+            if prefix and prefix[-1] not in ("crate", "self",
+                                              "super"):
+                return [(prefix[-1], list(prefix), False)]
+            return []
+        if node.type == "scoped_identifier":
+            full = list(prefix) + flatten_scoped(node)
+            return [(full[-1], full, False)] if full else []
+        if node.type == "use_as_clause":
+            path = node.child_by_field_name("path")
+            alias = node.child_by_field_name("alias")
+            if alias is None:
+                return []
+            if path is not None and path.type == "self":
+                full = list(prefix)
+            else:
+                full = list(prefix) + (
+                    flatten_scoped(path) if path is not None
+                    else [])
+            return [(node_text(src, alias), full, False)]
+        if node.type == "scoped_use_list":
+            path = node.child_by_field_name("path")
+            segs = prefix + tuple(
+                flatten_scoped(path) if path is not None else [])
+            out = []
+            for c in node.children:
+                if c.type == "use_list":
+                    out.extend(parse_use_bindings(c, segs))
+            return out
+        if node.type == "use_list":
+            out = []
+            for c in node.children:
+                if c.type not in ("{", "}", ","):
+                    out.extend(parse_use_bindings(c, prefix))
+            return out
+        if node.type == "use_wildcard":
+            return [(None, list(prefix), True)]
+        return []
+
+    def scan_block_bindings(stmts: list, outer_types: dict,
+                            outer_values: dict,
+                            outer_wildcard: bool) -> tuple:
+        """Type-namespace bindings declared directly in a block.
+
+        Rust has separate type, value, and macro namespaces: a
+        scoped path head (`Worker::run()`) resolves in the type
+        namespace, so a local struct/enum/union/trait/type
+        alias/mod/use shadows an outer type/module of the same
+        name, while a `let Worker`, parameter, fn, const, or
+        static of that name (value namespace) does not.  Items
+        and use declarations are in scope for the whole block.
+        Returns (type_bindings, value_use_bindings, wildcard).
+        """
+        types = dict(outer_types)
+        values = dict(outer_values)
+        wildcard = outer_wildcard
+        impl_members: list = []
+        for stmt in stmts:
+            if stmt.type in ("struct_item", "enum_item",
+                             "union_item", "trait_item"):
+                name_node = stmt.child_by_field_name("name")
+                if name_node is not None:
+                    types[node_text(src, name_node)] = (
+                        "local_type", {})
+            elif stmt.type == "type_item":
+                name_node = stmt.child_by_field_name("name")
+                type_node = stmt.child_by_field_name("type")
+                if name_node is not None and type_node is not None:
+                    types[node_text(src, name_node)] = (
+                        "alias",
+                        path_segments(node_text(src, type_node)),
+                        None)
+            elif stmt.type == "mod_item":
+                name_node = stmt.child_by_field_name("name")
+                if name_node is None:
+                    continue
+                body = stmt.child_by_field_name("body")
+                if body is None:
+                    types[node_text(src, name_node)] = (
+                        "mod_declared",)
+                else:
+                    members = set()
+                    for item in body.children:
+                        item_name = item.child_by_field_name(
+                            "name")
+                        if item_name is not None:
+                            members.add(
+                                node_text(src, item_name))
+                        elif item.type == "use_declaration":
+                            members.update(
+                                use_bound_names(item))
+                    types[node_text(src, name_node)] = (
+                        "mod_inline", members)
+            elif stmt.type == "use_declaration":
+                for local, full, is_wild in parse_use_bindings(
+                        stmt):
+                    if is_wild:
+                        wildcard = True
+                    elif local is not None:
+                        types[local] = ("use", full, None)
+                        values[local] = (full, None)
+            elif stmt.type == "impl_item":
+                type_node = stmt.child_by_field_name("type")
+                trait_node = stmt.child_by_field_name("trait")
+                if type_node is None:
+                    continue
+                type_segs = path_segments(
+                    node_text(src, type_node))
+                if not type_segs:
+                    continue
+                trait_segs = path_segments(
+                    node_text(src, trait_node)) \
+                    if trait_node is not None else []
+                methods = []
+                body = stmt.child_by_field_name("body")
+                if body is not None:
+                    for item in body.children:
+                        if item.type == "function_item":
+                            m_name = item.child_by_field_name(
+                                "name")
+                            if m_name is not None:
+                                methods.append(
+                                    node_text(src, m_name))
+                impl_members.append(
+                    (type_segs[-1], trait_segs, methods))
+            elif stmt.type in ("function_item", "const_item",
+                               "static_item"):
+                # Value-namespace item: shadows a value use
+                # binding for bare calls, never the type
+                # namespace.
+                name_node = stmt.child_by_field_name("name")
+                if name_node is not None:
+                    values.pop(node_text(src, name_node), None)
+        for type_name, trait_segs, methods in impl_members:
+            binding = types.get(type_name)
+            if binding is not None and \
+                    binding[0] == "local_type":
+                for method in methods:
+                    if trait_segs:
+                        qualified = (
+                            f"<{type_name} as "
+                            f"{'::'.join(trait_segs)}>"
+                            f"::{method}")
+                    else:
+                        qualified = f"{type_name}::{method}"
+                    binding[1].setdefault(method, []).append(
+                        qualified)
+        # Alias/use targets resolve in this block's scope
+        # (items are whole-block), not the call site's inner
+        # scope where a later shadow may intervene.
+        for name, binding in list(types.items()):
+            if binding[0] in ("alias", "use") and \
+                    binding[2] is None and \
+                    outer_types.get(name) is not binding:
+                types[name] = (binding[0], binding[1], types)
+        for name, value in list(values.items()):
+            if value[1] is None and \
+                    outer_values.get(name) is not value:
+                values[name] = (value[0], types)
+        return types, values, wildcard
+
+    def use_candidates(full: list) -> tuple:
+        """(symbol candidates, module files, external) for a use path."""
+        if not full or full[0] in ("std", "core", "alloc"):
+            return [], [], True
+        symbols = []
+        if len(full) >= 2:
+            for f in module_candidates(full[:-1]):
+                symbols.append((f, full[-1]))
+        modules = module_candidates(full)
+        return symbols, modules, not symbols and not modules
+
+    def resolve_scoped_bound(segments: list, callee: str,
+                             bindings: dict,
+                             self_type: Optional[str] = None,
+                             self_trait: Optional[str] = None,
+                             trait_item: Optional[str] = None,
+                             seen: frozenset = frozenset()):
+        """Scoped path whose head is bound in the type namespace.
+
+        Returns candidate IDs, or None when the head is not
+        locally bound and the caller should apply the global
+        resolve_scoped() registries.  A locally bound head never
+        falls back to a same-named outer type/module/import.
+        """
+        if not segments:
+            return None
+        head = segments[0]
+        binding = bindings.get(head)
+        if binding is None:
+            return None
+        raw = "::".join(segments + [callee])
+        if id(binding) in seen:
+            return [_unresolved_target(raw, "ambiguous_symbol")]
+        seen = seen | {id(binding)}
+        kind = binding[0]
+        if kind == "local_type":
+            if len(segments) > 1:
+                return [_unresolved_target(
+                    raw, "missing_symbol")]
+            qualified = list(dict.fromkeys(
+                binding[1].get(callee, [])))
+            if len(qualified) == 1:
+                return [f"{rel_path}::{qualified[0]}"]
+            if len(qualified) > 1:
+                return [_unresolved_target(
+                    raw, "ambiguous_symbol")]
+            return [_unresolved_target(raw, "missing_symbol")]
+        if kind == "alias":
+            target, env = binding[1], binding[2] or bindings
+            if not target:
+                return [_unresolved_target(
+                    raw, "missing_symbol")]
+            if len(target) == 1 and target[0] in (
+                    "i8", "i16", "i32", "i64", "i128", "isize",
+                    "u8", "u16", "u32", "u64", "u128", "usize",
+                    "f32", "f64", "bool", "char", "str"):
+                return [_unresolved_target(
+                    raw, "missing_symbol")]
+            new_segments = target + segments[1:]
+            bound = resolve_scoped_bound(
+                new_segments, callee, env, self_type, self_trait,
+                trait_item, seen)
+            if bound is not None:
+                return bound
+            return resolve_scoped(
+                new_segments, callee, self_type, self_trait,
+                trait_item)
+        if kind == "use":
+            full, env = binding[1], binding[2] or bindings
+            if not full:
+                return [_unresolved_target(
+                    raw, "missing_symbol")]
+            # `use helper::Worker` where helper is itself a
+            # locally bound module/type/alias: substitute and
+            # resolve in the use's scope.
+            if full[0] in env and full[0] not in (
+                    "crate", "self", "super"):
+                bound = resolve_scoped_bound(
+                    full + segments[1:], callee, env, self_type,
+                    self_trait, trait_item, seen)
+                if bound is not None:
+                    return bound
+            symbols, modules, external = use_candidates(full)
+            if external:
+                reason = "external" if full[0] in (
+                    "std", "core", "alloc") else "missing_module"
+                return [_unresolved_target(raw, reason)]
+            candidates: list = []
+
+            def add(file: str, qualified: str) -> None:
+                cand = f"{file}::{qualified}"
+                if cand not in candidates:
+                    candidates.append(cand)
+
+            rest = segments[1:]
+            for base_file in modules:
+                add(base_file, "::".join(rest + [callee]))
+                for i in range(1, len(rest) + 1):
+                    for sub_file in submodule_files(
+                            base_file, rest[:i]):
+                        add(sub_file,
+                            "::".join(rest[i:] + [callee]))
+            for base_file, original in symbols:
+                add(base_file,
+                    "::".join([original] + rest + [callee]))
+            return candidates
+        if kind == "mod_inline":
+            members = binding[1]
+            rest = segments[1:]
+            if not rest:
+                local = [c for c in dict.fromkeys(
+                    defined.get(callee, [])) if "::" not in c]
+                if callee in members and len(local) == 1:
+                    return [f"{rel_path}::{local[0]}"]
+                reason = ("ambiguous_symbol" if len(local) > 1
+                          and callee in members
+                          else "missing_symbol")
+                return [_unresolved_target(raw, reason)]
+            if rest[0] not in members:
+                return [_unresolved_target(
+                    raw, "missing_symbol")]
+            qualified = "::".join(rest + [callee])
+            if qualified in defined.get(callee, []):
+                return [f"{rel_path}::{qualified}"]
+            return [_unresolved_target(raw, "missing_symbol")]
+        if kind == "mod_declared":
+            candidates = []
+            for base_file in files_for_parts(
+                    module_parts + segments):
+                cand = f"{base_file}::{callee}"
+                if cand not in candidates:
+                    candidates.append(cand)
+            if len(segments) >= 2:
+                for base_file in files_for_parts(
+                        module_parts + segments[:-1]):
+                    cand = (f"{base_file}::"
+                            f"{segments[-1]}::{callee}")
+                    if cand not in candidates:
+                        candidates.append(cand)
+            return candidates
+        return None
+
     def find_calls(node: Any, enclosing: Optional[str] = None,
                    container: Optional[str] = None,
                    self_type: Optional[str] = None,
@@ -4001,22 +4962,39 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                    local_types: Optional[dict] = None,
                    local_bound: Optional[set] = None,
                    enclosing_function: Any = None,
-                   ancestors: tuple = ()) -> None:
+                   ancestors: tuple = (),
+                   type_bindings: Optional[dict] = None,
+                   value_use_bindings: Optional[dict] = None,
+                   wildcard_use: bool = False,
+                   self_state: Optional[dict] = None) -> None:
         nonlocal src
         if local_types is None:
             local_types = {}
         if local_bound is None:
             local_bound = set()
+        if type_bindings is None:
+            # Alias targets resolve against the top-level
+            # alias registry itself (chained aliases).
+            type_bindings = {}
+            for name, target in type_aliases.items():
+                type_bindings[name] = (
+                    "alias", target, type_bindings)
+        if value_use_bindings is None:
+            value_use_bindings = {}
+        if self_state is None:
+            self_state = {"valid": False, "explicit": False}
         if node.type in ("function_item", "const_item",
                          "static_item", "type_item",
                          "struct_item", "enum_item",
                          "trait_item", "union_item",
                          "macro_definition", "mod_item"):
             # An item declaration rebinds its name in the
-            # enclosing scope: `let x = Worker; const x: i32
-            # = 1; x.run()` must not keep attributing the call
-            # to Worker (namespaces are not modelled, so this
-            # is conservative for type/mod items).  Block entry
+            # enclosing scope for receiver purposes: `let x =
+            # Worker; const x: i32 = 1; x.run()` must not keep
+            # attributing the call to Worker.  (Scoped-path
+            # heads are namespace-aware separately: a value
+            # item does not shadow the type namespace.)  Block
+            # entry
             # already pops item names for the whole block;
             # this sequential pop covers evidence established
             # by a let before the item in the same block.
@@ -4033,9 +5011,37 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         if node.type == "function_item":
             # A fn item cannot capture enclosing variables, so
             # it inherits no receiver evidence (a nested fn
-            # referencing the outer `x` does not see it).
+            # referencing the outer `x` does not see it).  Type-
+            # namespace bindings are lexical and do carry in.
             local_types = {}
             local_bound = set()
+            value_use_bindings = dict(value_use_bindings)
+            # `self` is evidence only in a direct impl/trait
+            # method with a self parameter; a nested fn item
+            # has no self, and an associated function without
+            # a self parameter cannot use it either (Self::
+            # remains valid in both).
+            direct_method = len(ancestors) >= 2 and \
+                ancestors[-1].type == "declaration_list" and \
+                ancestors[-2].type in ("impl_item",
+                                       "trait_item")
+            if not direct_method:
+                self_type = None
+                self_trait = None
+                trait_item = None
+            params_node = node.child_by_field_name("parameters")
+            has_self = False
+            if params_node is not None:
+                for sub in params_node.children:
+                    if sub.type == "self_parameter":
+                        has_self = True
+                    elif sub.type == "parameter" and any(
+                            c.type == "self"
+                            for c in sub.children):
+                        has_self = True
+            self_state = {
+                "valid": bool(direct_method and has_self),
+                "explicit": bool(direct_method)}
             params = node.child_by_field_name("parameters")
             if params is not None:
                 for sub in params.children:
@@ -4058,26 +5064,38 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         else:
                             local_types.pop(var, None)
                         local_bound.add(var)
+                        value_use_bindings.pop(var, None)
                     else:
                         # Destructured parameter binds every
                         # name in the pattern.
                         for nm in pattern_names(pat):
                             local_types.pop(nm, None)
                             local_bound.add(nm)
+                            value_use_bindings.pop(nm, None)
             enclosing_function = node
         elif node.type == "closure_expression":
             local_types = dict(local_types)
             local_bound = set(local_bound)
-            if enclosing_function is not None and local_types:
+            value_use_bindings = dict(value_use_bindings)
+            self_state = dict(self_state)
+            if enclosing_function is not None and (
+                    local_types or self_state["valid"]):
                 # Closure late rebinding (see
-                # late_rebound_names).
+                # late_rebound_names): a `mut self` reassigned
+                # after the closure is created is not the
+                # receiver the closure sees.
+                evidence = set(local_types)
+                if self_state["valid"]:
+                    evidence.add("self")
                 late = late_rebound_names(
                     enclosing_function, node.start_byte,
-                    set(local_types),
+                    evidence,
                     {a.id for a in ancestors})
                 for nm in late:
                     local_types.pop(nm, None)
                     local_bound.add(nm)
+                if "self" in late:
+                    self_state["valid"] = False
             params = node.child_by_field_name("parameters")
             if params is None:
                 params = next((c for c in node.children
@@ -4086,6 +5104,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             for nm in pattern_names(params):
                 local_types.pop(nm, None)
                 local_bound.add(nm)
+                value_use_bindings.pop(nm, None)
         if node.type == "impl_item":
             type_node = node.child_by_field_name("type")
             trait_node = node.child_by_field_name("trait")
@@ -4121,7 +5140,33 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             func_node = node.child_by_field_name("function")
             if func_node and func_node.type == "identifier":
                 callee = node_text(src, func_node)
-                if callee in local_names:
+                if callee in value_use_bindings:
+                    # Block-local use: resolve through its path,
+                    # never through a same-named outer symbol.
+                    full, env = value_use_bindings[callee]
+                    if full and full[0] in (env or {}) and \
+                            full[0] not in ("crate", "self",
+                                            "super"):
+                        bound = resolve_scoped_bound(
+                            full[:-1], full[-1], env,
+                            self_type, self_trait, trait_item)
+                        callee_ids = bound if bound is not None \
+                            else []
+                    else:
+                        symbols, _modules, external = \
+                            use_candidates(full)
+                        if external:
+                            reason = "external" if full and \
+                                full[0] in ("std", "core",
+                                            "alloc") \
+                                else "missing_module"
+                            callee_ids = [_unresolved_target(
+                                callee, reason)]
+                        else:
+                            callee_ids = [
+                                f"{f}::{original}"
+                                for f, original in symbols]
+                elif callee in local_names:
                     callee_ids = resolve_bare(callee)
                 elif callee in external_names:
                     callee_ids = [_unresolved_target(
@@ -4164,11 +5209,21 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         # unknown_receiver.
                         callee_ids = [_unresolved_target(
                             f"{obj}.{callee}", "unknown_receiver")]
-                elif callee and obj == "self" and (
-                        self_type or trait_item):
+                elif callee and obj == "self" and \
+                        self_state["valid"] and (
+                            self_type or trait_item):
                     callee_ids = self_candidates(
                         callee, f"self.{callee}",
                         self_type, self_trait, trait_item)
+                elif callee and obj == "self" and (
+                        self_state["explicit"]
+                        or callee in local_names):
+                    # No self parameter, a nested fn item, or a
+                    # `mut self` reassigned before this call:
+                    # unknown receiver, never the impl type.
+                    # (Self:: is unaffected.)
+                    callee_ids = [_unresolved_target(
+                        f"self.{callee}", "unknown_receiver")]
                 elif callee and obj_node is not None \
                         and obj_node.type == "identifier" \
                         and obj in local_bound:
@@ -4203,9 +5258,34 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 path_node = func_node.child_by_field_name("path")
                 callee = node_text(src, p_node) if p_node else None
                 if callee and path_node is not None:
-                    callee_ids = resolve_scoped(
-                        flatten_scoped(path_node), callee,
+                    segments = flatten_scoped(path_node)
+                    bound = resolve_scoped_bound(
+                        segments, callee, type_bindings,
                         self_type, self_trait, trait_item)
+                    if bound is not None:
+                        callee_ids = bound
+                    elif wildcard_use and segments and \
+                            segments[0] not in (
+                                "crate", "self", "super", "std",
+                                "core", "alloc", "Self") and \
+                            segments[0] not in defined and \
+                            segments[0] not in imported_names \
+                            and segments[0] not in \
+                            imported_modules and \
+                            segments[0] not in inline_mods and \
+                            segments[0] not in declared_mods and \
+                            segments[0] not in external_names:
+                        # A glob import could bind this head:
+                        # unresolved rather than guessing a
+                        # module path.  Explicit local/imported
+                        # heads take precedence over the glob.
+                        callee_ids = [_unresolved_target(
+                            "::".join(segments + [callee]),
+                            "ambiguous_symbol")]
+                    else:
+                        callee_ids = resolve_scoped(
+                            segments, callee,
+                            self_type, self_trait, trait_item)
         elif node.type == "macro_invocation":
             # name!(...) / path::name!(...): candidate edges to the
             # macro when it is defined locally, imported, or in a
@@ -4227,9 +5307,34 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 path_node = name_node.child_by_field_name("path")
                 callee = node_text(src, p_node) if p_node else None
                 if callee and path_node is not None:
-                    callee_ids = resolve_scoped(
-                        flatten_scoped(path_node), callee,
+                    segments = flatten_scoped(path_node)
+                    bound = resolve_scoped_bound(
+                        segments, callee, type_bindings,
                         self_type, self_trait, trait_item)
+                    if bound is not None:
+                        callee_ids = bound
+                    elif wildcard_use and segments and \
+                            segments[0] not in (
+                                "crate", "self", "super", "std",
+                                "core", "alloc", "Self") and \
+                            segments[0] not in defined and \
+                            segments[0] not in imported_names \
+                            and segments[0] not in \
+                            imported_modules and \
+                            segments[0] not in inline_mods and \
+                            segments[0] not in declared_mods and \
+                            segments[0] not in external_names:
+                        # A glob import could bind this head:
+                        # unresolved rather than guessing a
+                        # module path.  Explicit local/imported
+                        # heads take precedence over the glob.
+                        callee_ids = [_unresolved_target(
+                            "::".join(segments + [callee]),
+                            "ambiguous_symbol")]
+                    else:
+                        callee_ids = resolve_scoped(
+                            segments, callee,
+                            self_type, self_trait, trait_item)
         if callee_ids:
             caller_id = f"{rel_path}::{enclosing}" if enclosing \
                 else f"{rel_path}::{MODULE_SENTINEL}"
@@ -4245,13 +5350,28 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 # storing every existing duplicate.
                 edges.append((caller_id, "__rust__::" + json.dumps(
                     callee_ids, separators=(",", ":")), "calls"))
+        # Type-namespace bindings declared in this block (or
+        # inline module body) shadow outer bindings for the
+        # whole scope and restore afterwards.
+        child_types_bindings = type_bindings
+        child_values = value_use_bindings
+        child_wildcard = wildcard_use
+        if node.type == "block" or (
+                node.type == "declaration_list" and ancestors
+                and ancestors[-1].type == "mod_item"):
+            (child_types_bindings, child_values,
+             child_wildcard) = scan_block_bindings(
+                node.children, type_bindings,
+                value_use_bindings, wildcard_use)
         scoped = scoped_names(node)
         if scoped is None:
             for child in node.children:
                 find_calls(child, enclosing, container, self_type,
                            self_trait, trait_item, local_types,
                            local_bound, enclosing_function,
-                           ancestors + (node,))
+                           ancestors + (node,),
+                           child_types_bindings, child_values,
+                           child_wildcard, self_state)
         else:
             declared, popped = scoped
             inner = dict(local_types)
@@ -4262,7 +5382,9 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 find_calls(child, enclosing, container, self_type,
                            self_trait, trait_item, inner,
                            inner_bound, enclosing_function,
-                           ancestors + (node,))
+                           ancestors + (node,),
+                           child_types_bindings, child_values,
+                           child_wildcard, self_state)
             _merge_scoped_types(local_types, inner, declared)
             _merge_scoped_bound(local_bound, inner_bound,
                                 declared)
@@ -4278,9 +5400,14 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 for nm in pattern_names(pat):
                     local_types.pop(nm, None)
                     local_bound.add(nm)
+                    value_use_bindings.pop(nm, None)
+                    if nm == "self":
+                        self_state["valid"] = False
             elif pat is not None and value is None:
                 local_types.pop(node_text(src, pat), None)
                 local_bound.add(node_text(src, pat))
+                value_use_bindings.pop(
+                    node_text(src, pat), None)
             elif pat is not None and pat.type == "identifier" and \
                     value is not None:
                 var = node_text(src, pat)
@@ -4308,6 +5435,11 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     # no receiver evidence.
                     local_types.pop(var, None)
                 local_bound.add(var)
+                value_use_bindings.pop(var, None)
+                if var == "self":
+                    # `mut self` reassignment invalidates the
+                    # receiver evidence like any known receiver.
+                    self_state["valid"] = False
         elif node.type == "compound_assignment_expr":
             # x += 1 rebinds x to the operation's result:
             # evidence is invalidated like a plain assignment
@@ -4317,8 +5449,18 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     node.child_by_field_name("left")):
                 local_types.pop(nm, None)
                 local_bound.add(nm)
+                value_use_bindings.pop(nm, None)
+                if nm == "self":
+                    self_state["valid"] = False
 
-    find_calls(tree.root_node)
+    # A top-level glob import could bind an otherwise unknown
+    # scoped head (explicit heads take precedence).
+    _root_wildcard = any(
+        is_wild
+        for child in tree.root_node.children
+        if child.type == "use_declaration"
+        for _local, _full, is_wild in parse_use_bindings(child))
+    find_calls(tree.root_node, wildcard_use=_root_wildcard)
     symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
 
@@ -4713,6 +5855,11 @@ def resolve_wildcard_edges(edges: list, symbols_set: set,
             if spec["id"] is None:
                 return None, "missing_symbol"
             return spec["id"], None
+        if "unresolved" in spec:
+            # A conditional module-level binding could decide
+            # this reference (see extract_python): unresolved
+            # conservatively, with the reason recorded there.
+            return None, spec["unresolved"]
         target = spec["wildcard"]
         qualified = spec["qualified"]
         first, sep, rest = qualified.partition(".")
