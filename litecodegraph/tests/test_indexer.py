@@ -151,7 +151,10 @@ RUST_FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "demo_rust")
 
 
 def test_go_cross_package_call():
-    """Go: utils.Compute() in server.go resolves through the import alias to demo/utils."""
+    """Go: utils.Compute() resolves via the package index to the real
+    symbol in utils/utils.go (valid layout: go.mod module demo,
+    package utils in its own directory) — never a phantom
+    demo/utils::Compute ID, and fmt.Println gets no fabricated edge."""
     db = tempfile.mktemp(suffix=".db")
     index_project(GO_FIXTURES, db, force=True)
     conn = connect(db)
@@ -160,7 +163,9 @@ def test_go_cross_package_call():
     ).fetchall()}
     conn.close()
     os.unlink(db)
-    assert ("server.go::Handler::Serve", "demo/utils::Compute") in edges, f"edges: {edges}"
+    assert ("server.go::Handler::Serve", "utils/utils.go::Compute") in edges, f"edges: {edges}"
+    assert not any(t.startswith("demo/utils::") or t.startswith("fmt::")
+                   for _, t in edges), f"phantom edge in: {edges}"
 
 
 def test_go_intra_file_method_call():
@@ -944,3 +949,83 @@ def test_explicit_missing_db_errors_on_read_paths_without_creating(tmp_path):
     index_project(proj, str(new_db), force=True)
     assert new_db.is_file()
     assert _find_db(str(new_db)) == str(new_db)
+
+
+# ── JS/TS + Go resolver honesty (Phase 3 PR B) ───────────────────────────────
+
+def _edges_and_ids(conn):
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'")}
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    return edges, ids
+
+
+def test_tsx_grammar_selected_by_extension(tmp_path):
+    """A .tsx file parsed with the plain .ts grammar loses symbols
+    around JSX; both helper and the JSX-returning App must survive."""
+    proj = tmp_path / "proj"; proj.mkdir()
+    (proj / "App.tsx").write_text(
+        "export function helper() { return 1; }\n"
+        "export function App() { return <div>{helper()}</div>; }\n")
+    db = str(tmp_path / "t.db")
+    index_project(str(proj), db, force=True)
+    conn = connect(db); edges, ids = _edges_and_ids(conn); conn.close()
+    assert "App.tsx::helper" in ids and "App.tsx::App" in ids, ids
+    assert ("App.tsx::App", "App.tsx::helper") in edges, edges
+
+
+def test_js_named_import_alias_targets_original(tmp_path):
+    """import {originalName as alias}: alias() must edge to
+    lib.js::originalName, not a phantom lib.js::alias."""
+    proj = tmp_path / "proj"; proj.mkdir()
+    (proj / "lib.js").write_text(
+        "export function originalName() { return 1; }\n")
+    (proj / "app.js").write_text(
+        "import { originalName as alias } from './lib';\n"
+        "function main() { return alias(); }\n")
+    db = str(tmp_path / "t.db")
+    index_project(str(proj), db, force=True)
+    conn = connect(db); edges, _ = _edges_and_ids(conn); conn.close()
+    assert ("app.js::main", "lib.js::originalName") in edges, edges
+    assert not any(t == "lib.js::alias" for _, t in edges), edges
+
+
+def test_js_bare_imports_create_no_phantom_edges(tmp_path):
+    """Bare specifiers are external/unresolved: no react.js::React or
+    react::useState fabricated edges."""
+    proj = tmp_path / "proj"; proj.mkdir()
+    (proj / "app.js").write_text(
+        "import React, { useState } from 'react';\n"
+        "function App() { useState(); return React.createElement('div'); }\n")
+    db = str(tmp_path / "t.db")
+    index_project(str(proj), db, force=True)
+    conn = connect(db); edges, _ = _edges_and_ids(conn); conn.close()
+    assert not any("react" in t for _, t in edges), edges
+    assert not any(f == "app.js::App" for f, _ in edges), edges
+
+
+def test_go_external_imports_create_no_phantom_edges(tmp_path):
+    """With a go.mod, stdlib/third-party imports are external: their
+    calls produce no edge rather than fmt::Println-style phantoms,
+    while an in-module cross-package call resolves for real."""
+    proj = tmp_path / "proj"; (proj / "utils").mkdir(parents=True)
+    (proj / "go.mod").write_text("module demo\n\ngo 1.21\n")
+    (proj / "utils" / "utils.go").write_text(
+        "package utils\n\nfunc Compute(s string) int { return len(s) }\n")
+    (proj / "main.go").write_text(
+        "package main\n\n"
+        "import (\n"
+        '    "fmt"\n'
+        '    "example.com/other/pkg"\n'
+        '    "demo/utils"\n'
+        ")\n\n"
+        "func main() {\n"
+        '    fmt.Println(utils.Compute("x"))\n'
+        "    pkg.Do()\n"
+        "}\n")
+    db = str(tmp_path / "t.db")
+    index_project(str(proj), db, force=True)
+    conn = connect(db); edges, _ = _edges_and_ids(conn); conn.close()
+    assert ("main.go::main", "utils/utils.go::Compute") in edges, edges
+    assert not any(t.startswith(("fmt::", "example.com/", "demo/utils::"))
+                   for _, t in edges), edges

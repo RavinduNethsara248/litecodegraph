@@ -47,9 +47,9 @@ no probabilistic ranking.
 | Language | Status | Notes |
 |---|---|---|
 | Python | ✅ Full | functions, classes, methods, imports, attribute calls, class hierarchy |
-| JavaScript / TypeScript | ✅ Full | functions, classes, imports, require, extends |
-| Go | ✅ Full | functions, methods, imports (incl. aliases), cross-package calls |
-| Rust | ✅ Full | functions, structs, `use` imports, cross-module calls |
+| JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports (incl. aliases), TSX; bare/external imports are unresolved (no fabricated edge); no `require`, namespace-import, re-export, or heritage edges yet |
+| Go | ◐ Partial | functions, methods, imports (incl. aliases); cross-package calls within the module resolve to real symbols, external/unresolved imports produce no edge |
+| Rust | ◐ Partial | functions, structs, simple `use` imports, cross-module calls; nested `use` trees and macro invocations are not resolved yet |
 
 ## Install
 
