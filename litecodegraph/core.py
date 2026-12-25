@@ -567,6 +567,20 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                   and (e[1] == "wildcard" or e[2] == head)]
         head_events = [e for e in events if e[1] != "wildcard"]
         has_wildcard = any(e[1] == "wildcard" for e in events)
+        if not events and not deferred and any(
+                e[1] == "wildcard" and e[0] >= pos
+                for e in binding_events):
+            # Immediate (module/class-body) reference before the
+            # wildcard import executes: the wildcard cannot bind
+            # this name yet, so it must not resolve through it
+            # (nor through a later local/import binding).  Only a
+            # nested/method/function-local definition, which is
+            # not a module binding at all, keeps the existing
+            # heuristic below.
+            if not (head in local_names and not any(
+                    e[1] != "wildcard" and e[2] == head
+                    for e in binding_events)):
+                return None
         if not head_events:
             if require_head_binding or not has_wildcard:
                 return _USE_EXISTING
@@ -1181,15 +1195,20 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # local name -> [(target file, original name), ...], so
     # `use helper::cube as cb` resolves cb() to helper.rs::cube.
     # Several candidate files are kept (helper.rs vs
-    # helper/mod.rs, main.rs vs lib.rs for the crate root, a symbol
+    # helper/mod.rs, lib.rs vs main.rs for the crate root, a symbol
     # in the parent module vs a submodule file): one file cannot
-    # tell which interpretation is real, so extraction emits every
-    # candidate edge and resolve_rust_edges() drops the ones whose
-    # target symbol does not exist at index time, like Go.  That is
-    # what keeps external crates (`use external_crate::foo`,
-    # `serde_json::json!`, `crate::nonexistent::bar`) from
-    # fabricating phantom `external_crate.rs::foo` edges: the
-    # guessed file/symbol is not in the index, so the edge drops.
+    # tell which interpretation is real, so extraction emits the
+    # candidates of one call site as a single prioritised
+    # `__rust__::` placeholder and resolve_rust_edges() keeps the
+    # first candidate whose target symbol exists at index time,
+    # like Go.  That is what keeps external crates
+    # (`use external_crate::foo`, `serde_json::json!`,
+    # `crate::nonexistent::bar`) from fabricating phantom
+    # `external_crate.rs::foo` edges: the guessed file/symbol is
+    # not in the index, so the edge drops.  Keeping only the first
+    # existing candidate also dedupes layouts where several
+    # candidates exist (a submodule and a crate-root module of the
+    # same name, `root_fn` in both lib.rs and main.rs).
     imported_names: dict[str, list[tuple[str, str]]] = {}
     # Module imports: local name -> [candidate target files], so
     # `use helper;` resolves helper::square() into helper.rs.
@@ -1200,6 +1219,14 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # resolved after collect() so use declarations anywhere in the
     # file are known.
     pending_impls: list[tuple[list, list]] = []
+    # Module names declared in this file: inline (`mod inner {}`),
+    # whose members are defined in this file, vs file modules
+    # (`mod inner;`), whose members live in the submodule file.
+    # A scoped path whose head is neither (nor imported, nor a
+    # local type) is an unknown/external head: it must never fall
+    # back to a bare local/imported callee of the same name.
+    inline_mods: set[str] = set()
+    declared_mods: set[str] = set()
 
     # File-as-module semantics: src/main.rs and src/lib.rs are the
     # crate root, src/foo/mod.rs is module `foo`, and src/helper.rs
@@ -1243,8 +1270,13 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         if not parts:
             if not module_parts:
                 return [rel_posix]  # this file is the crate root
-            cands = [posixpath.join(*(root_dir + ["main.rs"])),
-                     posixpath.join(*(root_dir + ["lib.rs"]))]
+            # lib.rs first: a module file usually belongs to the
+            # library crate when both roots exist.
+            # resolve_rust_edges() reorders by actual crate
+            # membership (which root's `mod` tree includes the
+            # caller) when that is determinable.
+            cands = [posixpath.join(*(root_dir + ["lib.rs"])),
+                     posixpath.join(*(root_dir + ["main.rs"]))]
         else:
             base = root_dir + parts
             cands = [posixpath.join(*base) + ".rs",
@@ -1468,6 +1500,14 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 symbols.append((f"{rel_path}::{name}", name, "macro",
                                 rel_path, node.start_point[0] + 1,
                                 node.end_point[0] + 1))
+        elif node.type == "mod_item":
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                mod_name = node_text(src, name_node)
+                if node.child_by_field_name("body") is not None:
+                    inline_mods.add(mod_name)
+                else:
+                    declared_mods.add(mod_name)
         elif node.type == "use_declaration":
             # Simple, aliased, and nested use trees alike go through
             # record_use; macro invocations are handled in find_calls
@@ -1497,16 +1537,24 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
         Self::/Type:: resolve against local definitions; an imported
         module/symbol root, explicit crate::/self::/super:: paths,
-        and plain module paths (root-relative, or relative to this
-        module for `mod inner; inner::deep()`) each contribute
-        candidate files, as does the interpretation where the last
-        path segment is a type in its parent module
-        (crate::Widget::new).  Candidates whose symbol does not
-        exist are dropped at index time, so an external crate path
-        (external_crate::foo, serde_json::json!) yields no stored
-        edge unless a local module really defines it.  std/core/
-        alloc paths and explicit local containers without the
-        method are unresolved outright.
+        and plain module paths (relative to this module for
+        `mod inner; inner::deep()`, with the crate-root module as
+        a lower-priority fallback) each contribute candidate
+        files in priority order, as does the interpretation where
+        the last path segment is a type in its parent module
+        (crate::Widget::new).  Only the first candidate whose
+        symbol exists is kept at index time, so an external crate
+        path (external_crate::foo, serde_json::json!) yields no
+        stored edge unless a local module really defines it, and
+        an unknown head never falls back to a bare local/imported
+        callee that merely shares the name
+        (`external_crate::square()` is not the local `square`,
+        `serde_json::local_mac!()` is not the local macro).
+        The one bare-name case is an inline module declared in
+        this file (`mod inner { fn deep() {} } inner::deep()`),
+        whose members are local definitions.  std/core/alloc
+        paths and explicit local containers without the method
+        are unresolved outright.
         """
         if not segments or segments[0] in ("std", "core", "alloc"):
             return []
@@ -1558,22 +1606,39 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     add(base_file, f"{segments[-1]}::{callee}")
         elif head not in imported_modules and \
                 head not in imported_names:
-            # Plain path: crate-root module, this module's
-            # submodule, or a type in a parent module.
-            for base_file in module_candidates(segments):
-                add(base_file, callee)
-            for base_file in files_for_parts(module_parts + segments):
+            if head in inline_mods:
+                # Inline module in this file: its members are the
+                # local definitions (symbols are not qualified by
+                # the inline module name).  Imported names of the
+                # same spelling do not count here.
+                local = list(dict.fromkeys(defined.get(callee, [])))
+                if len(local) == 1:
+                    add(rel_posix, local[0])
+                return candidates
+            # Plain path: this module's submodule first
+            # (`mod inner; inner::deep()` in helper.rs is
+            # helper/inner.rs even when a crate-root inner.rs
+            # also defines deep), then the crate-root module as
+            # a fallback, then a type in the parent module.
+            # A module declared with `mod inner;` in this file
+            # is only the submodule: the root namesake is a
+            # different module and gets no candidate.  An
+            # unknown head (external crate) gets module-file
+            # candidates only, which the existence check drops;
+            # never a bare local/imported callee fallback.
+            submodule_files = files_for_parts(
+                module_parts + segments)
+            root_files = [] if head in declared_mods else \
+                module_candidates(segments)
+            for base_file in submodule_files + root_files:
                 add(base_file, callee)
             if len(segments) >= 2:
-                for base_file in module_candidates(segments[:-1]):
+                parent_sub = files_for_parts(
+                    module_parts + segments[:-1])
+                parent_root = [] if head in declared_mods else \
+                    module_candidates(segments[:-1])
+                for base_file in parent_sub + parent_root:
                     add(base_file, f"{segments[-1]}::{callee}")
-                for base_file in files_for_parts(
-                        module_parts + segments[:-1]):
-                    add(base_file, f"{segments[-1]}::{callee}")
-            if callee in local_names:
-                for cand in resolve_bare(callee):
-                    if cand not in candidates:
-                        candidates.append(cand)
         return candidates
 
     def name_candidates(segments: list) -> list:
@@ -1607,9 +1672,21 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         return [f"{rel_path}::{name}"]
 
     for type_segs, trait_segs in pending_impls:
-        for type_id in name_candidates(type_segs):
-            for trait_id in name_candidates(trait_segs):
-                edges.append((type_id, trait_id, "implements"))
+        type_ids = list(dict.fromkeys(name_candidates(type_segs)))
+        trait_ids = list(dict.fromkeys(name_candidates(trait_segs)))
+        if len(type_ids) == 1 and len(trait_ids) == 1:
+            edges.append((type_ids[0], trait_ids[0], "implements"))
+        elif type_ids and trait_ids:
+            # Same candidate dedupe as call sites: one prioritised
+            # placeholder instead of the cross product of every
+            # existing type/trait interpretation.
+            edges.append((
+                "__rust__::" + json.dumps(
+                    {"from": type_ids, "file": rel_posix},
+                    separators=(",", ":")),
+                "__rust__::" + json.dumps(
+                    trait_ids, separators=(",", ":")),
+                "implements"))
 
     def find_calls(node: Any, enclosing: Optional[str] = None,
                    container: Optional[str] = None,
@@ -1687,9 +1764,18 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         if callee_ids:
             caller_id = f"{rel_path}::{enclosing}" if enclosing \
                 else f"{rel_path}::file"
-            for callee_id in callee_ids:
-                if callee_id != caller_id:
-                    edges.append((caller_id, callee_id, "calls"))
+            # Dedupe identical candidates, keep priority order.
+            callee_ids = [c for c in dict.fromkeys(callee_ids)
+                          if c != caller_id]
+            if len(callee_ids) == 1:
+                edges.append((caller_id, callee_ids[0], "calls"))
+            elif callee_ids:
+                # One call site, several interpretations: emit a
+                # single prioritised placeholder so index time
+                # keeps the first existing candidate instead of
+                # storing every existing duplicate.
+                edges.append((caller_id, "__rust__::" + json.dumps(
+                    callee_ids, separators=(",", ":")), "calls"))
         for child in node.children:
             find_calls(child, enclosing, container, self_container)
 
@@ -1905,8 +1991,17 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
                     if has_global and assigns_all:
                         dynamic_all = True
                 continue
+            # Only a plain `__all__ = ...` / `__all__: T = ...` /
+            # `__all__ += ...` target is determinable.  An unpacked
+            # target (`__all__, _x = [...], 1`, `[*__all__] = ...`)
+            # binds __all__ through a tuple/list/starred pattern:
+            # dynamic, never a public-names fallback.  Chained
+            # plain targets (`__all__ = _x = [...]`) stay plain.
             plain_all_stmt = id(child) in direct and isinstance(
-                child, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+                child, (ast.Assign, ast.AnnAssign, ast.AugAssign)) \
+                and all(isinstance(t, ast.Name) for t in (
+                    child.targets if isinstance(child, ast.Assign)
+                    else [child.target]))
             if isinstance(child, (ast.Assign, ast.AnnAssign,
                                   ast.AugAssign)):
                 tgts = child.targets if isinstance(
@@ -2003,6 +2098,10 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
         elif isinstance(stmt, ast.AugAssign) and \
                 isinstance(stmt.op, ast.Add):
             targets, value, aug = [stmt.target], stmt.value, True
+        if any("__all__" in _ast_target_names(t) for t in targets) \
+                and not any(isinstance(t, ast.Name)
+                            and t.id == "__all__" for t in targets):
+            dynamic_all = True  # unpacked target, see visit_module
         if any(isinstance(t, ast.Name) and t.id == "__all__"
                for t in targets):
             literal = _literal_str_list(value)
@@ -2187,27 +2286,161 @@ def resolve_go_edges(edges: list, symbols_set: set,
     return kept, resolved
 
 
-def resolve_rust_edges(edges: list, symbols_set: set) -> tuple[list, int]:
-    """Drop Rust candidate edges whose target does not exist.
+def resolve_rust_edges(edges: list, symbols_set: set,
+                       project_dir: Optional[str] = None) -> tuple[list, int]:
+    """Resolve Rust candidate edges against the whole project.
 
-    extract_rust emits every plausible candidate for a scoped or
-    imported path (helper.rs vs helper/mod.rs, main.rs vs lib.rs,
+    extract_rust emits the plausible candidates for a scoped or
+    imported path (helper.rs vs helper/mod.rs, lib.rs vs main.rs,
     symbol-in-parent vs submodule file, local module vs external
-    crate) because one file cannot tell which is real.  Here, with
-    the whole project's symbol set, a candidate is kept only when
-    its target symbol actually exists — the same existence check
-    Go placeholders get.  External crates/macros
+    crate) as one prioritised `__rust__::` placeholder per call
+    site, because one file cannot tell which is real.  Here, with
+    the whole project's symbol set, the first candidate whose
+    target symbol actually exists is kept and the rest are
+    dropped — the same existence check Go placeholders get, plus
+    dedupe when several candidates exist.  External crates/macros
     (`use external_crate::foo; foo()`, `serde_json::json!`,
     `crate::nonexistent::bar()`) therefore produce no stored
     phantom edge, while a local module that really defines the
-    name keeps its edge.  `implements` edges also require the
-    implementing type to exist, so `impl Display for String`
-    fabricates neither end.  Returns (kept_edges, dropped_count).
+    name keeps its edge.  For a lib.rs/main.rs candidate pair
+    (`crate::root_fn` defined in both roots), the root whose
+    `mod` tree actually includes the caller file wins when
+    exactly one does; otherwise lib.rs (extraction order) wins.
+    `implements` edges also require the implementing type to
+    exist, so `impl Display for String` fabricates neither end.
+    Returns (kept_edges, dropped_count).
     """
+    indexed_rs = {sym.partition("::")[0] for sym in symbols_set
+                  if sym.partition("::")[0].endswith(".rs")}
+    members_cache: dict[str, set] = {}
+
+    def crate_members(root_file: str) -> set:
+        """Files reachable from a crate root through `mod x;`."""
+        if root_file in members_cache:
+            return members_cache[root_file]
+        members: set = set()
+        stack = [root_file]
+        while stack:
+            current = stack.pop()
+            if current in members or current not in indexed_rs:
+                continue
+            members.add(current)
+            if project_dir is None:
+                continue
+            try:
+                with open(os.path.join(
+                        project_dir,
+                        current.replace("/", os.sep)),
+                        errors="replace") as f:
+                    code = f.read()
+            except OSError:
+                continue
+            cur_dir = posixpath.dirname(current)
+            stem = posixpath.basename(current)[:-3]
+            sub_dir = cur_dir if stem in ("main", "lib", "mod") \
+                else posixpath.join(cur_dir, stem) if cur_dir \
+                else stem
+            for mod_name in re.findall(
+                    r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?"
+                    r"mod\s+([A-Za-z_]\w*)\s*;", code):
+                for cand in (posixpath.join(sub_dir, mod_name)
+                             + ".rs",
+                             posixpath.join(sub_dir, mod_name,
+                                            "mod.rs")):
+                    if cand in indexed_rs:
+                        stack.append(cand)
+                        break
+        members_cache[root_file] = members
+        return members
+
+    def prefer_caller_root(candidates: list, caller_file: str) -> list:
+        """Reorder a lib.rs/main.rs pair by crate membership."""
+        if project_dir is None:
+            return candidates
+        result = list(candidates)
+        for i, cand in enumerate(result):
+            cand_file, _, qualified = cand.partition("::")
+            if posixpath.basename(cand_file) not in ("lib.rs",
+                                                     "main.rs"):
+                continue
+            cand_dir = posixpath.dirname(cand_file)
+            pair = {}
+            for j, other in enumerate(result):
+                other_file, _, other_q = other.partition("::")
+                if other_q == qualified and \
+                        posixpath.dirname(other_file) == cand_dir and \
+                        posixpath.basename(other_file) in (
+                            "lib.rs", "main.rs"):
+                    pair[posixpath.basename(other_file)] = j
+            if len(pair) != 2:
+                continue
+            lib_file = posixpath.join(cand_dir, "lib.rs") \
+                if cand_dir else "lib.rs"
+            main_file = posixpath.join(cand_dir, "main.rs") \
+                if cand_dir else "main.rs"
+            in_lib = caller_file in crate_members(lib_file)
+            in_main = caller_file in crate_members(main_file)
+            if in_lib == in_main:
+                continue  # both/neither: extraction order stands
+            want = "lib.rs" if in_lib else "main.rs"
+            other_name = "main.rs" if in_lib else "lib.rs"
+            if pair[want] > pair[other_name]:
+                result[pair[want]], result[pair[other_name]] = \
+                    result[pair[other_name]], result[pair[want]]
+            break
+        return result
+
     kept: list = []
     dropped = 0
     for frm, to, kind in edges:
-        if frm.partition("::")[0].endswith(".rs") and (
+        caller_file = frm.partition("::")[0]
+        if frm.startswith("__rust__::"):
+            # Implements placeholder: candidate type IDs in frm,
+            # candidate trait IDs in to (see extract_rust).
+            try:
+                spec = json.loads(frm[len("__rust__::"):])
+            except ValueError:
+                spec = {}
+            if not isinstance(spec, dict):
+                spec = {}
+            caller_file = spec.get("file") or caller_file
+            from_candidates = [c for c in spec.get("from", [])
+                               if isinstance(c, str)]
+            from_candidates = prefer_caller_root(
+                from_candidates, caller_file)
+            chosen_from = next((c for c in from_candidates
+                                if c in symbols_set), None)
+            dropped += len(from_candidates) - \
+                (1 if chosen_from else 0)
+            if chosen_from is None:
+                # Still count the trait candidates as dropped.
+                try:
+                    trait_candidates = json.loads(
+                        to[len("__rust__::"):]) \
+                        if to.startswith("__rust__::") else [to]
+                except ValueError:
+                    trait_candidates = []
+                if isinstance(trait_candidates, list):
+                    dropped += len(trait_candidates)
+                continue
+            frm = chosen_from
+        if to.startswith("__rust__::"):
+            try:
+                candidates = json.loads(to[len("__rust__::"):])
+            except ValueError:
+                candidates = []
+            if not isinstance(candidates, list):
+                candidates = []
+            candidates = [c for c in candidates
+                          if isinstance(c, str)]
+            candidates = prefer_caller_root(candidates, caller_file)
+            chosen = next((c for c in candidates
+                           if c in symbols_set), None)
+            dropped += len(candidates) - (1 if chosen else 0)
+            if chosen is not None:
+                kept.append((frm, chosen, kind))
+            continue
+        if caller_file.endswith(".rs") and (
                 to not in symbols_set
                 or (kind == "implements" and frm not in symbols_set)):
             dropped += 1
@@ -2279,11 +2512,61 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
         return deps
     if lang == "rust":
         _symbols, edges = extract_rust(code, rel_path)
-        for _frm, to, _kind in edges:
-            target_file = to.partition("::")[0]
-            if target_file.endswith(".rs") and \
-                    target_file != rel_posix:
-                deps.add(target_file)
+        needs_membership = False
+        for frm, to, _kind in edges:
+            targets = [to]
+            if to.startswith("__rust__::"):
+                try:
+                    parsed = json.loads(to[len("__rust__::"):])
+                except ValueError:
+                    parsed = []
+                targets = parsed if isinstance(parsed, list) else []
+            if frm.startswith("__rust__::"):
+                try:
+                    spec = json.loads(frm[len("__rust__::"):])
+                except ValueError:
+                    spec = {}
+                if isinstance(spec, dict) and \
+                        isinstance(spec.get("from"), list):
+                    targets = targets + spec["from"]
+            for target in targets:
+                if not isinstance(target, str):
+                    continue
+                target_file = target.partition("::")[0]
+                if target_file.endswith(".rs") and \
+                        target_file != rel_posix:
+                    deps.add(target_file)
+            target_files = {t.partition("::")[0] for t in targets
+                            if isinstance(t, str)}
+            if any(posixpath.basename(f) == "lib.rs"
+                   and posixpath.join(posixpath.dirname(f),
+                                      "main.rs") in target_files
+                   for f in target_files):
+                needs_membership = True
+        if not needs_membership:
+            return deps
+        # Crate membership (which of lib.rs/main.rs includes this
+        # file) is decided by `mod` declarations in the roots and
+        # ancestor module files, so a change there can re-resolve
+        # this file's crate:: candidates even when neither the
+        # caller nor the target changed.
+        dir_parts = [p for p in posixpath.dirname(rel_posix).split("/")
+                     if p and p != "."]
+        if "src" in dir_parts:
+            root_dir = dir_parts[:dir_parts.index("src") + 1]
+        else:
+            root_dir = []
+        for root_name in ("lib.rs", "main.rs"):
+            root_file = posixpath.join(*(root_dir + [root_name]))
+            if root_file != rel_posix:
+                deps.add(root_file)
+        for i in range(len(root_dir), len(dir_parts) + 1):
+            prefix = dir_parts[:i]
+            for cand in (posixpath.join(*(prefix + ["mod.rs"])),
+                         posixpath.join(*prefix) + ".rs"
+                         if prefix else None):
+                if cand and cand != rel_posix:
+                    deps.add(cand)
         return deps
     if lang == "go":
         _symbols, edges = extract_go(code, rel_path)
@@ -2576,10 +2859,11 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     # Go cross-package placeholders -> real IDs or dropped (never stored).
     all_edges, go_edges_resolved = resolve_go_edges(
         all_edges, symbols_set, project_dir)
-    # Rust candidate edges -> kept only when the target symbol
-    # exists (external crates/macros drop, never stored phantom).
+    # Rust candidate placeholders -> first existing candidate
+    # (external crates/macros drop, never stored phantom; several
+    # existing candidates dedupe to the prioritised one).
     all_edges, rust_edges_dropped = resolve_rust_edges(
-        all_edges, symbols_set)
+        all_edges, symbols_set, project_dir)
 
     # Batch inserts
     cur.executemany(

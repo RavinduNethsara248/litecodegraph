@@ -52,7 +52,18 @@ All notable changes to litecodegraph.
   of changed/new/deleted files, so a wildcard (or Rust/Go) target
   change with an unchanged caller matches a force index;
   `index_project` also reports `rust_edges_dropped` and
-  `invalidated` counts.
+  `invalidated` counts. Re-review residuals: a Rust scoped/macro
+  path with an unknown head (`external_crate::square()`,
+  `serde_json::local_mac!()`) no longer falls back to a bare
+  local/imported callee sharing the name, and candidate
+  interpretations of one call site are deduped to the first
+  existing candidate in priority order (submodule before
+  crate-root namesake; `crate::root_fn` resolves to the
+  lib.rs/main.rs root whose `mod` tree includes the caller).
+  A Python immediate module/class-body reference before
+  `from mod import *` no longer resolves through the wildcard,
+  and an unpacked `__all__` target (`__all__, _x = [...], 1`)
+  is dynamic/unresolved instead of a public-names fallback.
 - **JS/TS + Go resolver honesty** (Phase 3 PR B): `.tsx` files are
   parsed with the TSX grammar (selected by extension), so JSX no
   longer eats symbols. `import {original as alias}` calls now edge
