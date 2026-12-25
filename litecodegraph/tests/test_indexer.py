@@ -3287,9 +3287,9 @@ _REBIND_CASES = [
      "    switch h := i.(type) {\n"
      "    case int:\n        h.Serve()\n    }\n}\n",
      "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
-    ("go-type-switch-assign", "main.go", _GO_HEAD +
-     "    switch h = i.(type) {\n"
-     "    case int:\n        h.Serve()\n    }\n}\n",
+    ("go-switch-init-assign", "main.go", _GO_HEAD +
+     "    switch h = make(); true {\n"
+     "    case true:\n        h.Serve()\n    }\n}\n",
      "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
     ("go-func-literal-param", "main.go", _GO_HEAD +
      "    f := func(h int) { h.Serve() }\n    _ = f\n}\n",

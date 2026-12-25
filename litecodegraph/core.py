@@ -1241,8 +1241,13 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             base = class_base if class_base is not None \
                 else local_types
             local_types = dict(base)
-            for nm in param_names(
-                    node.child_by_field_name("parameters")):
+            params = node.child_by_field_name("parameters")
+            if params is None:
+                params = next((c for c in node.children
+                               if c.type in ("parameters",
+                                             "lambda_parameters")),
+                              None)
+            for nm in param_names(params):
                 local_types.pop(nm, None)
             class_base = None
             if node.type == "function_definition":
@@ -1698,7 +1703,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                       "object_assignment_pattern"):
             return pattern_names(n.child_by_field_name("left"))
         if n.type in ("required_parameter", "optional_parameter"):
-            return pattern_names(n.child_by_field_name("pattern"))
+            pat = n.child_by_field_name("pattern")
+            if pat is None:
+                pat = next((c for c in n.children if c.type in (
+                    "identifier", "object_pattern", "array_pattern",
+                    "rest_pattern")), None)
+            return pattern_names(pat)
         if n.type in ("object_pattern", "array_pattern",
                       "rest_pattern", "formal_parameters"):
             names = []
@@ -1910,8 +1920,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             scoped_declared = declared_names(
                 [head] if head is not None else [])
         elif node.type == "catch_clause":
-            scoped_declared = set(pattern_names(
-                node.child_by_field_name("parameter")))
+            param = node.child_by_field_name("parameter")
+            if param is None:
+                param = next((c for c in node.children if c.type in (
+                    "identifier", "object_pattern",
+                    "array_pattern")), None)
+            scoped_declared = set(pattern_names(param))
         if scoped_declared is None:
             for child in node.children:
                 find_calls(child, container, enclosing,
@@ -2140,6 +2154,10 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                          "type_switch_statement"):
             declared, popped = set(), set()
             init = node.child_by_field_name("init")
+            if init is None:
+                init = next((c for c in node.children if c.type in (
+                    "short_var_declaration",
+                    "assignment_statement")), None)
             if init is not None:
                 if init.type == "short_var_declaration":
                     declared.update(left_names(
@@ -2149,6 +2167,9 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         init.child_by_field_name("left")))
             if node.type == "type_switch_statement":
                 alias = node.child_by_field_name("alias")
+                if alias is None:
+                    alias = next((c for c in node.children
+                                  if c.type == "identifier"), None)
                 if alias is not None:
                     nm = node_text(src, alias)
                     popped.add(nm)
@@ -2169,8 +2190,13 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         popped.update(left_names(
                             init.child_by_field_name("left")))
                 elif c.type == "range_clause":
-                    names = left_names(
-                        c.child_by_field_name("left"))
+                    left = c.child_by_field_name("left")
+                    if left is None:
+                        left = next((cc for cc in c.children
+                                     if cc.type in (
+                                         "expression_list",
+                                         "identifier")), None)
+                    names = left_names(left)
                     popped.update(names)
                     if any(cc.type == ":=" for cc in c.children):
                         declared.update(names)
@@ -2179,8 +2205,13 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             declared, popped = set(), set()
             for c in node.children:
                 if c.type == "receive_statement":
-                    names = left_names(
-                        c.child_by_field_name("left"))
+                    left = c.child_by_field_name("left")
+                    if left is None:
+                        left = next((cc for cc in c.children
+                                     if cc.type in (
+                                         "expression_list",
+                                         "identifier")), None)
+                    names = left_names(left)
                     popped.update(names)
                     if any(cc.type == ":=" for cc in c.children):
                         declared.update(names)
@@ -2197,8 +2228,18 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         if node.type in ("function_declaration",
                          "method_declaration", "func_literal"):
             local_types = dict(local_types)
-            apply_params(node.child_by_field_name("parameters"),
-                         local_types)
+            params = node.child_by_field_name("parameters")
+            if params is None:
+                for c in node.children:
+                    if c.type == "parameter_list":
+                        params = c
+                    elif c.type == "function_type":
+                        params = c.child_by_field_name(
+                            "parameters") or next(
+                                (cc for cc in c.children
+                                 if cc.type == "parameter_list"),
+                                None)
+            apply_params(params, local_types)
             type_params = node.child_by_field_name(
                 "type_parameters")
             if type_params is not None:
@@ -2995,11 +3036,21 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             return names, names
         if node.type in ("if_expression", "while_expression"):
             condition = node.child_by_field_name("condition")
-            if condition is not None and \
-                    condition.type == "let_condition":
-                names = set(pattern_names(
-                    condition.child_by_field_name("pattern")))
-                return names, names
+            stack = [condition] if condition is not None else []
+            while stack:
+                cur = stack.pop()
+                if cur.type in ("let_condition", "let_expression"):
+                    pat = cur.child_by_field_name("pattern")
+                    if pat is None and cur.children:
+                        pat = cur.children[1] \
+                            if len(cur.children) > 1 else None
+                    names = set(pattern_names(pat))
+                    return names, names
+                # Only descend through boolean combinations, not
+                # into the then/else blocks (not under condition).
+                if cur.type in ("binary_expression",
+                                "parenthesized_expression"):
+                    stack.extend(cur.children)
             return None
         return None
 
@@ -3042,8 +3093,12 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             local_types.pop(nm, None)
         elif node.type == "closure_expression":
             local_types = dict(local_types)
-            for nm in pattern_names(
-                    node.child_by_field_name("parameters")):
+            params = node.child_by_field_name("parameters")
+            if params is None:
+                params = next((c for c in node.children
+                               if c.type == "closure_parameters"),
+                              None)
+            for nm in pattern_names(params):
                 local_types.pop(nm, None)
         if node.type == "impl_item":
             type_node = node.child_by_field_name("type")
