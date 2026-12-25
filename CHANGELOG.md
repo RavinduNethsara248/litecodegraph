@@ -35,6 +35,34 @@ All notable changes to litecodegraph. Format follows
 - **Quickstart actually run in CI**: `examples/demo/quickstart.py`
   is executed by the test suite, so the claim corrected below is
   true from this release on.
+- **Atomic force rebuild**: `--force` (and automatic rebuilds for
+  ID-version / project-root / config changes) used to DELETE the
+  existing graph and commit before scanning, so a failed rebuild
+  destroyed the last good index. Rebuilds now build a replacement
+  DB beside the target and atomically replace it only on success;
+  a failed or incomplete rebuild leaves the previous index intact
+  and queryable. Regression tests inject an extraction failure and
+  an unreadable file mid-rebuild.
+- **Unreadable files no longer silently damage the index**:
+  reindex reads are staged before any purge, so a changed file
+  that cannot be read keeps its previously indexed symbols/edges.
+  Index results now report `failed` (paths) and `complete`
+  (bool); the CLI warns on stderr. Incomplete directory traversal
+  is no longer mistaken for file deletion.
+- **Watch freshness parity**: watch snapshots hash file contents
+  (plus mtime_ns/size), so same-size edits with a preserved mtime
+  are detected, matching `index`. Root `go.mod` and
+  `.litecodegraph.json` are watched, and the baseline is taken
+  before the initial index so a change landing during it is not
+  absorbed silently.
+- **`show` withholds stale source**: if the file changed since
+  indexing (hash mismatch), `show` returns no source and flags
+  `stale: true` in JSON (a warning line in text) instead of
+  returning whatever now sits at the stored line range.
+- Deferred from this round: a dedicated read-only DB connection
+  for query paths (audit D01) — worthwhile, but it touches every
+  read path and legacy-DB handling, so it gets its own change
+  rather than riding along with index-integrity fixes.
 
 ## 0.5.1 — 2026-12-25
 

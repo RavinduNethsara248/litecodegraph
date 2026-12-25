@@ -21,6 +21,7 @@ import hashlib
 import time
 import re
 import posixpath
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -2608,7 +2609,13 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
     return deps
 
 
-def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
+class _ForceRebuildNeeded(Exception):
+    """Internal: an incremental run found the existing DB incompatible
+    (ID version, project root, or config fingerprint) and the rebuild
+    must go through the atomic temp-DB path in index_project()."""
+
+
+def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
     # Validate before opening (let alone pruning) any DB: a typo'd
     # project path walks zero files, and without this check the
     # prune pass would delete every row of an existing index and
@@ -2647,34 +2654,39 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         [_IMPORT_MAP, _go_mod], sort_keys=True).encode()).hexdigest()
 
     if not force:
-        # ID-version guard: a populated DB without the current
-        # id_version marker holds pre-qualification IDs (file::name).
-        # Force one full reindex so incremental/watch runs never mix
-        # old and new ID schemes.
-        row = cur.execute(
-            "SELECT value FROM meta WHERE key = 'id_version'").fetchone()
+        # Compatibility guards: a populated DB that is incompatible
+        # with an incremental run must be rebuilt from scratch — but
+        # never by clearing it in place (a failed rebuild would
+        # destroy the last good graph).  Raise and let index_project
+        # rebuild into a temp DB and atomically replace this one.
+        #   * ID version: pre-qualification IDs must not mix with
+        #     current qualified IDs.
+        #   * Project root: a DB bound to another project must never
+        #     be incrementally merged into (its files would be pruned
+        #     as "deleted" and its symbols mixed with this project's).
+        #     Also covers an explicit --db reused for a new project.
+        #   * Config fingerprint: go.mod / import-map changes can
+        #     stale stored edges invisibly to per-file invalidation.
+        meta = dict(cur.execute(
+            "SELECT key, value FROM meta WHERE key IN "
+            "('id_version', 'project_root', 'config_fingerprint')"
+        ).fetchall())
         has_symbols = cur.execute(
             "SELECT COUNT(*) FROM symbols").fetchone()[0] > 0
-        if has_symbols and (row is None or row[0] != ID_VERSION):
-            force = True
-        # Project-root guard: a populated DB bound to a different
-        # project root must never be incrementally merged into (the
-        # other project's files would be pruned as "deleted" and its
-        # symbols mixed with this project's).  Rebind with one full
-        # reindex instead.  This also covers an explicit --db reused
-        # for a different project.
-        root_row = cur.execute(
-            "SELECT value FROM meta WHERE key = 'project_root'").fetchone()
-        if has_symbols and root_row is not None and root_row[0] != project_dir:
-            force = True
-        config_row = cur.execute(
-            "SELECT value FROM meta WHERE key = 'config_fingerprint'"
-        ).fetchone()
-        if has_symbols and config_row is not None and \
-                config_row[0] != config_fingerprint:
-            force = True
+        if has_symbols and (
+                meta.get("id_version") != ID_VERSION
+                or (meta.get("project_root") is not None
+                    and meta["project_root"] != project_dir)
+                or (meta.get("config_fingerprint") is not None
+                    and meta["config_fingerprint"] != config_fingerprint)):
+            conn.close()
+            raise _ForceRebuildNeeded(project_dir)
 
     if force:
+        # Only reached on a fresh temp DB via _atomic_force_rebuild
+        # (or a brand-new DB): clearing here cannot destroy a prior
+        # graph, because the prior graph lives in a different file
+        # until the atomic replace.
         cur.execute("DELETE FROM edges")
         cur.execute("DELETE FROM symbols")
         cur.execute("DELETE FROM files")
@@ -2689,8 +2701,15 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         existing = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
 
     supported_exts = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
+    # Files that could not be read/stat'd this run.  Their previously
+    # indexed rows are preserved (never purged on a failed read) and
+    # they are surfaced in result["failed"] / result["complete"].
+    failed_reads: list[str] = []
+    walk_errors: list[str] = []
     py_files: list[str] = []
-    for root, dirs, files in os.walk(project_dir):
+    for root, dirs, files in os.walk(
+            project_dir,
+            onerror=lambda e: walk_errors.append(e.filename or str(e))):
         dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv")]
         for f in files:
             if Path(f).suffix.lower() in supported_exts:
@@ -2713,6 +2732,13 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     current_rel_paths = {os.path.relpath(f, project_dir)
                          for f in py_files}
     deleted_paths = set(existing.keys()) - current_rel_paths
+    if walk_errors:
+        # Incomplete traversal is not deletion: files under a
+        # directory we could not walk only *look* deleted.  Keep
+        # their rows and report the traversal failure instead.
+        failed_reads.extend(
+            os.path.relpath(p, project_dir) for p in walk_errors)
+        deleted_paths = set()
     if not force:
         for key, value in cur.execute(
                 "SELECT key, value FROM meta WHERE key LIKE 'deps:%' "
@@ -2753,13 +2779,20 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     code_cache: dict[str, str] = {}
     for full in py_files:
         rel = os.path.relpath(full, project_dir)
-        st = os.stat(full)
+        try:
+            st = os.stat(full)
+        except OSError:
+            # Vanished/unreadable between walk and stat: preserve any
+            # previously indexed rows, report, move on.
+            failed_reads.append(rel)
+            continue
         if rel in existing and not force and abs(st.st_mtime - existing[rel][0]) < 0.01:
             # mtime unchanged is not proof of unchanged content (git
             # checkout, touch -r): verify against the stored hash.
             try:
                 code = open(full, "r", errors="replace").read()
             except OSError:
+                failed_reads.append(rel)
                 continue
             file_hash = hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()
             if existing[rel][1] is not None and file_hash == existing[rel][1]:
@@ -2807,9 +2840,24 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
                 progress = True
     to_reindex.extend(invalidated)
 
-    # Purge old data for files being re-indexed
-    if to_reindex and not force:
-        rel_paths = [r[1] for r in to_reindex]
+    # Stage every read BEFORE purging anything: a file that cannot
+    # be read keeps its previously indexed symbols/edges and is
+    # reported in result["failed"], instead of being purged first
+    # and then silently dropped on the failed read.
+    staged = []
+    for full, rel, st in to_reindex:
+        code = code_cache.get(rel)
+        if code is None:
+            try:
+                code = open(full, "r", errors="replace").read()
+            except OSError:
+                failed_reads.append(rel)
+                continue
+        staged.append((full, rel, st, code))
+
+    # Purge old data only for files successfully staged above.
+    if staged and not force:
+        rel_paths = [r[1] for r in staged]
         # Purge symbols
         cur.executemany("DELETE FROM symbols WHERE file = ?", [(p,) for p in rel_paths])
         # Purge edges from these files
@@ -2818,13 +2866,7 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
             [(p, p) for p in rel_paths],
         )
 
-    for full, rel, st in to_reindex:
-        code = code_cache.get(rel)
-        if code is None:
-            try:
-                code = open(full, "r", errors="replace").read()
-            except OSError:
-                continue
+    for full, rel, st, code in staged:
         file_hash = hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()
         lang = detect_language(full) or "unknown"
         # Drop any persisted re-export/wildcard state for this file
@@ -2908,11 +2950,73 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         "go_edges_resolved": go_edges_resolved,
         "rust_edges_dropped": rust_edges_dropped,
         "invalidated": len(invalidated),
+        "failed": sorted(set(failed_reads)),
+        "complete": not failed_reads,
         "elapsed_s": round(elapsed, 2),
         "db": db_path,
         "project_root": project_dir,
         "indexed_at": indexed_at,
     }
+
+def _atomic_force_rebuild(project_dir: str, db_path: str,
+                          import_map: Optional[dict]) -> dict[str, Any]:
+    """Force-rebuild into a temp DB beside the target, then replace.
+
+    The previous graph stays intact and queryable until the new one
+    is complete: any failure during the rebuild (extraction error,
+    unreadable file, interruption) leaves the old DB untouched and
+    removes the temp file.  An incomplete rebuild (some files
+    unreadable) refuses to replace a prior index; with no prior
+    index it is kept and reported via result["failed"].
+    """
+    parent = os.path.dirname(os.path.abspath(db_path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=parent, prefix=".codegraph-rebuild-", suffix=".db")
+    os.close(fd)
+    had_prior = os.path.isfile(db_path)
+    try:
+        result = _index_project_in_place(
+            project_dir, tmp_path, force=True, import_map=import_map)
+        if had_prior and result.get("failed"):
+            raise OSError(
+                "force rebuild incomplete: could not read "
+                + ", ".join(result["failed"])
+                + "; previous index left untouched")
+        os.replace(tmp_path, db_path)
+    except BaseException:
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            try:
+                os.unlink(tmp_path + suffix)
+            except OSError:
+                pass
+        raise
+    result["db"] = db_path
+    return result
+
+
+def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
+    """Index a project, incrementally by default.
+
+    A force rebuild — explicit, or triggered by an incompatible
+    existing DB (ID version / project root / config fingerprint) —
+    is atomic: it builds a replacement DB beside the target and
+    swaps it in only on success, so a failed rebuild preserves the
+    prior graph.  Files that cannot be read keep their previously
+    indexed rows and are reported in result["failed"] with
+    result["complete"] False, never silently dropped.
+    """
+    resolved = str(Path(project_dir).expanduser().resolve())
+    db = (default_db_path(resolved) if db_path is None
+          else os.path.expanduser(db_path))
+    if force:
+        return _atomic_force_rebuild(resolved, db, import_map)
+    try:
+        return _index_project_in_place(
+            resolved, db, force=False, import_map=import_map)
+    except _ForceRebuildNeeded:
+        return _atomic_force_rebuild(resolved, db, import_map)
+
 
 # ── Query helpers ──────────────────────────────────────────────────────────────
 
@@ -3037,7 +3141,8 @@ def _ambiguous(symbol: str, matches: list, as_json: bool = False) -> str:
     return "\n".join(lines)
 
 
-def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = None) -> str:
+def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = None,
+                 stale_out: Optional[dict] = None) -> str:
     """Read source lines for a symbol from the file.
 
     Containment: the stored file path is DB-controlled, so it is
@@ -3047,6 +3152,12 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
     (legacy unbound DBs).  `../` escapes, absolute paths outside
     the root, and in-project symlinks pointing outside are all
     refused (empty source), never followed.
+
+    Freshness: when the file's current content hash differs from
+    the hash stored at index time, the stored line range may no
+    longer point at this symbol, so the source is withheld and
+    stale_out["stale"] is set (when a dict is passed) instead of
+    confidently returning the wrong lines.
     """
     cur = db_conn.cursor()
     cur.execute("SELECT file, line_start, line_end FROM symbols WHERE id=?", (sym_id,))
@@ -3079,11 +3190,25 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
     except ValueError:
         return ""
     try:
-        with open(candidate, "r") as f:
-            lines = f.readlines()
-        return "".join(lines[max(ls - 1, 0):le])
-    except (OSError, IndexError):
+        with open(candidate, "r", errors="replace") as f:
+            text = f.read()
+    except OSError:
         return ""
+    if stale_out is not None:
+        try:
+            hash_row = cur.execute(
+                "SELECT hash FROM files WHERE path = ?",
+                (file_path,)).fetchone()
+        except sqlite3.Error:
+            hash_row = None
+        if hash_row and hash_row[0]:
+            current_hash = hashlib.md5(
+                text.encode("utf-8", errors="replace")).hexdigest()
+            if current_hash != hash_row[0]:
+                stale_out["stale"] = True
+                return ""
+    lines = text.splitlines(keepends=True)
+    return "".join(lines[max(ls - 1, 0):le])
 
 # ── Query functions ────────────────────────────────────────────────────────────
 
@@ -3263,7 +3388,9 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> 
                         project_root = base
                         break
     
-    source = _read_source(conn, sym_id, project_root)
+    stale_out: dict = {}
+    source = _read_source(conn, sym_id, project_root, stale_out=stale_out)
+    stale = bool(stale_out.get("stale"))
 
     out = {
         "symbol": sym_id,
@@ -3274,11 +3401,15 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> 
         "callers": callers,
         "callees": callees,
         "source": source,
+        "stale": stale,
     }
     if as_json:
         return json.dumps(out, indent=2)
     qualified = sym_id.partition("::")[2] or name
     lines = [f"=== {qualified} ({file}:{ls}-{le}) ==="]
+    if stale:
+        lines.append("Warning: source changed since indexing; "
+                     "re-run `codegraph index` (source withheld).")
     if extends:
         lines.append(f"Extends: {', '.join(extends)}")
     if callers:
@@ -3392,13 +3523,19 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
 
     No external dependencies (no watchdog) — keeps the zero-infra promise.
     Polls the project tree every `interval` seconds and re-runs an
-    incremental index when mtimes change. Returns the number of reindexes.
+    incremental index when contents change.  Snapshots hash file
+    contents (plus mtime_ns/size), so watch has the same freshness
+    guarantee as `index`: a same-size edit with a preserved mtime is
+    still detected.  Root `go.mod` / `.litecodegraph.json` are
+    watched too, since they steer resolution.  Returns the number
+    of reindexes.
     """
     import time as _time
     project_dir = os.path.abspath(project_dir)
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
 
     supported = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
+    config_files = {"go.mod", ".litecodegraph.json"}
 
     def snapshot() -> dict:
         snap = {}
@@ -3406,14 +3543,32 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
             dirs[:] = [d for d in dirs if not d.startswith(".")
                       and d not in ("__pycache__", "node_modules", "venv", ".venv")]
             for f in files:
-                if Path(f).suffix.lower() in supported:
-                    full = os.path.join(root, f)
-                    snap[os.path.relpath(full, project_dir)] = os.stat(full).st_mtime
+                full = os.path.join(root, f)
+                rel = os.path.relpath(full, project_dir)
+                if Path(f).suffix.lower() not in supported \
+                        and rel not in config_files:
+                    continue
+                try:
+                    st = os.stat(full)
+                    with open(full, "rb") as fh:
+                        digest = hashlib.md5(fh.read()).hexdigest()
+                except OSError:
+                    # Vanished/unreadable mid-walk: omit it, so a
+                    # previously present file registers as changed
+                    # and the reindex reports it via result["failed"].
+                    continue
+                snap[rel] = (st.st_mtime_ns, st.st_size, digest)
         return snap
 
-    # Initial index + baseline
-    index_project(project_dir, db_path, force=False)
+    # Baseline BEFORE the initial index, then re-check: a change
+    # landing during that index is detected and reindexed, not
+    # silently absorbed into the baseline.
     baseline = snapshot()
+    index_project(project_dir, db_path, force=False)
+    current = snapshot()
+    if current != baseline:
+        index_project(project_dir, db_path, force=False)
+        baseline = current
     if not quiet:
         print(f"Watching {project_dir} → {db_path} (poll {interval}s, Ctrl-C to stop)")
 
@@ -3434,6 +3589,10 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
                     if result.get("indexed"):
                         note += f" ({result['indexed']} updated)"
                     print(note)
+                    if result.get("failed"):
+                        print("warning: could not read "
+                              + ", ".join(result["failed"])
+                              + " (previous index rows kept)")
                 baseline = current
             if once:
                 break
