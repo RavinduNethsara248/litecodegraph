@@ -2,7 +2,7 @@
 
 All notable changes to litecodegraph.
 
-## Unreleased
+## 0.5.0 — 2026-12-25
 
 ### Removed
 - **Dead modular split deleted**: `litecodegraph/db.py`,
@@ -131,6 +131,22 @@ All notable changes to litecodegraph.
   before qualified IDs carry no `id_version` marker and are
   force-reindexed once automatically on the next index/watch run, so old
   and new ID schemes never mix.
+- **Incremental indexing correctness**: edge purging on reindex/delete
+  uses exact-prefix matching instead of SQL `LIKE`, so touching
+  `a_b.py` no longer destroys `aXb.py`'s edges (`_`/`%` in filenames
+  are literal). Staleness is hash-verified: a file whose mtime is
+  unchanged but whose content changed is re-indexed. Incoming edges
+  to a deleted file are kept (they heal if the file returns, e.g. on
+  branch switch-back) rather than permanently dropped.
+- **Python relative imports**: `from .core import x` and
+  `from ..sub import y` resolve against the importing file's package.
+  (`from . import submodule` module-vs-symbol ambiguity remains
+  unresolved, as the README notes.)
+- **Documentation corrected**: the 0.4.0 changelog claimed features
+  that were never shipped (recursive-CTE blast, FTS triggers, MCP
+  pagination and extra tools, a `meta` migration); those claims are
+  removed with a dated correction note, and README examples/performance
+  claims were reconciled with the actual CLI.
 
 ## 0.4.0 — 2026-12-24
 
@@ -147,12 +163,12 @@ All notable changes to litecodegraph.
   connection cache). The FTS triggers and a `meta` table did exist in the
   tree, but only inside `litecodegraph/db.py` — part of an unfinished
   modular split that nothing imported, so they never ran; that dead code
-  has since been deleted (see Unreleased). In v0.4.0 itself none of those
+  has since been deleted (see 0.5.0 above). In v0.4.0 itself none of those
   features existed: `query_blast` is a Python loop, the MCP server exposes
   5 unpaginated tools, and FTS is rebuilt on each index (still true — core
   has no FTS triggers). Since v0.4.0 a `meta` table has genuinely been
   added to `core.py` (the `id_version`, `project_root`, and `indexed_at`
-  markers described under Unreleased) — that is new work, not the old
+  markers described under 0.5.0 above) — that is new work, not the old
   claim becoming true. The original entries have been removed so the
   changelog only claims what shipped.
 
