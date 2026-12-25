@@ -22,6 +22,7 @@ import json
 import sys
 import os
 
+from litecodegraph import __version__
 from litecodegraph.core import (
     default_db_path,
     connect,
@@ -132,6 +133,55 @@ def _rpc_error(rid, code, message):
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
 
+def _handle_message(msg):
+    """Handle one decoded JSON-RPC message.
+
+    Returns the response dict to send, or None for notifications.
+    A non-object message (`[]`, `"x"`, `42`, `null`, ...) is an
+    Invalid Request (-32600), never a crash: the stdio loop must
+    survive malformed input and keep serving later messages.
+    """
+    if not isinstance(msg, dict):
+        return _rpc_error(None, -32600, "Invalid Request: message must be a JSON object")
+
+    rid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params", {})
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return _rpc_error(rid, -32602, "Invalid params: params must be an object")
+
+    if method == "initialize":
+        return _rpc_result(rid, {
+            "protocolVersion": PROTOCOL,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "litecodegraph", "version": __version__},
+        })
+    if method == "ping":
+        return _rpc_result(rid, {})
+    if method == "tools/list":
+        return _rpc_result(rid, {"tools": TOOLS})
+    if method == "tools/call":
+        tool_name = params.get("name", "")
+        tool_args = params.get("arguments", {})
+        if tool_args is None:
+            tool_args = {}
+        if not isinstance(tool_args, dict):
+            return _rpc_error(rid, -32602, "Invalid params: arguments must be an object")
+        try:
+            result, is_error = _handle_tool(tool_name, tool_args)
+        except Exception as e:
+            result, is_error = f"ERROR: {e}", True
+        return _rpc_result(rid, {
+            "content": [{"type": "text", "text": result}],
+            "isError": is_error,
+        })
+    if method in ("notifications/initialized", "notifications/cancelled"):
+        return None
+    return _rpc_error(rid, -32601, f"Method not found: {method}")
+
+
 def main():
     """Stdio JSON-RPC loop (MCP protocol 2024-11-05)."""
     while True:
@@ -146,37 +196,9 @@ def main():
         except json.JSONDecodeError:
             print(json.dumps(_rpc_error(None, -32700, "Parse error")), flush=True)
             continue
-
-        rid = msg.get("id")
-        method = msg.get("method", "")
-        params = msg.get("params", {})
-
-        if method == "initialize":
-            print(json.dumps(_rpc_result(rid, {
-                "protocolVersion": PROTOCOL,
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "litecodegraph", "version": "0.3.1"},
-            })), flush=True)
-        elif method == "tools/list":
-            print(json.dumps(_rpc_result(rid, {"tools": TOOLS})), flush=True)
-        elif method == "tools/call":
-            tool_name = params.get("name", "")
-            tool_args = params.get("arguments", {})
-            try:
-                result, is_error = _handle_tool(tool_name, tool_args)
-                print(json.dumps(_rpc_result(rid, {
-                    "content": [{"type": "text", "text": result}],
-                    "isError": is_error,
-                })), flush=True)
-            except Exception as e:
-                print(json.dumps(_rpc_result(rid, {
-                    "content": [{"type": "text", "text": f"ERROR: {e}"}],
-                    "isError": True,
-                })), flush=True)
-        elif method in ("notifications/initialized", "notifications/cancelled"):
-            continue
-        else:
-            print(json.dumps(_rpc_error(rid, -32601, f"Method not found: {method}")), flush=True)
+        response = _handle_message(msg)
+        if response is not None:
+            print(json.dumps(response), flush=True)
 
 
 if __name__ == "__main__":
