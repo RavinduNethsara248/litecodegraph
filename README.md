@@ -10,7 +10,7 @@ Local, zero-cloud code-graph indexer for AI agents.
 
 ```
 $ codegraph index ~/my-project
-  ✓ 1,247 files | 18,902 symbols | 14,336 call edges | 0.8s
+  Indexed 1247 files | 18902 symbols | 14336 edges | 0.8s → ~/.codegraph/my-project.db
 
 $ codegraph blast format_tokens --hops 2
   1-hop: run_pipeline, main
@@ -132,13 +132,12 @@ Five tools: `codegraph_index`, `codegraph_search`, `codegraph_callers`,
 
 ## Performance
 
-| Project | Files | Symbols | Edges | Index time |
-|---|---|---|---|---|
-| headroom (2.2K files) | 2,228 | 28,837 | 22,253 | ~10s |
-| small demo (5 files) | 5 | 29 | 8 | <0.1s |
+Indexing is a single local pass (tree-sitter parse + SQLite batch inserts);
+queries are indexed SQLite lookups. No benchmark harness is published yet,
+so no index-time numbers are claimed here.
 
-Incremental indexing: re-running `index` on unchanged files skips them
-(mtime check). Use `--force` to clear and rebuild.
+Incremental indexing: re-running `index` skips unchanged files (mtime +
+content-hash check). Use `--force` to clear and rebuild.
 
 ## Architecture
 
@@ -147,7 +146,7 @@ litecodegraph/
   __init__.py      # version
   __main__.py      # python -m litecodegraph
   cli.py           # argparse CLI entry point
-  core.py          # DB schema, indexer, all query functions (860 lines)
+  core.py          # DB schema, indexer, all query functions
   mcp.py           # stdio JSON-RPC MCP server (5 tools)
   languages/       # language extractor modules (v0.1.0: stubs)
   tests/
