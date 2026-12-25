@@ -105,8 +105,42 @@ CREATE TABLE IF NOT EXISTS meta (
 # next index/watch run so old and new IDs never mix incrementally.
 ID_VERSION = "2"
 
+
+def _codegraph_dir() -> str:
+    return os.path.expanduser("~/.codegraph")
+
+
 def default_db_path(project_dir: str) -> str:
-    return os.path.expanduser(f"~/.codegraph/{Path(project_dir).resolve().name}.db")
+    """Default DB for a project, bound to its absolute root path.
+
+    The filename carries a hash of the resolved project root
+    (`<basename>-<hash>.db`), so two same-named projects in different
+    directories get distinct DBs instead of sharing (and pruning) one
+    `~/.codegraph/<basename>.db`.  The root is also stored in the DB's
+    `meta` table (`project_root`) and verified on lookup.
+    """
+    root = str(Path(project_dir).resolve())
+    digest = hashlib.sha256(root.encode("utf-8")).hexdigest()[:10]
+    name = Path(root).name or "root"
+    return os.path.join(_codegraph_dir(), f"{name}-{digest}.db")
+
+
+def _db_meta(db_path: str) -> dict:
+    """Read the `meta` table of an existing DB without modifying it.
+
+    Returns {} for a missing/unreadable/non-litecodegraph file, so
+    callers can treat it as unbound rather than trusting it.
+    """
+    try:
+        uri = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            return dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+
 
 def connect(db_path: str) -> sqlite3.Connection:
     db_path = os.path.expanduser(db_path)
@@ -155,14 +189,21 @@ def dotted_to_file(module: str) -> str:
     return module.replace(".", "/") + ".py"
 
 
-def load_import_map(path: Optional[str]) -> dict:
+def load_import_map(path: Optional[str],
+                    project_dir: Optional[str] = None) -> dict:
     """Load an import_map config.  Auto-detects `.litecodegraph.json` too.
+
+    Auto-detection looks at the project root (`project_dir`), never the
+    caller's cwd: indexing /path/to/project from elsewhere must use
+    that project's config, not whatever `.litecodegraph.json` happens
+    to sit in the current directory.  Without `project_dir` it falls
+    back to cwd for backward compatibility with direct callers.
 
     Accepts either {"import_map": {...}} or a bare {...}.
     """
     if path is None:
-        # auto-detect in cwd
-        cand = ".litecodegraph.json"
+        base = project_dir if project_dir is not None else os.getcwd()
+        cand = os.path.join(base, ".litecodegraph.json")
         if not os.path.exists(cand):
             return {}
         path = cand
@@ -1031,7 +1072,10 @@ def resolve_reexport_edges(symbols_set: set, edges: list) -> int:
 
 
 def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
-    project_dir = os.path.abspath(project_dir)
+    # Resolve (not just abspath) so the stored root, the default-DB
+    # hash, and _find_db's ancestry check all agree even when the
+    # project is reached through a symlinked path.
+    project_dir = str(Path(project_dir).resolve())
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
     conn = connect(db_path)
     cur = conn.cursor()
@@ -1046,6 +1090,16 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         has_symbols = cur.execute(
             "SELECT COUNT(*) FROM symbols").fetchone()[0] > 0
         if has_symbols and (row is None or row[0] != ID_VERSION):
+            force = True
+        # Project-root guard: a populated DB bound to a different
+        # project root must never be incrementally merged into (the
+        # other project's files would be pruned as "deleted" and its
+        # symbols mixed with this project's).  Rebind with one full
+        # reindex instead.  This also covers an explicit --db reused
+        # for a different project.
+        root_row = cur.execute(
+            "SELECT value FROM meta WHERE key = 'project_root'").fetchone()
+        if has_symbols and root_row is not None and root_row[0] != project_dir:
             force = True
 
     if force:
@@ -1069,7 +1123,9 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
 
     global _REEXPORTS, _IMPORT_MAP
     _REEXPORTS = {}
-    _IMPORT_MAP = import_map or {}
+    # import_map=None means auto-detect `.litecodegraph.json` at the
+    # project root (not cwd); pass {} to explicitly disable it.
+    _IMPORT_MAP = load_import_map(None, project_dir) if import_map is None else import_map
     all_symbols: list[Symbol] = []
     all_edges: list[Edge] = []
     all_files: list[tuple[str, str, float, int, str]] = []
@@ -1154,8 +1210,13 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     # Update FTS index
     cur.execute("DELETE FROM symbols_fts")
     cur.execute("INSERT INTO symbols_fts(rowid, name, file, kind) SELECT rowid, name, file, kind FROM symbols")
-    cur.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('id_version', ?)",
-                (ID_VERSION,))
+    indexed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    cur.executemany(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+        [("id_version", ID_VERSION),
+         ("project_root", project_dir),
+         ("indexed_at", indexed_at)],
+    )
     conn.commit()
     conn.close()
 
@@ -1168,19 +1229,54 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         "reexports_followed": reexports_followed,
         "elapsed_s": round(elapsed, 2),
         "db": db_path,
+        "project_root": project_dir,
+        "indexed_at": indexed_at,
     }
 
 # ── Query helpers ──────────────────────────────────────────────────────────────
 
-def _find_db(db_path: Optional[str] = None) -> str:
+def _find_db(db_path: Optional[str] = None,
+             cwd: Optional[str] = None) -> str:
+    """Resolve which DB a query should answer from.
+
+    An explicit `db_path` is used as-is.  Otherwise the DB must be
+    bound to the current directory or one of its ancestors: each
+    ancestor's path-hashed default DB is checked and its stored
+    `project_root` must match that ancestor.  The most recently
+    modified DB is never picked — answering from an unrelated project
+    silently is worse than erroring.
+    """
     if db_path:
         return os.path.expanduser(db_path)
-    cg_dir = os.path.expanduser("~/.codegraph")
-    dbs = [f for f in os.listdir(cg_dir) if f.endswith(".db")] if os.path.isdir(cg_dir) else []
-    if not dbs:
-        raise FileNotFoundError("No codegraph databases found. Run `codegraph index <project>` first.")
-    dbs.sort(key=lambda f: os.path.getmtime(os.path.join(cg_dir, f)), reverse=True)
-    return os.path.join(cg_dir, dbs[0])
+    start = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+    for ancestor in [start, *start.parents]:
+        candidate = default_db_path(str(ancestor))
+        if os.path.isfile(candidate) and \
+                _db_meta(candidate).get("project_root") == str(ancestor):
+            return candidate
+    cg_dir = _codegraph_dir()
+    legacy = []
+    if os.path.isdir(cg_dir):
+        # Pre-binding DBs are named plain `<basename>.db` (no root
+        # hash, no stored root): they may belong to any same-named
+        # project, so they are reported, never silently used.
+        legacy = sorted(
+            f for f in os.listdir(cg_dir)
+            if f.endswith(".db") and not re.search(r"-[0-9a-f]{10}\.db$", f))
+    msg = (
+        f"No codegraph database bound to {start} or any parent "
+        "directory. Run `codegraph index <project>` first, run the "
+        "query from inside the indexed project, or pass --db <path>."
+    )
+    if legacy:
+        msg += (
+            " Found legacy unbound database(s) in ~/.codegraph "
+            f"({', '.join(legacy)}); they predate project-root "
+            "binding and are not used automatically — re-run "
+            "`codegraph index <project>` to create a bound DB, or "
+            "pass the legacy file explicitly with --db."
+        )
+    raise FileNotFoundError(msg)
 
 
 def _open(db_path: Optional[str] = None) -> sqlite3.Connection:
@@ -1407,11 +1503,15 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> 
     cur.execute("SELECT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='extends'", (sym_id,))
     extends = [r[0].partition("::")[2] or r[0] for r in cur.fetchall()]
 
-    # Get project root from DB files - use the first file's actual location
+    # Project root stored at index time wins: source must be read
+    # from the indexed project, not from wherever the query runs.
+    # Only legacy DBs without the marker fall back to guessing.
+    root_row = cur.execute(
+        "SELECT value FROM meta WHERE key = 'project_root'").fetchone()
     cur.execute("SELECT path FROM files LIMIT 1")
     first_file = cur.fetchone()
-    project_root = os.getcwd()
-    if first_file:
+    project_root = root_row[0] if root_row else os.getcwd()
+    if first_file and not root_row:
         first_path = first_file[0]
         # Check if the file exists at relative path from cwd
         if os.path.exists(first_path):
@@ -1474,10 +1574,21 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
     n_syms  = cur.execute("SELECT COUNT(*) FROM symbols WHERE kind != 'file'").fetchone()[0]
     n_edges = cur.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
     edge_kinds = dict(cur.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind").fetchall())
-    out = {"files": n_files, "symbols": n_syms, "edges": n_edges, "edge_kinds": edge_kinds}
+    # Freshness/binding signal: which project this DB answers for and
+    # when it was last indexed (None for legacy unbound DBs).
+    meta = dict(cur.execute(
+        "SELECT key, value FROM meta WHERE key IN ('project_root', 'indexed_at')"
+    ).fetchall())
+    out = {"files": n_files, "symbols": n_syms, "edges": n_edges,
+           "edge_kinds": edge_kinds,
+           "project_root": meta.get("project_root"),
+           "indexed_at": meta.get("indexed_at")}
     if as_json:
         return json.dumps(out, indent=2)
-    return f"Files: {n_files}  Symbols: {n_syms}  Edges: {n_edges}  Kinds: {edge_kinds}"
+    return (f"Files: {n_files}  Symbols: {n_syms}  Edges: {n_edges}  "
+            f"Kinds: {edge_kinds}\n"
+            f"Project: {out['project_root'] or '(unbound legacy DB)'}  "
+            f"Indexed at: {out['indexed_at'] or 'unknown'}")
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
 

@@ -10,7 +10,7 @@ Local, zero-cloud code-graph indexer for AI agents.
 
 ```
 $ codegraph index ~/my-project
-  Indexed 1247 files | 18902 symbols | 14336 edges | 0.8s → ~/.codegraph/my-project.db
+  Indexed 1247 files | 18902 symbols | 14336 edges | 0.8s → ~/.codegraph/my-project-<root-hash>.db
 
 $ codegraph blast format_tokens --hops 2
   1-hop: run_pipeline, main
@@ -77,7 +77,20 @@ codegraph diff <before.db> <after.db> [--json]
 codegraph index <dir> --import-map <file.json>   # remap import prefixes
 ```
 
-Default DB path: `~/.codegraph/<project_name>.db`
+Default DB path: `~/.codegraph/<project_name>-<root-hash>.db`, where the
+hash is of the project's absolute root path — so two same-named projects
+in different directories get distinct DBs instead of sharing (and
+pruning) one. Each DB also stores its project root and last-indexed
+time (`stats` shows both). Bare queries (no `--db`) resolve the DB
+bound to the current directory or a parent directory; they never fall
+back to the most recently modified DB, so running a query outside an
+indexed project errors instead of silently answering from another
+project. Pass `--db <path>` to query a specific DB from anywhere.
+Databases from before root binding (`~/.codegraph/<project_name>.db`)
+are not used automatically — re-run `codegraph index <project>` to
+create a bound DB (or pass the old file explicitly with `--db`).
+Indexing a different project into an existing DB rebinds it with a full
+reindex rather than merging the two projects.
 
 Symbols are identified by qualified IDs: `file.py::Class.method` for
 Python/JS/TS methods (nested classes included, e.g.
@@ -110,7 +123,8 @@ on the next `index`/`watch` run.
 When a project's *import names* don't match its *filesystem layout* (a
 package `myorg` that lives under `crates/myorg/`, a monorepo, a `src/`
 layout with a different top-level name), drop a `.litecodegraph.json` at the
-project root — it's auto-detected — or pass `--import-map <file>`:
+project root — it's auto-detected there (not in the directory you
+run the command from) — or pass `--import-map <file>`:
 
 ```json
 { "import_map": { "myorg": "crates/myorg", "acme": "libs/acme" } }

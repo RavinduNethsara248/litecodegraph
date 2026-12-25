@@ -41,9 +41,9 @@ def main():
     # index
     p = sub.add_parser("index", help="Index a project into SQLite")
     p.add_argument("project", help="Project directory")
-    p.add_argument("--db", help="Output DB path (default: ~/.codegraph/<project>.db)")
+    p.add_argument("--db", help="Output DB path (default: ~/.codegraph/<project>-<root-hash>.db)")
     p.add_argument("--force", action="store_true", help="Clear tables before indexing")
-    p.add_argument("--import-map", help="Import-prefix remap JSON (default: auto-detect .litecodegraph.json)")
+    p.add_argument("--import-map", help="Import-prefix remap JSON (default: auto-detect .litecodegraph.json at the project root)")
     p.add_argument("--json", action="store_true")
 
     # callers
@@ -85,7 +85,7 @@ def main():
     # watch
     p = sub.add_parser("watch", help="Reindex incrementally when files change (polling)")
     p.add_argument("project", help="Project directory to watch")
-    p.add_argument("--db", help="DB path (default: ~/.codegraph/<project>.db)")
+    p.add_argument("--db", help="DB path (default: ~/.codegraph/<project>-<root-hash>.db)")
     p.add_argument("--interval", type=float, default=2.0, help="Poll interval seconds")
     p.add_argument("--once", action="store_true", help="Check one cycle then exit")
     p.add_argument("--quiet", action="store_true")
@@ -126,7 +126,7 @@ def main():
     # ── index ──
     if args.command == "index":
         db_path = args.db or default_db_path(args.project)
-        imap = load_import_map(getattr(args, "import_map", None))
+        imap = load_import_map(getattr(args, "import_map", None), args.project)
         result = index_project(args.project, db_path, force=args.force, import_map=imap)
         if args.json:
             print(json.dumps(result, indent=2))

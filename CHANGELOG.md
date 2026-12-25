@@ -5,6 +5,23 @@ All notable changes to litecodegraph.
 ## Unreleased
 
 ### Fixed
+- **Project-root binding + freshness** (audit finding 5): the default DB
+  is now `~/.codegraph/<project>-<root-hash>.db` (hash of the absolute
+  project root), so two same-named projects no longer share one DB and
+  prune each other. Each DB stores `project_root` and `indexed_at` in
+  `meta`; `stats` (text and JSON) reports both, and `show` reads source
+  from the stored root instead of guessing from the caller's cwd. Bare
+  queries resolve only the DB bound to the current directory or a
+  parent directory — the most-recently-modified DB is never picked, so
+  a query outside an indexed project errors with guidance instead of
+  silently answering from an unrelated project. Legacy unbound
+  `~/.codegraph/<project>.db` files are reported in that error but not
+  used automatically; re-run `codegraph index <project>` or pass `--db`
+  explicitly (explicit `--db` behavior is otherwise unchanged).
+  Indexing a different project into a bound DB rebinds it via a full
+  reindex instead of incrementally merging/pruning. `import_map`
+  auto-detection now looks for `.litecodegraph.json` at the project
+  root, not the caller's cwd (CLI, MCP, and `watch` included).
 - **Qualified symbol identity** (audit finding 3): Python/JS/TS method IDs
   are now `file::Container.name` (nested classes included), so same-named
   methods in different classes no longer merge into one symbol with merged

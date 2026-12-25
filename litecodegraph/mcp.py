@@ -59,14 +59,14 @@ TOOLS = [
         "codegraph_index",
         "Index a project directory into SQLite (tree-sitter + FTS5).",
         {"path": {"type": "string", "description": "Project directory to index", "required": True},
-         "db": {"type": "string", "description": "Output DB path (default: ~/.codegraph/<name>.db)"},
+         "db": {"type": "string", "description": "Output DB path (default: ~/.codegraph/<name>-<root-hash>.db, bound to the project root)"},
          "force": {"type": "boolean", "description": "Clear tables before indexing (default: false)"}},
     ),
     _tool_schema(
         "codegraph_search",
         "FTS5 full-text search over symbols.",
         {"query": {"type": "string", "description": "Search term", "required": True},
-         "db": {"type": "string"}},
+         "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(
         "codegraph_callers",
@@ -74,7 +74,7 @@ TOOLS = [
         "a qualified name ('Class.method'), or a full ID ('file.py::Class.method'); "
         "an ambiguous bare name reports all candidates with callers per candidate.",
         {"symbol": {"type": "string", "description": "Symbol name, qualified name, or full ID", "required": True},
-         "db": {"type": "string"}},
+         "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(
         "codegraph_blast",
@@ -82,12 +82,12 @@ TOOLS = [
         "An ambiguous bare name reports candidates instead of picking one.",
         {"target": {"type": "string", "description": "Symbol (bare, qualified, or full ID) or file path", "required": True},
          "hops": {"type": "integer", "description": "Max hops (default 2)"},
-         "db": {"type": "string"}},
+         "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(
         "codegraph_stats",
         "Index statistics: files, symbols, edges, per-language counts.",
-        {"db": {"type": "string"}},
+        {"db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
 ]
 
