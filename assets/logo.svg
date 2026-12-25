@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 200" role="img" aria-labelledby="title desc">
+  <title id="title">litecodegraph</title>
+  <desc id="desc">Local, zero-cloud code-graph indexer for AI agents. The mark is a graph whose nodes form angle brackets around a central node.</desc>
+  <defs>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#06b6d4"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#0891b2"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Mark: graph nodes forming < > around a central node -->
+  <g fill="none" stroke="url(#brand)" stroke-width="5" stroke-linecap="round">
+    <path d="M78 42 L38 100 L78 158"/>
+    <path d="M142 42 L182 100 L142 158"/>
+    <path d="M38 100 L182 100" stroke-opacity="0.45"/>
+    <path d="M78 42 L110 100 L142 158" stroke-opacity="0.3"/>
+    <path d="M142 42 L110 100 L78 158" stroke-opacity="0.3"/>
+  </g>
+  <g>
+    <circle cx="78" cy="42" r="10" fill="#06b6d4"/>
+    <circle cx="38" cy="100" r="10" fill="#0891b2"/>
+    <circle cx="78" cy="158" r="10" fill="#0ea5e9"/>
+    <circle cx="142" cy="42" r="10" fill="#818cf8"/>
+    <circle cx="182" cy="100" r="10" fill="#6366f1"/>
+    <circle cx="142" cy="158" r="10" fill="#7c7cf4"/>
+    <circle cx="110" cy="100" r="15" fill="#f59e0b"/>
+    <circle cx="110" cy="100" r="15" fill="none" stroke="#fbbf24" stroke-opacity="0.45" stroke-width="6"/>
+  </g>
+
+  <!-- Wordmark: mid-tone + gradient so it reads on light and dark GitHub -->
+  <text x="228" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="62" letter-spacing="-1.5"><tspan font-weight="400" fill="#8b949e">lite</tspan><tspan font-weight="700" fill="url(#word)">codegraph</tspan></text>
+  <text x="231" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20.5" fill="#8b949e">Local, zero-cloud code-graph indexer for AI agents</text>
+</svg>

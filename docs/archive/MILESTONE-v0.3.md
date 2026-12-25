@@ -1,3 +1,10 @@
+> **Archived.** This was the v0.3.0 milestone plan, kept for history.
+> All three features shipped; current behavior is documented in
+> [../how-it-works.md](../how-it-works.md) and the
+> [CHANGELOG](../../CHANGELOG.md). Note one plan detail that did not
+> ship as written: re-export following is always on (there is no
+> `--resolve-reexports` flag).
+
 # v0.3.0 Milestone
 
 Focus: close the "unresolvable import" gap that static resolution can't
