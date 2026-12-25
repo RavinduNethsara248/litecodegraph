@@ -631,3 +631,114 @@ def test_search_and_partial_qualified_lookup():
     assert "A.run" in search and "B.run" not in search, search
     assert "Outer.Inner.deep" in partial and "Ambiguous" not in partial
     assert blast["file"] == "mod.py" and blast["target"] == "mod.py::file"
+
+
+# ── project-root binding + freshness (audit finding 5) ────────────────────────
+from litecodegraph.core import default_db_path, _find_db
+
+
+def _mk_project(base, dirname, symbol):
+    proj = os.path.join(str(base), dirname)
+    os.makedirs(proj)
+    with open(os.path.join(proj, "mod.py"), "w") as f:
+        f.write(f"def {symbol}():\n    return 1\n")
+    return proj
+
+
+def test_same_basename_projects_get_distinct_bound_dbs(tmp_path, monkeypatch):
+    """Two projects both named `proj` must not share/prune one DB."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    proj_a = _mk_project(tmp_path / "a", "proj", "alpha_only")
+    proj_b = _mk_project(tmp_path / "b", "proj", "beta_only")
+    assert default_db_path(proj_a) != default_db_path(proj_b)
+
+    result_a = index_project(proj_a, force=True)
+    result_b = index_project(proj_b, force=True)
+    assert result_a["db"] != result_b["db"]
+
+    for result, proj, own, other in (
+            (result_a, proj_a, "alpha_only", "beta_only"),
+            (result_b, proj_b, "beta_only", "alpha_only")):
+        conn = connect(result["db"])
+        names = {r[0] for r in conn.execute("SELECT name FROM symbols")}
+        stats = json.loads(query_stats(conn, as_json=True))
+        conn.close()
+        assert own in names and other not in names, names
+        # Freshness/binding signal travels with the DB.
+        assert stats["project_root"] == os.path.realpath(proj)
+        assert stats["indexed_at"]
+
+
+def test_find_db_never_picks_unrelated_or_legacy_db(tmp_path, monkeypatch):
+    """Bare queries resolve by cwd ancestry only — never the newest DB,
+    and never a legacy unbound `<basename>.db`."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    proj = _mk_project(tmp_path / "a", "proj", "alpha_only")
+    result = index_project(proj, force=True)
+    # A legacy basename DB, newer than the bound one.
+    legacy = home / ".codegraph" / "proj.db"
+    connect(str(legacy)).close()
+    os.utime(legacy, None)
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    with pytest.raises(FileNotFoundError) as excinfo:
+        _find_db()
+    assert "--db" in str(excinfo.value)
+    assert "legacy" in str(excinfo.value)
+
+    # From inside the project (a subdirectory) it resolves to its DB.
+    sub = os.path.join(proj, "pkg")
+    os.makedirs(sub)
+    monkeypatch.chdir(sub)
+    assert _find_db() == result["db"]
+
+    # An explicit --db is used as-is, even from an unrelated cwd.
+    monkeypatch.chdir(elsewhere)
+    assert _find_db(str(legacy)) == str(legacy)
+
+
+def test_import_map_auto_detected_at_project_root_not_cwd(tmp_path, monkeypatch):
+    """`.litecodegraph.json` at the project root is used even when the
+    indexer runs from another directory (whose own config is ignored)."""
+    proj = tmp_path / "proj"
+    (proj / "crates" / "myorg" / "util").mkdir(parents=True)
+    (proj / "crates" / "myorg" / "util" / "proc.py").write_text(
+        "def proc(x):\n    return x + 1\n")
+    (proj / "app").mkdir()
+    (proj / "app" / "main.py").write_text(
+        "from myorg.util.proc import proc\n\ndef run():\n    return proc(1)\n")
+    (proj / ".litecodegraph.json").write_text(
+        json.dumps({"import_map": {"myorg": "crates/myorg"}}))
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    (decoy / ".litecodegraph.json").write_text(
+        json.dumps({"import_map": {"myorg": "wrong/place"}}))
+    monkeypatch.chdir(decoy)
+
+    db = str(tmp_path / "t.db")
+    index_project(str(proj), db, force=True)  # import_map=None: auto-detect
+    conn = connect(db)
+    rows = conn.execute(
+        "SELECT to_id FROM edges WHERE kind='calls'").fetchall()
+    conn.close()
+    assert any("crates/myorg/util/proc.py::proc" in r[0] for r in rows), rows
+    assert not any("wrong/place" in r[0] for r in rows), rows
+
+
+def test_rebinding_db_to_another_project_force_reindexes(tmp_path):
+    """Indexing project B into project A's DB replaces, never merges."""
+    proj_a = _mk_project(tmp_path / "a", "proj", "alpha_only")
+    proj_b = _mk_project(tmp_path / "b", "proj", "beta_only")
+    db = str(tmp_path / "shared.db")
+    index_project(proj_a, db, force=True)
+    index_project(proj_b, db)  # incremental, but bound to A
+    conn = connect(db)
+    names = {r[0] for r in conn.execute("SELECT name FROM symbols")}
+    root = conn.execute(
+        "SELECT value FROM meta WHERE key='project_root'").fetchone()[0]
+    conn.close()
+    assert "beta_only" in names and "alpha_only" not in names, names
+    assert root == os.path.realpath(proj_b)
