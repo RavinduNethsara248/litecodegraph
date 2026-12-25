@@ -4,6 +4,17 @@ All notable changes to litecodegraph.
 
 ## Unreleased
 
+### Removed
+- **Dead modular split deleted**: `litecodegraph/db.py`,
+  `litecodegraph/parsers/` (`__init__`, `common`, `go`, `jsts`, `python`,
+  `rust`), and `litecodegraph/languages/__init__.py` were an unfinished
+  extraction that nothing imported — the shipped code has always lived in
+  `core.py` (plus `cli.py`/`mcp.py`). Verified no importers or references
+  in code, tests, examples, `pyproject.toml`, or CI before removal.
+  Finishing the split would mean re-extracting from today's larger
+  `core.py`, a bigger and riskier change than deleting the stale copy;
+  it can be redone deliberately if wanted. No behavior change.
+
 ### Fixed
 - **Project-root binding + freshness** (audit finding 5): the default DB
   is now `~/.codegraph/<project>-<root-hash>.db` (hash of the absolute
@@ -54,13 +65,21 @@ All notable changes to litecodegraph.
 - GraphML export: removed invalid `<nodeList>`/`<edgeList>` wrappers.
 
 ### Corrected (2026-12-25 audit)
-- An earlier version of this section described features that were not in the
-  shipped code (recursive-CTE blast radius, external-content FTS5 triggers,
-  MCP pagination and `codegraph_callees`/`outline`/`implementors` tools, a
-  `meta` schema-version table, and an MCP connection cache). None of those
-  exist in v0.4.0: `query_blast` is a Python loop, the MCP server exposes
-  5 unpaginated tools, and FTS is rebuilt on each index. The entries have
-  been removed so the changelog only claims what shipped.
+- An earlier version of this section described features that were not in
+  the shipped code path (recursive-CTE blast radius, external-content FTS5
+  triggers, MCP pagination and `codegraph_callees`/`outline`/
+  `implementors` tools, a `meta` schema-version table, and an MCP
+  connection cache). The FTS triggers and a `meta` table did exist in the
+  tree, but only inside `litecodegraph/db.py` — part of an unfinished
+  modular split that nothing imported, so they never ran; that dead code
+  has since been deleted (see Unreleased). In v0.4.0 itself none of those
+  features existed: `query_blast` is a Python loop, the MCP server exposes
+  5 unpaginated tools, and FTS is rebuilt on each index (still true — core
+  has no FTS triggers). Since v0.4.0 a `meta` table has genuinely been
+  added to `core.py` (the `id_version`, `project_root`, and `indexed_at`
+  markers described under Unreleased) — that is new work, not the old
+  claim becoming true. The original entries have been removed so the
+  changelog only claims what shipped.
 
 ## 0.3.1 — 2026-12-24
 
