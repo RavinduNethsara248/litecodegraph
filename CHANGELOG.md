@@ -5,6 +5,8 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+## 0.5.2 — 2026-12-25
+
 ### Fixed
 - **Hero quickstart works as written**: the README example indexed
   `~/my-project` and then queried from the caller's cwd, where DB
