@@ -179,7 +179,6 @@ litecodegraph/
   cli.py           # argparse CLI entry point
   core.py          # DB schema, indexer, all query functions
   mcp.py           # stdio JSON-RPC MCP server (5 tools)
-  languages/       # language extractor modules (v0.1.0: stubs)
   tests/
     fixtures/demo/ # 5-file Python+JS test fixture
     test_indexer.py
