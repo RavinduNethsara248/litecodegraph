@@ -134,7 +134,8 @@ def main():
         try:
             watch_project(args.project, db_path=args.db,
                           interval=args.interval, once=args.once, quiet=args.quiet)
-        except (FileNotFoundError, NotADirectoryError, sqlite3.Error) as e:
+        except (FileNotFoundError, NotADirectoryError, OSError,
+                sqlite3.Error) as e:
             _fail(e)
         return
 
@@ -164,6 +165,10 @@ def main():
             result = index_project(args.project, db_path, force=args.force, import_map=imap)
         except (FileNotFoundError, NotADirectoryError, ValueError) as e:
             _fail(e, "check the project path and --import-map JSON")
+        except OSError as e:
+            # e.g. an incomplete force rebuild refusing to replace
+            # the previous index (unreadable files).
+            _fail(e, "fix the unreadable file(s) and re-run")
         except sqlite3.Error as e:
             _fail(f"database error: {e}", "try --force to rebuild the index")
         if args.json:
@@ -175,6 +180,12 @@ def main():
                 f"{result['edges']} edges | "
                 f"{result['elapsed_s']}s → {result['db']}"
             )
+            if result.get("failed"):
+                print("warning: could not read "
+                      + ", ".join(result["failed"])
+                      + " (previous index rows kept; "
+                        "index is incomplete)",
+                      file=sys.stderr)
         return
 
     # ── query commands ──

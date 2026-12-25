@@ -1746,3 +1746,144 @@ def test_example_quickstart_runs(capsys):
     assert "Indexed 2 files" in out, out
     assert "Blast radius of 'format_tokens'" in out, out
     assert "report" in out, out
+
+
+# ── index integrity: atomic force, unreadable files, watch parity ───────────
+# (Astra v2 C02/C03/C04 + show staleness C11)
+
+def _symbol_names(db):
+    conn = connect(db)
+    names = {r[0] for r in conn.execute(
+        "SELECT name FROM symbols WHERE kind='function'")}
+    conn.close()
+    return names
+
+
+def _unreadable(monkeypatch, filename):
+    """Make open() raise PermissionError for one filename only."""
+    import builtins
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+        if str(path).endswith(filename):
+            raise PermissionError(f"denied: {path}")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+
+def test_force_rebuild_failure_preserves_prior_graph(tmp_path, monkeypatch):
+    """C02: a force rebuild that blows up mid-extraction must leave
+    the previous graph intact (it builds into a temp DB and only
+    replaces on success)."""
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    conn.close()
+    assert _symbol_names(db) == {"alpha"}
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("extraction exploded")
+
+    monkeypatch.setattr(
+        "litecodegraph.core.extract_symbols_and_edges", boom)
+    with pytest.raises(RuntimeError):
+        index_project(str(proj), db, force=True)
+    assert _symbol_names(db) == {"alpha"}
+    leftovers = [p.name for p in tmp_path.iterdir()
+                 if p.name.startswith(".codegraph-rebuild-")]
+    assert leftovers == [], leftovers
+
+
+def test_force_rebuild_unreadable_file_preserves_prior_graph(
+        tmp_path, monkeypatch):
+    """C02+C03: an incomplete force rebuild refuses to replace a
+    prior index, and says why."""
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    conn.close()
+    _unreadable(monkeypatch, "mod.py")
+    with pytest.raises(OSError, match="previous index left untouched"):
+        index_project(str(proj), db, force=True)
+    monkeypatch.undo()
+    assert _symbol_names(db) == {"alpha"}
+
+
+def test_unreadable_changed_file_keeps_old_symbols_and_reports(
+        tmp_path, monkeypatch):
+    """C03: stage-before-purge — a changed file that cannot be read
+    keeps its old symbols, and the result reports the failure
+    instead of claiming success."""
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n",
+        "other.py": "def other():\n    return 2\n"})
+    conn.close()
+    target = proj / "mod.py"
+    target.write_text("def beta():\n    return 3\n")
+    later = target.stat().st_mtime + 10
+    os.utime(target, (later, later))
+    _unreadable(monkeypatch, "mod.py")
+    result = index_project(str(proj), db)  # incremental
+    monkeypatch.undo()
+    assert result["failed"] == ["mod.py"], result
+    assert result["complete"] is False, result
+    assert _symbol_names(db) == {"alpha", "other"}
+
+
+def test_watch_same_mtime_same_size_edit_detected(tmp_path, monkeypatch):
+    """C04: watch snapshots hash contents, so an edit that preserves
+    both size and mtime is still detected (index parity)."""
+    import time as _time
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    target = proj / "x.py"
+    target.write_text("def alpha():\n    return 1\n")
+    before = target.stat()
+    db_path = str(tmp_path / "w.db")
+
+    def edit_during_poll(_seconds):
+        target.write_text("def omega():\n    return 1\n")
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    monkeypatch.setattr(_time, "sleep", edit_during_poll)
+    reindexes = watch_project(str(proj), db_path=db_path, interval=0.2,
+                              once=True, quiet=True)
+    assert reindexes == 1
+    assert _symbol_names(db_path) == {"omega"}
+
+
+def test_watch_config_file_change_triggers_reindex(tmp_path, monkeypatch):
+    """C04: go.mod steers resolution, so watch must notice it
+    changing even when no source file does."""
+    import time as _time
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "x.py").write_text("def alpha():\n    return 1\n")
+    go_mod = proj / "go.mod"
+    go_mod.write_text("module demo\n")
+    db_path = str(tmp_path / "w.db")
+
+    def edit_during_poll(_seconds):
+        go_mod.write_text("module demo\n\ngo 1.21\n")
+
+    monkeypatch.setattr(_time, "sleep", edit_during_poll)
+    reindexes = watch_project(str(proj), db_path=db_path, interval=0.2,
+                              once=True, quiet=True)
+    assert reindexes == 1
+    assert _symbol_names(db_path) == {"alpha"}
+
+
+def test_show_withholds_stale_source(tmp_path):
+    """C11: after the source changes without reindexing, show must
+    not return lines from the stored range as if they were the
+    symbol — it withholds source and flags stale."""
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    fresh = json.loads(query_show(conn, "alpha", as_json=True))
+    assert fresh["stale"] is False and "def alpha" in fresh["source"]
+    (proj / "mod.py").write_text(
+        "# shifted\n# shifted\ndef alpha():\n    return 1\n")
+    stale = json.loads(query_show(conn, "alpha", as_json=True))
+    assert stale["stale"] is True, stale
+    assert stale["source"] == "", stale
+    assert "changed since indexing" in query_show(conn, "alpha")
+    conn.close()
