@@ -1029,3 +1029,607 @@ def test_go_external_imports_create_no_phantom_edges(tmp_path):
     assert ("main.go::main", "utils/utils.go::Compute") in edges, edges
     assert not any(t.startswith(("fmt::", "example.com/", "demo/utils::"))
                    for _, t in edges), edges
+
+
+# ── Python/Rust remainder + blast (Phase 3 PR C) ─────────────────────────────
+
+def _index_files(tmp_path, files):
+    proj = tmp_path / "proj"; proj.mkdir()
+    for name, text in files.items():
+        path = proj / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    db = str(tmp_path / "t.db")
+    index_project(str(proj), db, force=True)
+    return proj, db, connect(db)
+
+
+def test_python_wildcard_import_honors_all(tmp_path):
+    """from lib import * resolves names in __all__ (calls, method
+    calls, class bases) and nothing else: a public name excluded
+    from __all__, a private name, and a builtin get no edge, and no
+    __wildcard__ placeholder is ever stored."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": (
+            "__all__ = ['helper', 'Widget']\n"
+            "def helper():\n    return 1\n"
+            "def secret():\n    return 2\n"
+            "def _priv():\n    return 3\n"
+            "class Widget:\n"
+            "    def run(self):\n        return 4\n"
+            "class Hidden:\n    pass\n"),
+        "app.py": (
+            "from lib import *\n"
+            "def use():\n"
+            "    helper(); secret(); _priv(); print(1)\n"
+            "    return Widget().run()\n"
+            "class Mine(Widget):\n    pass\n"
+            "class Other(Hidden):\n    pass\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    extends = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='extends'")}
+    all_targets = [r[0] for r in conn.execute("SELECT to_id FROM edges")]
+    conn.close()
+    assert ("app.py::use", "lib.py::helper") in edges, edges
+    assert ("app.py::use", "lib.py::Widget.run") in edges, edges
+    assert ("app.py::Mine", "lib.py::Widget") in extends, extends
+    assert not any(t in ("lib.py::secret", "lib.py::_priv",
+                         "lib.py::Hidden") for t in all_targets), \
+        all_targets
+    assert not any(t.startswith("__wildcard__") for t in all_targets)
+
+
+def test_python_wildcard_import_public_exports_without_all(tmp_path):
+    """Without __all__, wildcard binds public top-level names only;
+    underscore names stay unbound.  A package wildcard follows the
+    __init__ re-export to the defining module."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": ("def helper():\n    return 1\n"
+                   "def _priv():\n    return 2\n"),
+        "pkg/__init__.py": "from .core import exported\n",
+        "pkg/core.py": "def exported():\n    return 3\n",
+        "app.py": ("from lib import *\n"
+                   "from pkg import *\n"
+                   "def use():\n    helper(); _priv(); exported()\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert ("app.py::use", "lib.py::helper") in edges, edges
+    assert ("app.py::use", "pkg/core.py::exported") in edges, edges
+    assert not any(t == "lib.py::_priv" for _, t in edges), edges
+
+
+def test_python_wildcard_dynamic_all_is_unresolved(tmp_path):
+    """A non-literal __all__ cannot be determined statically: the
+    call is explicitly unresolved, not guessed from public names."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": "__all__ = make_all()\ndef helper():\n    return 1\n",
+        "app.py": "from lib import *\ndef use():\n    helper()\n",
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not any(f == "app.py::use" for f, _ in edges), edges
+
+
+def test_python_class_bases_from_ast_superclasses(tmp_path):
+    """Bases come from the AST superclass list: Generic[T] contributes
+    Generic only (never T), metaclass=Meta contributes nothing (never
+    metaclass/Meta), and an attribute base resolves through its
+    module import."""
+    _, _, conn = _index_files(tmp_path, {
+        "mod.py": "class Base:\n    pass\n",
+        "app.py": (
+            "from typing import Generic, TypeVar\n"
+            "import mod\n"
+            "T = TypeVar('T')\n"
+            "class Meta(type):\n    pass\n"
+            "class Repo(Generic[T], mod.Base, metaclass=Meta):\n"
+            "    pass\n"
+            "class Plain(Generic[T]):\n    pass\n"
+            "class OnlyMeta(metaclass=Meta):\n    pass\n"),
+    })
+    extends = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='extends'")}
+    conn.close()
+    assert ("app.py::Repo", "typing.py::Generic") in extends, extends
+    assert ("app.py::Repo", "mod.py::Base") in extends, extends
+    assert ("app.py::Plain", "typing.py::Generic") in extends, extends
+    assert not any(t.rpartition("::")[2] in ("T", "Meta", "metaclass",
+                                             "type")
+                   for _, t in extends), extends
+    assert not any(f == "app.py::OnlyMeta" for f, _ in extends), extends
+
+
+def test_rust_nested_use_tree_produces_edges(tmp_path):
+    """use crate::helper::{square, cube as cb} edges square() to
+    helper.rs::square and cb() to the original helper.rs::cube;
+    external std imports and println! produce no phantom edge, while
+    a locally defined macro invocation does edge to the macro."""
+    _, _, conn = _index_files(tmp_path, {
+        "helper.rs": ("pub fn square(n: i32) -> i32 { n * n }\n"
+                      "pub fn cube(n: i32) -> i32 { n * n * n }\n"),
+        "main.rs": (
+            "use crate::helper::{square, cube as cb};\n"
+            "use std::collections::HashMap;\n"
+            "macro_rules! local_mac { () => {} }\n"
+            "fn main() {\n"
+            "    square(1); cb(2); println!(\"x\"); local_mac!();\n"
+            "    crate::helper::square(3);\n"
+            "    let _m = HashMap::new();\n"
+            "}\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert ("main.rs::main", "helper.rs::square") in edges, edges
+    assert ("main.rs::main", "helper.rs::cube") in edges, edges
+    assert ("main.rs::main", "main.rs::local_mac") in edges, edges
+    assert not any(t.startswith(("std", "helper.rs::cb"))
+                   or "println" in t or "HashMap" in t
+                   for _, t in edges), edges
+
+
+def test_rust_wildcard_use_is_unresolved(tmp_path):
+    """use helper::* binds names one file cannot enumerate: square()
+    through it gets no fabricated edge."""
+    _, _, conn = _index_files(tmp_path, {
+        "helper.rs": "pub fn square(n: i32) -> i32 { n * n }\n",
+        "main.rs": "use helper::*;\nfn main() { square(1); }\n",
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not any(f == "main.rs::main" for f, _ in edges), edges
+
+def test_rust_external_crates_create_no_phantom_edges(tmp_path):
+    """External crate paths are dropped by the index-time existence
+    check, like Go: `use external_crate::foo; foo()`, a serde_json
+    macro (imported or by path), and `crate::nonexistent::bar()`
+    fabricate no external_crate.rs::foo / serde_json.rs::json /
+    nonexistent.rs::bar edge, while a real local module call in
+    the same file still edges."""
+    _, _, conn = _index_files(tmp_path, {
+        "src/helper.rs": "pub fn square(n: i32) -> i32 { n * n }\n",
+        "src/main.rs": (
+            "use external_crate::foo;\n"
+            "use serde_json::json;\n"
+            "use crate::helper::square;\n"
+            "fn main() {\n"
+            "    foo(); json!({}); serde_json::json!({});\n"
+            "    external_crate::baz();\n"
+            "    crate::nonexistent::bar(); crate::nonexistent();\n"
+            "    square(1);\n"
+            "}\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    all_targets = [r[0] for r in conn.execute("SELECT to_id FROM edges")]
+    conn.close()
+    assert ("src/main.rs::main", "src/helper.rs::square") in edges, edges
+    assert not any("external_crate" in t or "serde_json" in t
+                   or "nonexistent" in t for t in all_targets), \
+        all_targets
+
+
+def test_rust_unknown_scoped_head_no_bare_fallback(tmp_path):
+    """An unknown scoped/macro head must not fall back to a bare
+    local/imported callee sharing the name: external_crate::square
+    is not the local square, serde_json::local_mac! is not the
+    local macro, and external::square is not the imported square.
+    Bare calls and an inline-module path still edge."""
+    _, _, conn = _index_files(tmp_path, {
+        "src/helper.rs": "pub fn square(n: i32) -> i32 { n * n }\n",
+        "src/other.rs": (
+            "use crate::helper::square;\n"
+            "pub fn go() { external::square(1); }\n"
+            "pub fn go_bare() { square(1); }\n"),
+        "src/main.rs": (
+            "mod helper;\nmod other;\n"
+            "macro_rules! local_mac { () => {} }\n"
+            "mod inner { pub fn deep() {} }\n"
+            "fn square(n: i32) -> i32 { n }\n"
+            "fn main() {\n"
+            "    external_crate::square(1);\n"
+            "    serde_json::local_mac!();\n"
+            "}\n"
+            "fn bare() { square(1); local_mac!(); }\n"
+            "fn inline_go() { inner::deep(); }\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    all_targets = [r[0] for r in conn.execute("SELECT to_id FROM edges")]
+    conn.close()
+    assert not any(f == "src/main.rs::main" for f, _ in edges), edges
+    assert not any(f == "src/other.rs::go" for f, _ in edges), edges
+    assert ("src/main.rs::bare", "src/main.rs::square") in edges, edges
+    assert ("src/main.rs::bare", "src/main.rs::local_mac") in edges, \
+        edges
+    assert ("src/other.rs::go_bare",
+            "src/helper.rs::square") in edges, edges
+    assert ("src/main.rs::inline_go", "src/main.rs::deep") in edges, \
+        edges
+    assert not any(t.startswith("__rust__") for t in all_targets)
+
+
+def test_rust_candidate_duplicates_deduped(tmp_path):
+    """When several candidate interpretations exist, only the
+    correct one is stored: inner::deep is the submodule file, not
+    the crate-root namesake, and crate::root_fn is the root whose
+    mod tree includes the caller (lib for a lib module, main for
+    a bin-only module), for scoped and imported calls alike."""
+    _, _, conn = _index_files(tmp_path, {
+        "src/lib.rs": (
+            "pub mod helper;\npub mod inner;\npub mod foo;\n"
+            "pub fn root_fn() {}\n"),
+        "src/main.rs": (
+            "mod binmod;\n"
+            "pub fn root_fn() {}\n"
+            "fn main() { crate::root_fn(); }\n"),
+        "src/helper.rs": (
+            "pub mod inner;\n"
+            "use crate::root_fn;\n"
+            "pub fn go() { inner::deep(); crate::root_fn(); }\n"
+            "pub fn go_imported() { root_fn(); }\n"),
+        "src/helper/inner.rs": "pub fn deep() {}\n",
+        "src/inner.rs": "pub fn deep() {}\n",
+        "src/foo.rs": "pub fn go() { inner::deep(); }\n",
+        "src/foo/inner.rs": "pub fn deep() {}\n",
+        "src/binmod.rs":
+            "pub fn go() { crate::root_fn(); }\n",
+        "src/loose.rs": "pub fn go() { inner::deep(); }\n",
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert ("src/helper.rs::go",
+            "src/helper/inner.rs::deep") in edges, edges
+    assert ("src/foo.rs::go", "src/foo/inner.rs::deep") in edges, \
+        edges
+    assert not any(t == "src/inner.rs::deep"
+                   and f in ("src/helper.rs::go", "src/foo.rs::go")
+                   for f, t in edges), edges
+    # No submodule candidate exists for loose.rs: the crate-root
+    # fallback still resolves.
+    assert ("src/loose.rs::go", "src/inner.rs::deep") in edges, edges
+    assert ("src/helper.rs::go", "src/lib.rs::root_fn") in edges, \
+        edges
+    assert ("src/helper.rs::go_imported",
+            "src/lib.rs::root_fn") in edges, edges
+    assert ("src/binmod.rs::go", "src/main.rs::root_fn") in edges, \
+        edges
+    assert ("src/main.rs::main", "src/main.rs::root_fn") in edges, \
+        edges
+    assert not any(t == "src/main.rs::root_fn"
+                   and f.startswith("src/helper.rs::")
+                   for f, t in edges), edges
+    assert not any(t == "src/lib.rs::root_fn"
+                   and f == "src/binmod.rs::go"
+                   for f, t in edges), edges
+
+
+def test_rust_self_super_file_as_module(tmp_path):
+    """self::/super:: follow file-as-module semantics: in
+    src/helper.rs, self::inner is src/helper/inner.rs; in
+    src/sub.rs, super::helper is src/helper.rs (not helper.rs at
+    the root); in src/foo/mod.rs, self::bar is src/foo/bar.rs and
+    super::root_fn is the crate-root file; in src/foo/bar.rs,
+    super::foo_fn is src/foo/mod.rs and super::super::root_fn the
+    root."""
+    _, _, conn = _index_files(tmp_path, {
+        "src/lib.rs": ("pub mod foo;\npub mod helper;\npub mod sub;\n"
+                       "pub fn root_fn() {}\n"),
+        "src/helper.rs": (
+            "pub mod inner;\n"
+            "pub fn top() {}\n"
+            "pub fn go() { self::inner::deep(); }\n"),
+        "src/helper/inner.rs": "pub fn deep() {}\n",
+        "src/sub.rs": "pub fn go() { super::helper::top(); }\n",
+        "src/foo/mod.rs": (
+            "pub mod bar;\n"
+            "pub fn foo_fn() {}\n"
+            "pub fn go() { self::bar::deep(); super::root_fn(); }\n"),
+        "src/foo/bar.rs": (
+            "pub fn deep() {}\n"
+            "pub fn go() { super::foo_fn(); "
+            "super::super::root_fn(); }\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert ("src/helper.rs::go",
+            "src/helper/inner.rs::deep") in edges, edges
+    assert ("src/sub.rs::go", "src/helper.rs::top") in edges, edges
+    assert ("src/foo/mod.rs::go",
+            "src/foo/bar.rs::deep") in edges, edges
+    assert ("src/foo/mod.rs::go",
+            "src/lib.rs::root_fn") in edges, edges
+    assert ("src/foo/bar.rs::go",
+            "src/foo/mod.rs::foo_fn") in edges, edges
+    assert ("src/foo/bar.rs::go",
+            "src/lib.rs::root_fn") in edges, edges
+    assert not any(t in ("helper.rs::top", "src/inner.rs::deep")
+                   for _, t in edges), edges
+
+
+def test_python_wildcard_shadowing_order(tmp_path):
+    """The last module-level binding wins: a local def or explicit
+    import before `from lib import *` is shadowed by the wildcard
+    when lib exports the name, stands when lib does not export it,
+    and shadows the wildcard when it comes after it.  An explicit
+    import between two wildcards stands when the later wildcard
+    does not export the name."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": ("def helper():\n    return 1\n"
+                   "class Widget:\n"
+                   "    def run(self):\n        return 1\n"),
+        "other.py": "def helper():\n    return 2\n",
+        "local_before.py": (
+            "def helper():\n    return 3\n"
+            "from lib import *\n"
+            "def use():\n    helper()\n"),
+        "explicit_before.py": (
+            "from other import helper\n"
+            "from lib import *\n"
+            "def use():\n    helper()\n"),
+        "local_after.py": (
+            "from lib import *\n"
+            "def helper():\n    return 3\n"
+            "def use():\n    helper()\n"),
+        "not_exported.py": (
+            "def secret():\n    return 3\n"
+            "from lib import *\n"
+            "def use():\n    secret(); helper()\n"),
+        "class_before.py": (
+            "class Widget:\n"
+            "    def run(self):\n        return 3\n"
+            "from lib import *\n"
+            "class Mine(Widget):\n    pass\n"
+            "def use():\n    return Widget().run()\n"),
+        "interleaved.py": (
+            "from lib import *\n"
+            "from other import helper\n"
+            "from lib import *\n"
+            "def use():\n    helper()\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    extends = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='extends'")}
+    conn.close()
+    assert ("local_before.py::use", "lib.py::helper") in edges, edges
+    assert ("explicit_before.py::use", "lib.py::helper") in edges, edges
+    assert ("local_after.py::use",
+            "local_after.py::helper") in edges, edges
+    assert ("not_exported.py::use",
+            "not_exported.py::secret") in edges, edges
+    assert ("not_exported.py::use", "lib.py::helper") in edges, edges
+    assert ("class_before.py::Mine", "lib.py::Widget") in extends, \
+        extends
+    assert ("class_before.py::use",
+            "lib.py::Widget.run") in edges, edges
+    # The second wildcard exports helper, so it shadows the
+    # explicit import between the two wildcards.
+    assert ("interleaved.py::use", "lib.py::helper") in edges, edges
+    assert not any(t == "other.py::helper" for _, t in edges), edges
+
+
+def test_python_conditional_or_nested_all_is_unresolved(tmp_path):
+    """A conditional/nested __all__ (inside if/try, mutated by
+    append, or assigned after a literal __all__ inside a block)
+    cannot be determined statically: wildcard calls are
+    unresolved, not resolved from public names as if there were
+    no __all__."""
+    _, _, conn = _index_files(tmp_path, {
+        "cond.py": ("if True:\n    __all__ = ['helper']\n"
+                    "def helper():\n    return 1\n"
+                    "def secret():\n    return 2\n"),
+        "tryall.py": ("try:\n    __all__ = ['helper']\n"
+                      "except Exception:\n    __all__ = []\n"
+                      "def helper():\n    return 1\n"
+                      "def secret():\n    return 2\n"),
+        "mutated.py": ("__all__ = ['helper']\n"
+                       "__all__.append('secret')\n"
+                       "def helper():\n    return 1\n"
+                       "def secret():\n    return 2\n"),
+        "app.py": ("from cond import *\n"
+                   "def use():\n    helper(); secret()\n"),
+        "app2.py": ("from tryall import *\n"
+                    "def use():\n    helper(); secret()\n"),
+        "app3.py": ("from mutated import *\n"
+                    "def use():\n    helper(); secret()\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not any(f.startswith(("app.py::", "app2.py::", "app3.py::"))
+                   for f, _ in edges), edges
+
+
+def test_python_immediate_reference_before_wildcard(tmp_path):
+    """An immediate module/class-body reference before
+    `from lib import *` executes cannot resolve through the
+    wildcard (or a later local def): only references after the
+    import, and deferred function-body references, bind through
+    it."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": (
+            "def helper():\n    return 1\n"
+            "class Widget:\n"
+            "    def run(self):\n        return 2\n"),
+        "app_module.py": "helper()\nfrom lib import *\n",
+        "app_local.py": (
+            "helper()\n"
+            "def helper():\n    return 3\n"
+            "from lib import *\n"),
+        "app_class.py": (
+            "class Early(Widget):\n    pass\n"
+            "class Body:\n"
+            "    x = helper()\n"
+            "    y = Widget().run()\n"
+            "    z = Widget.run()\n"
+            "from lib import *\n"
+            "def use():\n"
+            "    helper()\n"
+            "    return Widget().run()\n"
+            "class Late(Widget):\n    pass\n"),
+        "app_after.py": (
+            "from lib import *\n"
+            "helper()\n"
+            "class Late(Widget):\n    pass\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    extends = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='extends'")}
+    conn.close()
+    assert not any(f.startswith(("app_module.py::", "app_local.py::"))
+                   for f, _ in edges), edges
+    assert not any(f == "app_class.py::Body" for f, _ in edges), edges
+    assert not any(f == "app_class.py::Early" for f, _ in extends), \
+        extends
+    assert ("app_class.py::use", "lib.py::helper") in edges, edges
+    assert ("app_class.py::use", "lib.py::Widget.run") in edges, edges
+    assert ("app_class.py::Late", "lib.py::Widget") in extends, \
+        extends
+    assert ("app_after.py::file", "lib.py::helper") in edges, edges
+    assert ("app_after.py::Late", "lib.py::Widget") in extends, \
+        extends
+
+
+def test_python_unpacked_all_is_unresolved(tmp_path):
+    """An unpacked __all__ target (`__all__, _x = [...], 1`, a
+    starred or nested tuple target) is dynamic: wildcard calls
+    are unresolved, not resolved from public names.  A chained
+    plain target (`__all__ = _x = [...]`) stays determinable."""
+    _, _, conn = _index_files(tmp_path, {
+        "unpacked.py": (
+            "__all__, _x = ['helper'], 1\n"
+            "def helper():\n    return 1\n"
+            "def secret():\n    return 2\n"),
+        "starred.py": (
+            "[*__all__] = [['helper']]\n"
+            "def helper():\n    return 1\n"
+            "def secret():\n    return 2\n"),
+        "nested.py": (
+            "(__all__, _x), _y = (['helper'], 1), 2\n"
+            "def helper():\n    return 1\n"
+            "def secret():\n    return 2\n"),
+        "chained.py": (
+            "__all__ = _x = ['helper']\n"
+            "def helper():\n    return 1\n"
+            "def secret():\n    return 2\n"),
+        "app.py": ("from unpacked import *\n"
+                   "def use():\n    helper(); secret()\n"),
+        "app2.py": ("from starred import *\n"
+                    "def use():\n    helper(); secret()\n"),
+        "app3.py": ("from nested import *\n"
+                    "def use():\n    helper(); secret()\n"),
+        "app4.py": ("from chained import *\n"
+                    "def use():\n    helper(); secret()\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not any(f.startswith(("app.py::", "app2.py::",
+                                 "app3.py::"))
+                   for f, _ in edges), edges
+    assert ("app4.py::use", "chained.py::helper") in edges, edges
+    assert not any(t == "chained.py::secret" for _, t in edges), edges
+
+
+def test_incremental_wildcard_target_change_re_resolves_caller(tmp_path):
+    """Changing a wildcard target while the caller is unchanged
+    re-resolves the caller: incremental == force when the export
+    is renamed away, added, and when the target is deleted and
+    recreated.  The stale edge must not survive."""
+    proj, db, conn = _index_files(tmp_path, {
+        "lib.py": "def other():\n    return 0\n",
+        "app.py": "from lib import *\ndef use():\n    helper()\n",
+        "unrelated.py": "def x():\n    return 1\n"
+                        "def y():\n    return x()\n",
+    })
+    conn.close()
+
+    def edges_and_symbols(db_path):
+        c = connect(db_path)
+        result = (sorted(c.execute(
+            "SELECT from_id, to_id, kind FROM edges")),
+            sorted(c.execute("SELECT id FROM symbols")))
+        c.close()
+        return result
+
+    def check(label):
+        result = index_project(str(proj), db)  # incremental
+        force_db = str(tmp_path / "force.db")
+        index_project(str(proj), force_db, force=True)
+        assert edges_and_symbols(db) == edges_and_symbols(force_db), \
+            label
+        return result
+
+    # Export appears: the previously unresolved call gains an edge
+    # without app.py being touched.
+    (proj / "lib.py").write_text("def helper():\n    return 1\n")
+    result = check("export added")
+    assert result["invalidated"] >= 1, result
+    edges, _ = edges_and_symbols(db)
+    assert ("app.py::use", "lib.py::helper", "calls") in edges, edges
+
+    # Export renamed away: the stale edge drops.
+    (proj / "lib.py").write_text("def renamed():\n    return 1\n")
+    check("export renamed")
+    edges, _ = edges_and_symbols(db)
+    assert not any(f == "app.py::use" for f, _, _ in edges), edges
+
+    # Target deleted, then recreated with the export.
+    (proj / "lib.py").unlink()
+    check("target deleted")
+    (proj / "lib.py").write_text("def helper():\n    return 1\n")
+    check("target recreated")
+    edges, _ = edges_and_symbols(db)
+    assert ("app.py::use", "lib.py::helper", "calls") in edges, edges
+
+
+def test_incremental_rust_target_change_re_resolves_caller(tmp_path):
+    """The Rust existence check is index-time, so renaming the
+    target symbol while the caller is unchanged must drop the
+    caller's edge incrementally, exactly as a force index does."""
+    proj, db, conn = _index_files(tmp_path, {
+        "src/helper.rs": "pub fn square(n: i32) -> i32 { n * n }\n",
+        "src/main.rs": ("use crate::helper::square;\n"
+                        "fn main() { square(1); }\n"),
+    })
+    conn.close()
+    (proj / "src" / "helper.rs").write_text(
+        "pub fn renamed(n: i32) -> i32 { n * n }\n")
+    index_project(str(proj), db)  # incremental, caller unchanged
+    conn = connect(db)
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not any(f == "src/main.rs::main" for f, _ in edges), edges
+
+
+def test_blast_cycle_reports_each_node_once(tmp_path):
+    """a<->b cycle (plus a self-call and a 2-hop caller): each node
+    appears at its shortest hop only, never repeated across hops."""
+    _, _, conn = _index_files(tmp_path, {
+        "m.py": ("def a():\n    a(); b()\n"
+                 "def b():\n    a()\n"
+                 "def c():\n    b()\n"),
+    })
+    blast = json.loads(query_blast(conn, "a", hops=5, as_json=True))
+    conn.close()
+    assert blast["hops"]["1"] == ["b"], blast
+    assert blast["hops"]["2"] == ["c"], blast
+    seen = [n for hop in blast["hops"].values() for n in hop]
+    assert len(seen) == len(set(seen)) and "a" not in seen, blast
+
+
+def test_blast_wide_fanin_chunks_placeholders(tmp_path):
+    """1200 direct callers: the IN list is chunked, so blast neither
+    hits SQLite's bound-variable cap nor drops callers."""
+    db = str(tmp_path / "t.db")
+    conn = connect(db)
+    conn.execute(
+        "INSERT INTO symbols VALUES "
+        "('m.py::target', 'target', 'function', 'm.py', 1, 1)")
+    conn.executemany(
+        "INSERT INTO symbols VALUES (?, ?, 'function', 'm.py', 1, 1)",
+        [(f"m.py::c{i}", f"c{i}") for i in range(1200)])
+    conn.executemany(
+        "INSERT INTO edges VALUES (?, 'm.py::target', 'calls')",
+        [(f"m.py::c{i}",) for i in range(1200)])
+    conn.commit()
+    blast = json.loads(query_blast(conn, "target", hops=1, as_json=True))
+    conn.close()
+    assert len(blast["hops"]["1"]) == 1200, blast["hops"].keys()

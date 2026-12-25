@@ -16,6 +16,54 @@ All notable changes to litecodegraph.
   it can be redone deliberately if wanted. No behavior change.
 
 ### Fixed
+- **Python/Rust remainder + blast** (Phase 3 PR C): Python wildcard
+  imports now resolve — `from mod import *` calls and class bases
+  edge to the names `mod` actually exports (its literal `__all__`,
+  or public top-level names without one, following package
+  `__init__` re-exports); names it does not export, a non-literal
+  `__all__`, and external targets are explicitly unresolved
+  (placeholder edges are resolved or dropped at index time, never
+  stored; `_WILDCARD_IMPORTS` is read by that pass, not write-only).
+  Class bases come from the AST superclass list, so
+  `class Repo(Generic[T], metaclass=Meta)` extends `Generic` only —
+  no fabricated `extends metaclass` / `extends Meta` / `extends T`.
+  Rust `use` trees are walked recursively, so
+  `use crate::helper::{square, cube as cb}` edges `square()` and
+  `cb()` to `helper.rs::square` / `helper.rs::cube`; the dead
+  unreachable `struct_item`/`use_declaration` branches are deleted,
+  wildcard `use` and external macros/crates are unresolved (no
+  phantom edge), and local/imported macro invocations edge to the
+  macro. Blast radius keeps a visited set (each caller reported
+  once, at its shortest hop; cycles no longer repeat nodes) and
+  chunks its `IN (...)` placeholders. README downgrades Python
+  from "Full" to "Partial" with the remaining limitations named.
+  Follow-up review fixes on the same PR: Rust candidate edges are
+  dropped at index time when the target symbol does not exist
+  (external crates/macros and `crate::nonexistent` fabricate no
+  phantom edge, like Go), and `self::`/`super::` follow
+  file-as-module semantics (`src/helper.rs` submodules in
+  `src/helper/`, `super::` from `src/sub.rs` is `src/helper.rs`,
+  `mod.rs` layouts resolve). Python wildcard resolution honors
+  module binding order (an earlier local/explicit binding is
+  shadowed by a wildcard that exports the name and stands when it
+  does not; a conditional/nested/dynamic `__all__` is unresolved,
+  not a public-names fallback). Incremental indexing persists
+  per-file dependency tokens and re-resolves transitive importers
+  of changed/new/deleted files, so a wildcard (or Rust/Go) target
+  change with an unchanged caller matches a force index;
+  `index_project` also reports `rust_edges_dropped` and
+  `invalidated` counts. Re-review residuals: a Rust scoped/macro
+  path with an unknown head (`external_crate::square()`,
+  `serde_json::local_mac!()`) no longer falls back to a bare
+  local/imported callee sharing the name, and candidate
+  interpretations of one call site are deduped to the first
+  existing candidate in priority order (submodule before
+  crate-root namesake; `crate::root_fn` resolves to the
+  lib.rs/main.rs root whose `mod` tree includes the caller).
+  A Python immediate module/class-body reference before
+  `from mod import *` no longer resolves through the wildcard,
+  and an unpacked `__all__` target (`__all__, _x = [...], 1`)
+  is dynamic/unresolved instead of a public-names fallback.
 - **JS/TS + Go resolver honesty** (Phase 3 PR B): `.tsx` files are
   parsed with the TSX grammar (selected by extension), so JSX no
   longer eats symbols. `import {original as alias}` calls now edge
