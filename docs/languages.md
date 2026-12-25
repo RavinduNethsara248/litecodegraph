@@ -1,16 +1,19 @@
 # Language support
 
 Every language is **◐ Partial**: the common, statically resolvable
-cases produce real edges, and resolution is conservative in intent
-— many unresolvable targets produce *no* edge rather than a
-guessed one. That is not yet a guarantee: some import-derived
-edges can still point at symbols that were not indexed (for
-example a renamed JS default import or an import of a missing
-module), and some unknown-receiver calls are attributed by a
-unique-name heuristic. This page lists the known unresolved
-cases — if a construct is listed as unresolved, `callers`/`blast`
-will not see through it (see [how-it-works.md](how-it-works.md)).
-Absence of an edge is not proof that a call does not exist.
+cases produce real edges, and resolution is conservative and
+endpoint-validated — every stored edge references two indexed
+symbols, and an unresolvable reference is stored separately in
+`unresolved_edges` with a reason (`missing_module`,
+`missing_symbol`, `ambiguous_symbol`, `unknown_receiver`,
+`external`, `incomplete_index`), never as an edge and never
+guessed by unique name. `stats` counts unresolved references by
+reason; `export --format json` lists them. This page lists the
+known unresolved cases — if a construct is listed as unresolved,
+`callers`/`blast` will not see through it (see
+[how-it-works.md](how-it-works.md)). Absence of an edge is not
+proof that a call does not exist, and ◐ Partial resolution means
+a present edge is a strong hint, not a proof.
 
 | Language | Status |
 |---|---|
@@ -33,11 +36,16 @@ Details that matter:
 - Class bases come from the AST superclass list — keyword arguments
   (`metaclass=Meta`) and subscript type arguments (`Generic[T]`) are
   not bases, so they do not become `extends` edges.
-- `self.run()`, `ClassName.method()`, and `ClassName().method()`
-  resolve to the named class.
+- `self.run()`, `ClassName.method()`, `ClassName().method()`, and
+  `x = ClassName(); x.method()` resolve to the named class. An
+  unknown receiver (`client.send()`) is recorded
+  `unknown_receiver` even when exactly one class defines `send`.
 
-**Unresolved (no edge):** dynamic dispatch, conditional/dynamic
-`__all__`, and `from . import submodule` module-vs-symbol ambiguity.
+**Unresolved (no resolved edge):** dynamic dispatch,
+conditional/dynamic `__all__`, `from . import submodule`
+module-vs-symbol ambiguity, imports of missing modules/symbols
+(recorded `missing_module`/`missing_symbol`), and
+unknown-receiver calls.
 
 ## JavaScript / TypeScript — ◐ Partial
 
@@ -45,13 +53,18 @@ Details that matter:
 aliases — `import {original as alias}` edges to the original exported
 symbol), TSX (`.tsx` files are parsed with the TSX grammar).
 
-**Unresolved (no edge):** bare/external imports (`react`, `@org/pkg`)
-are unresolved — no `react.js::React` edges are invented for them,
-though an `import_map` prefix remap can still resolve them. There
-are no `require`, namespace-import, re-export, or heritage edges
-yet. Known exception to the conservative rule: a renamed default
-import, or an import of a missing module, can still produce an
-edge pointing at a symbol that was not indexed.
+**Unresolved (no resolved edge):** bare/external imports (`react`,
+`@org/pkg`) are unresolved — no `react.js::React` edges are
+invented for them, though an `import_map` prefix remap can still
+resolve them. There are no `require`, namespace-import, re-export,
+or heritage edges yet. A renamed default import
+(`import transform from "./math.js"` where the default export is
+`calculate`) does not yet resolve to the exported name; it is
+recorded unresolved (`missing_symbol`), as is an import of a
+missing module (`missing_module`). Unknown-receiver calls are
+recorded `unknown_receiver`, never attributed by unique name;
+`this.run()`, `new A().run()`, and `const x = new A(); x.run()`
+resolve.
 
 ## Go — ◐ Partial
 
@@ -60,10 +73,15 @@ Cross-package calls within the module resolve to real symbols through
 a package index (`go.mod` module path → package directory → real
 symbol ID, e.g. `utils/utils.go::Compute`).
 
-**Unresolved (no edge):** external, ambiguous, or missing packages
-produce no edge instead of a phantom target. If `go.mod` exists
-but cannot be read, it is not treated as absent: cross-package
-edges are dropped and the index is reported incomplete.
+**Unresolved (no resolved edge):** external, ambiguous, or missing
+packages are recorded unresolved (`external` /
+`ambiguous_symbol` / `missing_module` / `missing_symbol`) instead
+of a phantom target. If `go.mod` exists but cannot be read, it is
+not treated as absent: cross-package references are recorded
+`incomplete_index` and the index is reported incomplete.
+Unknown-receiver selector calls are recorded `unknown_receiver`;
+the enclosing method's receiver, a typed parameter, and
+`h := Handler{}; h.Serve()` resolve.
 
 ## Rust — ◐ Partial
 
@@ -73,17 +91,27 @@ cross-module calls with file-as-module `self::`/`super::` semantics
 (`main.rs`/`lib.rs` root, `mod.rs`, `helper.rs` submodules in
 `helper/`), and local/imported macro invocations.
 
-**Unresolved (no edge):** wildcard `use` is unresolved, and external
-crates/macros produce no edge and never fall back to a same-named
-local/imported callee. Candidate interpretations of one call site
+**Unresolved (no resolved edge):** wildcard `use` is unresolved,
+and external crates/macros produce no resolved edge and never fall
+back to a same-named local/imported callee (candidate references
+with no existing target are recorded `missing_module` /
+`missing_symbol`). Candidate interpretations of one call site
 dedupe at index time to the first existing target (submodule before
 crate-root namesake, lib/main by crate membership).
+Unknown-receiver calls are recorded `unknown_receiver`;
+`self.run()` inside `impl Trait for Type` resolves trait-aware
+(inherent and own-trait candidates only), as do typed parameters
+and `let w = Worker; w.run()`.
 
 ## Symbol ID shapes
 
 - Python / JS / TS: `file.py::Class.method` (nested classes included,
   e.g. `file.py::Outer.Inner.deep`)
 - Go / Rust: `file.go::Type::Method`, `file.rs::Type::method`
+- Rust trait impls: `file.rs::<Type as Trait>::method` (distinct
+  from the inherent `file.rs::Type::method`)
+- Module level: `file.py::@module` (synthetic sentinel; cannot
+  collide with a real `def file()`)
 
 See [how-it-works.md](how-it-works.md#qualified-symbol-ids) for how
 bare, qualified, and full-ID lookups behave, including ambiguity.

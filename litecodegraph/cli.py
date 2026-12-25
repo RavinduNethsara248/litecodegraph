@@ -181,6 +181,7 @@ def main():
                 f"Indexed {result['indexed']} files | "
                 f"{result['symbols']} symbols | "
                 f"{result['edges']} edges | "
+                f"{result.get('unresolved', 0)} unresolved | "
                 f"{result['elapsed_s']}s → {result['db']}"
             )
         if result.get("failed"):

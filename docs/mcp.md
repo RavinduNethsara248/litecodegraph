@@ -18,11 +18,11 @@ python -m litecodegraph.mcp
 
 | Tool | Arguments | What it returns |
 |---|---|---|
-| `codegraph_index` | `path` (required), `db`, `force` | Index a project directory into SQLite; returns the index result as JSON (files/symbols/edges counts, DB path). Default DB: `~/.codegraph/<name>-<root-hash>.db`, bound to the project root. |
+| `codegraph_index` | `path` (required), `db`, `force` | Index a project directory into SQLite; returns the index result as JSON (files/symbols/resolved-edges/unresolved counts, DB path). Default DB: `~/.codegraph/<name>-<root-hash>.db`, bound to the project root. |
 | `codegraph_search` | `query` (required), `db` | FTS5 full-text search over symbols: kind, qualified name, file and line. |
 | `codegraph_callers` | `symbol` (required), `db` | All symbols that call the given symbol. Accepts a bare name, a qualified name (`Class.method`), or a full ID (`file.py::Class.method`); an ambiguous bare name reports all candidates with callers per candidate. |
 | `codegraph_blast` | `target` (required), `hops` (default 2), `db` | N-hop blast radius: which symbols are affected by changes to a symbol (or file path). An ambiguous bare name reports candidates instead of picking one. |
-| `codegraph_stats` | `db` | Index statistics: files, symbols, edges, per-kind edge counts, project root, last-indexed time. |
+| `codegraph_stats` | `db` | Index statistics: files, symbols, resolved edges, unresolved reference count, per-kind edge counts, project root, last-indexed time. |
 
 For the query tools, omitting `db` resolves the DB bound to the server
 process's current directory or a parent directory — never another

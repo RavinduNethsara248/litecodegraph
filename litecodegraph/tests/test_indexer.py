@@ -640,7 +640,7 @@ def test_old_db_auto_force_reindex():
     assert result["indexed"] == 1, result
     assert "mod.py::ghost" not in ids, ids
     assert "mod.py::A.run" in ids and "mod.py::B.run" in ids, ids
-    assert version is not None and version[0] == "2"
+    assert version is not None and version[0] == "3"
 
 
 def test_explicit_container_mismatch_no_fallback():
@@ -682,7 +682,7 @@ def test_search_and_partial_qualified_lookup():
     conn.close(); shutil.rmtree(proj)
     assert "A.run" in search and "B.run" not in search, search
     assert "Outer.Inner.deep" in partial and "Ambiguous" not in partial
-    assert blast["file"] == "mod.py" and blast["target"] == "mod.py::file"
+    assert blast["file"] == "mod.py" and blast["target"] == "mod.py::@module"
 
 
 # ── project-root binding + freshness (audit finding 5) ────────────────────────
@@ -924,6 +924,9 @@ def test_read_source_containment_under_project_root(tmp_path):
     if link is not None:
         crafted.append(("link.py::link_escape", "link_escape", "link.py"))
     for sym_id, name, file_path in crafted:
+        conn.execute(
+            "INSERT OR IGNORE INTO files (path) VALUES (?)",
+            (file_path,))
         conn.execute(
             "INSERT OR REPLACE INTO symbols"
             " (id, name, kind, file, line_start, line_end)"
@@ -1178,10 +1181,18 @@ def test_python_class_bases_from_ast_superclasses(tmp_path):
     })
     extends = {(r[0], r[1]) for r in conn.execute(
         "SELECT from_id, to_id FROM edges WHERE kind='extends'")}
+    unresolved = {(r[0], r[1], r[2]) for r in conn.execute(
+        "SELECT from_id, raw_target, reason FROM unresolved_edges "
+        "WHERE kind='extends'")}
     conn.close()
-    assert ("app.py::Repo", "typing.py::Generic") in extends, extends
+    # typing.Generic is not indexed: unresolved (missing_module),
+    # never a dangling extends edge.
+    assert ("app.py::Repo", "typing.py::Generic",
+            "missing_module") in unresolved, unresolved
+    assert ("app.py::Plain", "typing.py::Generic",
+            "missing_module") in unresolved, unresolved
+    assert not any(t == "typing.py::Generic" for _, t in extends)
     assert ("app.py::Repo", "mod.py::Base") in extends, extends
-    assert ("app.py::Plain", "typing.py::Generic") in extends, extends
     assert not any(t.rpartition("::")[2] in ("T", "Meta", "metaclass",
                                              "type")
                    for _, t in extends), extends
@@ -1530,7 +1541,7 @@ def test_python_immediate_reference_before_wildcard(tmp_path):
     assert ("app_class.py::use", "lib.py::Widget.run") in edges, edges
     assert ("app_class.py::Late", "lib.py::Widget") in extends, \
         extends
-    assert ("app_after.py::file", "lib.py::helper") in edges, edges
+    assert ("app_after.py::@module", "lib.py::helper") in edges, edges
     assert ("app_after.py::Late", "lib.py::Widget") in extends, \
         extends
 
@@ -1672,6 +1683,7 @@ def test_blast_wide_fanin_chunks_placeholders(tmp_path):
     a one-hop version only ever queries a frontier of one."""
     db = str(tmp_path / "t.db")
     conn = connect(db)
+    conn.execute("INSERT INTO files (path) VALUES ('m.py')")
     conn.execute(
         "INSERT INTO symbols VALUES "
         "('m.py::target', 'target', 'function', 'm.py', 1, 1)")
@@ -1680,10 +1692,10 @@ def test_blast_wide_fanin_chunks_placeholders(tmp_path):
         [(f"m.py::c{i}", f"c{i}") for i in range(1200)]
         + [(f"m.py::u{i}", f"u{i}") for i in range(1200)])
     conn.executemany(
-        "INSERT INTO edges VALUES (?, 'm.py::target', 'calls')",
+        "INSERT INTO edges VALUES (?, 'm.py::target', 'calls', 'm.py')",
         [(f"m.py::c{i}",) for i in range(1200)])
     conn.executemany(
-        "INSERT INTO edges VALUES (?, ?, 'calls')",
+        "INSERT INTO edges VALUES (?, ?, 'calls', 'm.py')",
         [(f"m.py::u{i}", f"m.py::c{i}") for i in range(1200)])
     conn.commit()
     blast = json.loads(query_blast(conn, "target", hops=2, as_json=True))
@@ -1911,8 +1923,13 @@ def test_docs_do_not_promise_what_readme_qualified():
         assert "exactly as a force index would" not in text, name
     for name in ("docs/faq.md", "docs/how-it-works.md",
                  "docs/languages.md"):
-        assert "not yet a" in docs[name] and "guarantee" in docs[name], name
-        assert "unique-name heuristic" in docs[name], name
+        # Graph-integrity claim, qualified the same way everywhere:
+        # endpoint-validated edges + unresolved stored separately,
+        # unknown receivers never guessed, still not a proof.
+        flat = " ".join(docs[name].split())
+        assert "unresolved_edges" in flat, name
+        assert "unique-name heuristic" not in flat, name
+        assert "not proof" in flat, name
     assert "does **not** change the server's working" in docs["docs/mcp.md"]
     assert "your\nAI client controls" in docs["docs/faq.md"]
     # S02: the crafted-DB claim is qualified by how the DB was
@@ -1949,6 +1966,8 @@ def test_binding_checked_crafted_db_root_cannot_redirect_source_reads(
     conn.execute(
         "UPDATE meta SET value = ? WHERE key = 'project_root'",
         (str(secret_dir),))
+    conn.execute(
+        "INSERT OR IGNORE INTO files (path) VALUES ('secret.py')")
     conn.execute(
         "INSERT OR REPLACE INTO symbols"
         " (id, name, kind, file, line_start, line_end)"
@@ -2270,12 +2289,15 @@ def test_explicit_db_crafted_root_is_trusted_subject_to_hash_gate(
         "UPDATE meta SET value = ? WHERE key = 'project_root'",
         (str(secret_dir),))
     conn.execute(
+        "INSERT OR IGNORE INTO files (path) VALUES ('secret.py')")
+    conn.execute(
         "INSERT OR REPLACE INTO symbols"
         " (id, name, kind, file, line_start, line_end)"
         " VALUES ('secret.py::secret_fn', 'secret_fn', 'function',"
         " 'secret.py', 1, 2)")
     conn.execute(
-        "INSERT OR REPLACE INTO files (path, hash) VALUES (?, ?)",
+        "INSERT INTO files (path, hash) VALUES (?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET hash = excluded.hash",
         ("secret.py",
          hashlib.md5(secret_text.encode("utf-8")).hexdigest()))
     conn.commit()
@@ -2397,6 +2419,8 @@ def test_hash_lookup_accepts_either_absolute_or_relative_row(tmp_path):
     wrong = "0" * 32
     assert correct != wrong
     # Symbol recorded with an absolute in-project path.
+    conn.execute("INSERT OR IGNORE INTO files (path) VALUES (?)",
+                 (abs_path,))
     conn.execute("UPDATE symbols SET file = ? WHERE id = 'mod.py::alpha'",
                  (abs_path,))
     for rel_hash, abs_hash, status in (
@@ -2406,7 +2430,8 @@ def test_hash_lookup_accepts_either_absolute_or_relative_row(tmp_path):
         conn.execute("UPDATE files SET hash = ? WHERE path = 'mod.py'",
                      (rel_hash,))
         conn.execute(
-            "INSERT OR REPLACE INTO files (path, hash) VALUES (?, ?)",
+            "INSERT INTO files (path, hash) VALUES (?, ?) "
+            "ON CONFLICT(path) DO UPDATE SET hash = excluded.hash",
             (abs_path, abs_hash))
         conn.commit()
         shown = json.loads(query_show(conn, "alpha", as_json=True))
@@ -2423,3 +2448,672 @@ def test_hash_lookup_accepts_either_absolute_or_relative_row(tmp_path):
     shown = json.loads(query_show(conn, "alpha", as_json=True))
     assert shown["source_status"] == "fresh", shown
     conn.close()
+
+
+# ── graph integrity (PR B): owner_file, unresolved, FKs ─────────────────────
+
+def _unresolved(conn):
+    return {(r[0], r[1], r[2], r[3], r[4]) for r in conn.execute(
+        "SELECT from_id, raw_target, kind, reason, owner_file "
+        "FROM unresolved_edges")}
+
+
+def _all_edges(conn):
+    return {(r[0], r[1], r[2], r[3]) for r in conn.execute(
+        "SELECT from_id, to_id, kind, owner_file FROM edges")}
+
+
+def _assert_no_dangling(conn):
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    dangling = conn.execute(
+        "SELECT COUNT(*) FROM edges e "
+        "LEFT JOIN symbols f ON f.id = e.from_id "
+        "LEFT JOIN symbols t ON t.id = e.to_id "
+        "WHERE f.id IS NULL OR t.id IS NULL").fetchone()[0]
+    assert dangling == 0
+
+
+def test_dangling_candidates_land_in_unresolved_not_edges(tmp_path):
+    """C01: JS default-import rename and Python missing-module
+    imports produce no dangling edge; both are stored unresolved
+    with reasons, and stats/export surface them separately."""
+    from litecodegraph.core import export_graph
+    proj, db, conn = _index_files(tmp_path, {
+        "math.js": "export default function calculate(x) "
+                   "{ return x * 2; }\n",
+        "app.js": ("import transform from \"./math.js\";\n"
+                   "export function run() { return transform(5); }\n"),
+        "main.py": ("from missing_module import calculate\n\n"
+                    "def run():\n    return calculate(5)\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    stats = json.loads(query_stats(conn, as_json=True))
+    _assert_no_dangling(conn)
+    conn.close()
+    assert not any(to in ("math.js::transform",
+                          "missing_module.py::calculate")
+                   for _f, to, _k, _o in edges), edges
+    assert ("app.js::run", "math.js::transform", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("main.py::run", "missing_module.py::calculate", "calls",
+            "missing_module", "main.py") in unresolved, unresolved
+    assert stats["unresolved"] == len(unresolved) >= 2, stats
+    assert stats["unresolved_reasons"]["missing_module"] >= 1
+    exported = json.loads(export_graph(db, fmt="json"))
+    assert exported["unresolved_edges"], exported
+    assert all("owner_file" in e for e in exported["edges"])
+    assert not any(e["to"] == "math.js::transform"
+                   for e in exported["edges"])
+
+
+def test_unknown_receiver_unique_name_is_not_guessed(tmp_path):
+    """G08/C09 all paths: a unique same-named method does not
+    attribute an unknown-receiver call in Python, JS, Go, or
+    Rust; known receivers (constructor assignment, typed
+    parameter, Go receiver var) still resolve."""
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": (
+            "class LocalClient:\n"
+            "    def send(self):\n        return 1\n\n"
+            "def dispatch(client):\n"
+            "    client.send()\n"
+            "    send()\n"
+            "    known = LocalClient()\n"
+            "    known.send()\n"
+            "    known = make_client()\n"
+            "    known.send()\n"),
+        "app.js": (
+            "class LocalClient { send() { return 1; } }\n"
+            "function dispatch(client) {\n"
+            "  client.send();\n"
+            "  send();\n"
+            "  const known = new LocalClient();\n"
+            "  known.send();\n"
+            "}\n"),
+        "main.go": (
+            "package main\n\n"
+            "type Handler struct{}\n\n"
+            "func (h Handler) Serve() {}\n\n"
+            "func dispatch(x interface{ Serve() }) { x.Serve() }\n\n"
+            "func typed(h Handler) { h.Serve() }\n\n"
+            "func make() { h := Handler{}; h.Serve() }\n"),
+        "lib.rs": (
+            "struct Worker;\n"
+            "impl Worker { fn run(&self) -> i32 { 1 } }\n"
+            "struct Other;\n"
+            "fn dispatch(o: &Other) { o.run(); }\n"
+            "fn typed(w: &Worker) { w.run(); }\n"
+            "fn make() { let w = Worker; w.run(); }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Unknown receivers: unresolved, no guessed edge.
+    for frm, raw, owner in (
+            ("mod.py::dispatch", "client.send", "mod.py"),
+            ("app.js::dispatch", "client.send", "app.js"),
+            ("main.go::dispatch", "x.Serve", "main.go")):
+
+        assert (frm, raw, "calls", "unknown_receiver",
+                owner) in unresolved, unresolved
+    # Bare calls cannot invoke a method, even a unique one.
+    assert ("mod.py::dispatch", "send", "calls", "missing_symbol",
+            "mod.py") in unresolved, unresolved
+    assert ("app.js::dispatch", "send", "calls", "missing_symbol",
+            "app.js") in unresolved, unresolved
+    # Typed Rust receiver of a type without the method: missing,
+    # not unknown and not guessed to Worker's run.
+    assert ("lib.rs::dispatch", "o.run", "calls", "missing_symbol",
+            "lib.rs") in unresolved, unresolved
+    # Known receivers resolve (exactly the constructor/typed ones).
+    assert ("mod.py::dispatch", "mod.py::LocalClient.send",
+            "calls", "mod.py") in edges, edges
+    assert ("app.js::dispatch", "app.js::LocalClient.send",
+            "calls", "app.js") in edges, edges
+    assert ("main.go::typed", "main.go::Handler::Serve",
+            "calls", "main.go") in edges, edges
+    assert ("main.go::make", "main.go::Handler::Serve",
+            "calls", "main.go") in edges, edges
+    assert ("lib.rs::typed", "lib.rs::Worker::run",
+            "calls", "lib.rs") in edges, edges
+    assert ("lib.rs::make", "lib.rs::Worker::run",
+            "calls", "lib.rs") in edges, edges
+    # Reassignment to an unknown value invalidates Python evidence:
+    # the second known.send() is unresolved, not an extra edge
+    # (edge set dedupes, so the unresolved row is the proof).
+    assert ("mod.py::dispatch", "known.send", "calls",
+            "unknown_receiver", "mod.py") in unresolved, unresolved
+
+
+def test_module_sentinel_does_not_collide_with_def_file(tmp_path):
+    """G07: def file() and the synthetic module node coexist;
+    file() calls edge to the real function, blast by file path
+    targets @module, and search finds the real function."""
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": ("def file():\n    return 42\n\n"
+                   "def run():\n    return file()\n\n"
+                   "helper_value = file()\n"),
+    })
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    edges = _all_edges(conn)
+    blast = json.loads(query_blast(conn, "mod.py", as_json=True))
+    search = query_search(conn, "file")
+    show = json.loads(query_show(conn, "file", as_json=True))
+    _assert_no_dangling(conn)
+    conn.close()
+    assert "mod.py::file" in ids and "mod.py::@module" in ids, ids
+    assert ("mod.py::run", "mod.py::file", "calls",
+            "mod.py") in edges, edges
+    assert ("mod.py::@module", "mod.py::file", "calls",
+            "mod.py") in edges, edges
+    assert blast["target"] == "mod.py::@module", blast
+    assert "mod.py::file" in search or "file" in search
+    assert show["symbol"] == "mod.py::file", show
+
+
+def test_rust_trait_qualified_ids_and_trait_aware_self(tmp_path):
+    """G06: two traits' run() for one type are distinct symbols;
+    self.run() inside one trait impl resolves to that trait,
+    inherent stays separate, and an unknown receiver with two
+    trait candidates is ambiguous, never merged/guessed."""
+    proj, db, conn = _index_files(tmp_path, {
+        "lib.rs": (
+            "struct Worker;\n"
+            "trait Start { fn run(&self) -> i32; "
+            "fn go(&self) -> i32 { self.run() } }\n"
+            "trait Finish { fn run(&self) -> i32; }\n"
+            "impl Start for Worker {\n"
+            "    fn run(&self) -> i32 { self.helper() }\n"
+            "}\n"
+            "impl Finish for Worker {\n"
+            "    fn run(&self) -> i32 { 2 }\n"
+            "}\n"
+            "impl Worker {\n"
+            "    fn helper(&self) -> i32 { 3 }\n"
+            "    fn run(&self) -> i32 { 4 }\n"
+            "}\n"
+            "fn dispatch(w: &Worker) { w.run(); }\n"),
+    })
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert "lib.rs::<Worker as Start>::run" in ids, ids
+    assert "lib.rs::<Worker as Finish>::run" in ids, ids
+    assert "lib.rs::Worker::run" in ids, ids  # inherent, separate
+    # Trait default method self.run() -> the trait's own run.
+    assert ("lib.rs::Start::go", "lib.rs::Start::run",
+            "calls", "lib.rs") in edges, edges
+    # self.helper() inside impl Start -> inherent helper.
+    assert ("lib.rs::<Worker as Start>::run",
+            "lib.rs::Worker::helper", "calls", "lib.rs") in edges, edges
+    # Typed receiver, three eligible run() definitions: ambiguous.
+    assert ("lib.rs::dispatch", "w.run", "calls",
+            "ambiguous_symbol", "lib.rs") in unresolved, unresolved
+    assert not any(f == "lib.rs::dispatch" for f, _t, _k, _o in edges)
+
+
+def test_rust_implements_owner_file_drives_purge(tmp_path):
+    """G01: an implements edge declared in a third file is owned
+    by that file.  Reindexing the type file does not purge it;
+    deleting the impl file removes it; deleting the trait file
+    demotes it to unresolved instead of silently dropping it."""
+    proj, db, conn = _index_files(tmp_path, {
+        "src/lib.rs": "pub mod types;\npub mod traits;\npub mod impls;\n",
+        "src/types.rs": ("pub struct Worker;\n"
+                         "impl Worker { pub fn helper(&self) "
+                         "-> i32 { 3 } }\n"),
+        "src/traits.rs": "pub trait Start { fn run(&self) -> i32; }\n",
+        "src/impls.rs": ("use crate::traits::Start;\n"
+                         "use crate::types::Worker;\n"
+                         "impl Start for Worker {\n"
+                         "    fn run(&self) -> i32 "
+                         "{ self.helper() }\n}\n"),
+    })
+    edges = _all_edges(conn)
+    conn.close()
+    assert ("src/types.rs::Worker", "src/traits.rs::Start",
+            "implements", "src/impls.rs") in edges, edges
+
+    # Reindex only the type file (impls not invalidated: clear its
+    # stored deps) — the impl-owned edge must survive the purge
+    # of types.rs symbols.
+    conn = connect(db)
+    conn.execute("UPDATE meta SET value = '[]' "
+                 "WHERE key = 'deps:src/impls.rs'")
+    conn.commit(); conn.close()
+    (proj / "src/types.rs").write_text(
+        "pub struct Worker;\n"
+        "impl Worker { pub fn helper(&self) -> i32 { 4 } }\n")
+    index_project(str(proj), db)
+    conn = connect(db)
+    edges = _all_edges(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("src/types.rs::Worker", "src/traits.rs::Start",
+            "implements", "src/impls.rs") in edges, edges
+
+    # Deleting the trait file demotes, owned by the impl file.
+    os.unlink(proj / "src/traits.rs")
+    index_project(str(proj), db)
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert not any(k == "implements" for _f, _t, k, _o in edges)
+    assert ("src/types.rs::Worker", "src/traits.rs::Start",
+            "implements", "missing_module",
+            "src/impls.rs") in unresolved, unresolved
+
+    # Recreating the trait promotes/resolves it again.
+    (proj / "src/traits.rs").write_text(
+        "pub trait Start { fn run(&self) -> i32; }\n")
+    index_project(str(proj), db)
+    conn = connect(db)
+    assert ("src/types.rs::Worker", "src/traits.rs::Start",
+            "implements", "src/impls.rs") in _all_edges(conn)
+    conn.close()
+
+    # Deleting the impl file removes its owned edge; the type and
+    # trait symbols (other files' facts) remain.
+    os.unlink(proj / "src/impls.rs")
+    index_project(str(proj), db)
+    conn = connect(db)
+    edges = _all_edges(conn)
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    _assert_no_dangling(conn)
+    conn.close()
+    assert not any(k == "implements" for _f, _t, k, _o in edges)
+    assert "src/types.rs::Worker" in ids
+    assert "src/traits.rs::Start" in ids
+
+
+def test_incoming_edge_survives_target_reindex_as_unresolved(tmp_path):
+    """Deleting/renaming a target symbol demotes other owners'
+    incoming edges to unresolved (owner preserved) instead of
+    cascade-deleting them; recreating the target promotes."""
+    proj, db, conn = _index_files(tmp_path, {
+        "lib.py": "def helper():\n    return 1\n",
+        "app.py": ("from lib import helper\n\n"
+                   "def run():\n    return helper()\n"),
+    })
+    assert ("app.py::run", "lib.py::helper", "calls",
+            "app.py") in _all_edges(conn)
+    # Prevent app.py invalidation so the sweep, not re-extraction,
+    # is what handles the vanished target.
+    conn.execute("UPDATE meta SET value = '[]' "
+                 "WHERE key = 'deps:app.py'")
+    conn.commit(); conn.close()
+    (proj / "lib.py").write_text("def renamed():\n    return 1\n")
+    index_project(str(proj), db)
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert not any(t == "lib.py::helper" for _f, t, _k, _o in edges)
+    assert ("app.py::run", "lib.py::helper", "calls",
+            "missing_symbol", "app.py") in unresolved, unresolved
+    (proj / "lib.py").write_text("def helper():\n    return 2\n")
+    index_project(str(proj), db)
+    conn = connect(db)
+    assert ("app.py::run", "lib.py::helper", "calls",
+            "app.py") in _all_edges(conn)
+    assert not any(raw == "lib.py::helper"
+                   for _f, raw, _k, _r, _o in _unresolved(conn))
+    conn.close()
+
+
+def _legacy_v052_db(path, project_root):
+    """A v0.5.2-schema DB: no owner_file/unresolved/FKs, ::file
+    sentinel, dangling edges, id_version 2."""
+    raw = sqlite3.connect(path)
+    raw.executescript("""
+CREATE TABLE files (path TEXT PRIMARY KEY, language TEXT,
+    mtime REAL, size INTEGER, hash TEXT);
+CREATE TABLE symbols (id TEXT PRIMARY KEY, name TEXT, kind TEXT,
+    file TEXT, line_start INTEGER, line_end INTEGER);
+CREATE TABLE edges (from_id TEXT, to_id TEXT, kind TEXT,
+    PRIMARY KEY (from_id, to_id, kind));
+CREATE INDEX idx_edges_to ON edges(to_id);
+CREATE INDEX idx_edges_from ON edges(from_id);
+CREATE INDEX idx_sym_name ON symbols(name);
+CREATE INDEX idx_sym_file ON symbols(file);
+CREATE VIRTUAL TABLE symbols_fts USING fts5(name, file, kind);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+""")
+    raw.executemany("INSERT INTO files VALUES (?,?,?,?,?)", [
+        ("mod.py", "python", 1.0, 10, "h1"),
+        ("app.py", "python", 1.0, 10, "h2"),
+        ("lib.rs", "rust", 1.0, 10, "h3"),
+    ])
+    raw.executemany("INSERT INTO symbols VALUES (?,?,?,?,?,?)", [
+        ("mod.py::file", "file", "file", "mod.py", 1, 3),
+        ("mod.py::run", "run", "function", "mod.py", 1, 2),
+        ("app.py::main", "main", "function", "app.py", 1, 2),
+        ("lib.rs::Worker", "Worker", "struct", "lib.rs", 1, 1),
+        ("lib.rs::Start", "Start", "trait", "lib.rs", 1, 1),
+    ])
+    raw.executemany("INSERT INTO edges VALUES (?,?,?)", [
+        ("app.py::main", "mod.py::run", "calls"),
+        ("app.py::main", "mod.py::file", "calls"),
+        ("app.py::main", "missing.py::gone", "calls"),
+        ("app.py::main", "app.py::missing", "calls"),
+        ("lib.rs::Worker", "lib.rs::Start", "implements"),
+        ("ghost.py::x", "mod.py::run", "calls"),
+    ])
+    raw.executemany("INSERT INTO meta VALUES (?,?)", [
+        ("id_version", "2"), ("project_root", project_root),
+        ("index_complete", "1"), ("index_failed", "[]"),
+    ])
+    raw.execute("INSERT INTO symbols_fts(rowid, name, file, kind) "
+                "SELECT rowid, name, file, kind FROM symbols")
+    raw.commit(); raw.close()
+
+
+def test_v052_db_migrates_atomically_preserving_valid_rows(tmp_path):
+    """FK rebuild migration: valid data preserved, sentinel
+    renamed, dangling legacy edges moved to unresolved with
+    reasons, ownerless edge dropped+counted, FK check passes,
+    migration idempotent; a forced failure rolls back."""
+    db = str(tmp_path / "legacy.db")
+    _legacy_v052_db(db, str(tmp_path))
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    meta = dict(conn.execute("SELECT key, value FROM meta"))
+    _assert_no_dangling(conn)
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    conn.close()
+    assert "mod.py::@module" in ids and "mod.py::file" not in ids
+    assert ("app.py::main", "mod.py::run", "calls",
+            "app.py") in edges, edges
+    assert ("app.py::main", "mod.py::@module", "calls",
+            "app.py") in edges, edges
+    assert ("lib.rs::Worker", "lib.rs::Start", "implements",
+            "lib.rs") in edges, edges
+    assert ("app.py::main", "missing.py::gone", "calls",
+            "missing_module", "app.py") in unresolved, unresolved
+    assert ("app.py::main", "app.py::missing", "calls",
+            "missing_symbol", "app.py") in unresolved, unresolved
+    assert meta["migration_dropped_edges"] == "1", meta
+    assert meta["project_root"] == str(tmp_path)
+    # Idempotent: second connect does not re-migrate or lose rows.
+    conn = connect(db)
+    assert _all_edges(conn) == edges
+    assert _unresolved(conn) == unresolved
+    _assert_no_dangling(conn)
+    conn.close()
+
+    # Atomicity: a trigger aborting the migration's meta insert
+    # leaves the legacy DB untouched.
+    db2 = str(tmp_path / "legacy2.db")
+    _legacy_v052_db(db2, str(tmp_path))
+    raw = sqlite3.connect(db2)
+    raw.execute(
+        "CREATE TRIGGER boom BEFORE INSERT ON meta "
+        "WHEN NEW.key = 'migration_dropped_edges' "
+        "BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    raw.commit(); raw.close()
+    with pytest.raises(sqlite3.Error):
+        connect(db2)
+    raw = sqlite3.connect(db2)
+    cols = {r[1] for r in raw.execute("PRAGMA table_info(edges)")}
+    assert "owner_file" not in cols
+    assert raw.execute("SELECT COUNT(*) FROM edges").fetchone()[0] == 6
+    assert raw.execute(
+        "SELECT COUNT(*) FROM symbols WHERE id = 'mod.py::file'"
+    ).fetchone()[0] == 1
+    raw.close()
+
+
+def test_v052_db_index_upgrade_rebuilds_to_current_ids(tmp_path):
+    """Indexing a v0.5.2 DB upgrades it (ID scheme 3 force
+    rebuild): FK-clean, @module sentinel, dangling source
+    references unresolved rather than edges."""
+    proj = tmp_path / "proj"; proj.mkdir()
+    (proj / "mod.py").write_text("def run():\n    return 1\n")
+    (proj / "app.py").write_text(
+        "from mod import run\nfrom missing import gone\n\n"
+        "def main():\n    run()\n    return gone()\n")
+    db = str(tmp_path / "legacy.db")
+    _legacy_v052_db(db, str(proj.resolve()))
+    result = index_project(str(proj), db)
+    conn = connect(db)
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    unresolved = _unresolved(conn)
+    version = conn.execute(
+        "SELECT value FROM meta WHERE key = 'id_version'"
+    ).fetchone()[0]
+    _assert_no_dangling(conn)
+    conn.close()
+    assert version == "3"
+    assert "mod.py::@module" in ids and "mod.py::file" not in ids
+    assert ("app.py::main", "missing.py::gone", "calls",
+            "missing_module", "app.py") in unresolved, unresolved
+    assert result["unresolved"] >= 1
+
+
+def test_foreign_keys_enforced_without_cascade_destroying_incoming(
+        tmp_path):
+    """Endpoint FKs are deferred NO ACTION: a dangling insert
+    fails at commit; deleting a target file does not cascade
+    away another owner's incoming edge (commit fails instead);
+    deleting the owner file cascades only its own facts."""
+    proj, db, conn = _index_files(tmp_path, {
+        "lib.py": "def helper():\n    return 1\n",
+        "app.py": ("from lib import helper\n\n"
+                   "def run():\n    return helper()\n"),
+    })
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO edges VALUES "
+            "('app.py::run', 'lib.py::nope', 'calls', 'app.py')")
+        conn.commit()
+    conn.rollback()
+    # Deleting the target file: its symbols cascade, but the
+    # app-owned incoming edge is not cascade-deleted — the
+    # deferred FK makes the commit fail, edge still present.
+    conn.execute("DELETE FROM files WHERE path = 'lib.py'")
+    assert conn.execute(
+        "SELECT COUNT(*) FROM edges WHERE owner_file = 'app.py'"
+    ).fetchone()[0] == 1
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.commit()
+    conn.rollback()
+    # Deleting the owner file cascades its own edge; lib facts stay.
+    conn.execute("DELETE FROM files WHERE path = 'app.py'")
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM symbols WHERE file = 'lib.py'"
+    ).fetchone()[0] > 0
+    _assert_no_dangling(conn)
+    conn.close()
+
+
+def test_go_external_and_ambiguous_package_unresolved(tmp_path):
+    """Go placeholder failures carry reasons: stdlib external,
+    duplicate package definitions ambiguous, missing package
+    member missing_symbol — none stored as edges."""
+    proj, db, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "main.go": (
+            "package main\n\n"
+            "import (\n    \"fmt\"\n"
+            "    utils \"example.com/demo/utils\"\n)\n\n"
+            "func main() {\n"
+            "    fmt.Println(utils.Compute())\n"
+            "    utils.Missing()\n"
+            "}\n"),
+        "utils/a.go": "package utils\n\nfunc Compute() int { return 1 }\n",
+        "utils/b.go": "package utils\n\nfunc Compute() int { return 2 }\n",
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("main.go::main", "fmt::Println", "calls", "external",
+            "main.go") in unresolved, unresolved
+    assert ("main.go::main", "example.com/demo/utils::Compute",
+            "calls", "ambiguous_symbol", "main.go") in unresolved, \
+        unresolved
+    assert ("main.go::main", "example.com/demo/utils::Missing",
+            "calls", "missing_symbol", "main.go") in unresolved, \
+        unresolved
+    assert not any(f == "main.go::main" for f, _t, _k, _o in edges)
+
+
+def _graph_tables(db_path):
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return {
+            "files": sorted(conn.execute(
+                "SELECT path, language, size, hash FROM files")),
+            "symbols": sorted(conn.execute(
+                "SELECT id, name, kind, file, line_start, line_end "
+                "FROM symbols")),
+            "edges": sorted(conn.execute(
+                "SELECT from_id, to_id, kind, owner_file FROM edges")),
+            "unresolved": sorted(conn.execute(
+                "SELECT from_id, raw_target, kind, reason, owner_file "
+                "FROM unresolved_edges")),
+            "fk": conn.execute(
+                "PRAGMA foreign_key_check").fetchall(),
+        }
+    finally:
+        conn.close()
+
+
+def test_incremental_equals_force_across_edit_sequence(tmp_path):
+    """Differential: after every edit/delete/rename/recreate in a
+    multi-language fixture, incremental tables (symbols, edges,
+    unresolved, files) equal a from-scratch force index."""
+    proj = tmp_path / "proj"; proj.mkdir()
+    files = {
+        "lib.py": "def helper():\n    return 1\n",
+        "app.py": ("from lib import helper\n"
+                   "from missing import gone\n\n"
+                   "class Client:\n"
+                   "    def send(self):\n        return 1\n\n"
+                   "def run(client):\n"
+                   "    client.send()\n"
+                   "    helper()\n"
+                   "    return gone()\n"),
+        "math.js": "export default function calculate(x) "
+                   "{ return x * 2; }\n",
+        "app.js": ("import transform from \"./math.js\";\n"
+                   "export function run() { return transform(5); }\n"),
+        "src/lib.rs": "pub mod types;\npub mod traits;\npub mod impls;\n",
+        "src/types.rs": ("pub struct Worker;\n"
+                         "impl Worker { pub fn helper(&self) "
+                         "-> i32 { 3 } }\n"),
+        "src/traits.rs": "pub trait Start { fn run(&self) -> i32; }\n",
+        "src/impls.rs": ("use crate::traits::Start;\n"
+                         "use crate::types::Worker;\n"
+                         "impl Start for Worker {\n"
+                         "    fn run(&self) -> i32 "
+                         "{ self.helper() }\n}\n"),
+        "go.mod": "module example.com/demo\n",
+        "main.go": ("package main\n\n"
+                    "import (\n    \"fmt\"\n"
+                    "    utils \"example.com/demo/utils\"\n)\n\n"
+                    "func main() { fmt.Println(utils.Compute()) }\n"),
+        "utils/utils.go": ("package utils\n\n"
+                           "func Compute() int { return 1 }\n"),
+        "compute.go": ("package demo\n\n"
+                       "func RootCompute() int { return 1 }\n"),
+        "cmd/app/main.go": ("package main\n\n"
+                            "import demo \"example.com/demo\"\n\n"
+                            "func main() { demo.RootCompute() }\n"),
+    }
+    for name, text in files.items():
+        path = proj / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    inc_db = str(tmp_path / "inc.db")
+    force_db = str(tmp_path / "force.db")
+
+    def check(step):
+        index_project(str(proj), inc_db)
+        index_project(str(proj), force_db, force=True)
+        inc, force = _graph_tables(inc_db), _graph_tables(force_db)
+        assert inc["fk"] == [] and force["fk"] == [], step
+        for table in ("files", "symbols", "edges", "unresolved"):
+            assert inc[table] == force[table], (
+                step, table,
+                sorted(set(inc[table]) ^ set(force[table])))
+
+    check("initial")
+    (proj / "lib.py").write_text("def renamed():\n    return 1\n")
+    check("rename python helper")
+    (proj / "missing.py").write_text("def gone():\n    return 9\n")
+    check("create missing module")
+    os.unlink(proj / "math.js")
+    check("delete js module")
+    (proj / "math.js").write_text(
+        "export function transform(x) { return x * 3; }\n")
+    check("recreate js module with named export")
+    os.rename(proj / "app.py", proj / "app2.py")
+    check("rename caller file")
+    os.unlink(proj / "src/impls.rs")
+    check("delete rust impl file")
+    (proj / "src/impls.rs").write_text(files["src/impls.rs"])
+    check("recreate rust impl file")
+    os.unlink(proj / "src/traits.rs")
+    check("delete rust trait file")
+    (proj / "src/traits.rs").write_text(files["src/traits.rs"])
+    check("recreate rust trait file")
+    os.unlink(proj / "utils/utils.go")
+    check("delete go package file")
+    (proj / "utils/utils.go").write_text(
+        "package utils\n\nfunc Compute2() int { return 2 }\n")
+    check("recreate go package renamed symbol")
+    (proj / "app2.py").write_text(
+        "from lib import renamed\n\n"
+        "def run():\n    return renamed()\n")
+    check("edit caller to resolved reference")
+    os.unlink(proj / "lib.py")
+    check("delete python lib")
+    (proj / "compute.go").write_text(
+        "package demo\n\nfunc RootRenamed() int { return 1 }\n")
+    check("rename go module-root package symbol")
+
+
+def test_queries_and_diff_report_unresolved_additively(tmp_path):
+    """callers/blast/show/search keep working on the new schema;
+    diff reports unresolved movement; a legacy DB (no unresolved
+    table) still answers stats/export with unresolved unknown."""
+    from litecodegraph.core import diff_indexes, export_graph
+    proj, db, conn = _index_files(tmp_path, {
+        "lib.py": "def helper():\n    return 1\n",
+        "app.py": ("from lib import helper\n"
+                   "from missing import gone\n\n"
+                   "def run():\n    helper()\n    return gone()\n"),
+    })
+    assert "run in app.py" in query_callers(conn, "helper")
+    blast = json.loads(query_blast(conn, "helper", as_json=True))
+    assert blast["hops"]["1"], blast
+    show = json.loads(query_show(conn, "run", as_json=True))
+    assert show["symbol"] == "app.py::run", show
+    assert "helper" in query_search(conn, "helper")
+    stats = json.loads(query_stats(conn, as_json=True))
+    assert stats["unresolved"] == 1, stats
+    conn.close()
+
+    db2 = str(tmp_path / "after.db")
+    (proj / "missing.py").write_text("def gone():\n    return 9\n")
+    index_project(str(proj), db2, force=True)
+    diff = json.loads(diff_indexes(db, db2, as_json=True))
+    assert diff["unresolved_edges"]["removed"] == 1, diff
+    assert diff["edges"]["added"] == 1, diff
+    assert "Unresolved:" in diff_indexes(db, db2)
+
+    legacy = str(tmp_path / "legacy.db")
+    _legacy_v052_db(legacy, str(tmp_path))
+    from litecodegraph.core import connect_readonly
+    conn = connect_readonly(legacy)
+    stats = json.loads(query_stats(conn, as_json=True))
+    conn.close()
+    assert stats["unresolved"] is None, stats
+    exported = json.loads(export_graph(legacy, fmt="json"))
+    assert exported["unresolved_edges"] == []
+    assert exported["edges"][0]["owner_file"] is None

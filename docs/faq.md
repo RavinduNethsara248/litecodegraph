@@ -31,17 +31,20 @@ content-hash check — a hash the DB itself controls. Only pass
 ## Why is there no edge for a call I can see in the source?
 
 Usually because the target couldn't be resolved statically.
-Resolution is conservative in intent — many unresolvable targets
-produce no edge rather than a guessed one — but it is not yet a
-guarantee: some import-derived edges can still point at symbols
-that were not indexed (for example a renamed JS default import or
-an import of a missing module), and some unknown-receiver calls
-are attributed by a unique-name heuristic. Common unresolved
+Resolution is conservative and endpoint-validated: every stored
+edge references two indexed symbols, and an unresolvable
+reference (missing module/symbol, ambiguous name, unknown
+receiver, external package) is stored separately in
+`unresolved_edges` with a reason — `codegraph stats` counts them
+by reason and `codegraph export --format json` lists them — never
+as an edge and never guessed by unique name. Common unresolved
 cases, by language, are listed in [languages.md](languages.md) —
 e.g. Python dynamic dispatch, JS/TS bare/external imports
 (`react`), Go external packages, Rust wildcard `use` and external
 crates. Absence of an edge is not proof that a call does not
-exist, and presence of an edge is a strong hint, not a proof.
+exist, and presence of an edge is a strong hint, not a proof:
+resolution is still ◐ Partial, so an edge can be a
+statically-plausible attribution rather than a certainty.
 
 If your import names don't match your filesystem layout, an
 [import-prefix remap](how-it-works.md#import-prefix-remapping)
@@ -62,6 +65,14 @@ callers separately per candidate. Disambiguate with a qualified name
 - Databases from before qualified IDs are detected (no `id_version`
   marker) and force-reindexed once automatically on the next
   `index`/`watch` run.
+- Databases from before graph integrity (no `owner_file` /
+  `unresolved_edges`, `file::file` sentinel) are migrated
+  atomically when opened for writing: valid rows are preserved,
+  dangling legacy edges move to `unresolved_edges` with a reason,
+  and the next `index` force-reindexes once for the current ID
+  scheme (`file::@module`, trait-qualified Rust methods). Queries
+  are read-only and never migrate; on a legacy DB `stats` reports
+  `unresolved: null` (unknown) until it is indexed again.
 
 ## How fresh is the graph after I edit files?
 

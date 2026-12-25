@@ -5,7 +5,56 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+### Added
+- **Graph integrity: unresolved references are stored separately
+  from edges** (external audit C01/G01/G06–G08). Every candidate
+  reference is validated at insert: only references whose
+  endpoints both exist become `edges` rows; the rest land in a
+  new `unresolved_edges` table (`from_id`, `raw_target`, `kind`,
+  `reason`, `owner_file`) with reasons `missing_module`,
+  `missing_symbol`, `ambiguous_symbol`, `unknown_receiver`,
+  `external`, or `incomplete_index`. A renamed JS default import
+  and an import of a missing Python module therefore produce no
+  dangling edge. `stats` reports `unresolved` /
+  `unresolved_reasons` (additive; `null` on a legacy DB),
+  `export --format json` gains `unresolved_edges` and
+  `owner_file` per edge, `diff` reports unresolved movement, and
+  the index result gains `unresolved` / `edges_demoted` /
+  `unresolved_promoted`. GraphML contains resolved edges only.
+- **Owner-driven purge with foreign keys.** Edges and unresolved
+  rows carry `owner_file` (the declaration site's file — for a
+  Rust `implements` edge, the impl file). Reindexing/deleting a
+  file purges only facts it owns; incoming edges owned by other
+  files are demoted to `unresolved_edges` when their target
+  vanishes and promoted back when it reappears, never
+  cascade-deleted. Endpoint FKs are deferred `NO ACTION`;
+  `symbols.file` and `owner_file` cascade on file deletion.
+  Pre-integrity (v0.5.2) DBs are migrated atomically when opened
+  for writing — valid rows preserved, dangling legacy edges
+  moved to `unresolved_edges` with reasons, ownerless edges
+  dropped and counted in `meta.migration_dropped_edges` — and
+  force-reindexed once on the next index for the new ID scheme.
+  Queries remain read-only and never migrate.
+- **`@module` sentinel and trait-qualified Rust IDs** (ID scheme
+  3): module-level references use `file::@module`, so a real
+  `def file()` no longer collides with the synthetic file node;
+  Rust trait-impl methods are `file::<Type as Trait>::method`,
+  distinct per trait and from the inherent `Type::method`, and
+  `self.`/`Self::` resolution inside a trait impl is trait-aware.
+
 ### Fixed
+- **Unknown-receiver calls are never attributed by unique name**
+  (C09/G08, all languages): `client.send()` is recorded
+  `unknown_receiver` even when exactly one class defines `send`.
+  Known receivers still resolve: `self`/`this`, explicit
+  containers, constructor calls, straightforward local
+  assignment to a known constructor (`x = Client(); x.send()`
+  and JS/Go/Rust equivalents, invalidated on reassignment),
+  typed Go/Rust parameters, and the Go receiver variable.
+- **Incremental == force differential test**: a multi-language
+  fixture is edited/deleted/renamed/recreated step by step and
+  the incremental `symbols`/`edges`/`unresolved_edges`/`files`
+  tables are asserted equal to a force index after every step.
 - **Docs honesty pass, completed** (external audit D01–D04): the FAQ,
   how-it-works, and languages pages (plus issue/PR templates and
   CONTRIBUTING) no longer promise "never fabricates an edge",

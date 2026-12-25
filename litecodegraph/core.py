@@ -68,6 +68,26 @@ def detect_language(filename: str) -> Optional[str]:
     return lang_map.get(ext)
 
 # ── DB schema (with FTS5) ──────────────────────────────────────────────────────
+# Graph integrity (v0.6 surgical staging): `edges` holds only
+# resolved references whose endpoints both exist as symbols;
+# every other candidate reference lands in `unresolved_edges`
+# with a machine-readable reason instead of dangling in `edges`.
+# Each edge/unresolved row carries `owner_file` — the file whose
+# declaration site generated it — and purge is driven by owner,
+# never by the from_id prefix (a Rust `implements` edge is owned
+# by the impl file, not by the type's file).
+#
+# Foreign keys: symbols.file and edges/unresolved.owner_file
+# cascade on file deletion (deleting a file removes its own
+# symbols and the facts it owns).  edges.from_id/to_id are
+# DEFERRABLE INITIALLY DEFERRED NO ACTION — deliberately not
+# CASCADE: deleting/reindexing one file must not destroy
+# incoming edges owned by other files.  Within the indexing
+# transaction those edges may dangle temporarily; before commit
+# the indexer revalidates stored edges and demotes any whose
+# endpoint is gone to `unresolved_edges` (and promotes
+# unresolved rows whose concrete target now exists), so the
+# deferred FK check at commit is a backstop, not the mechanism.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
     path       TEXT PRIMARY KEY,
@@ -80,18 +100,32 @@ CREATE TABLE IF NOT EXISTS symbols (
     id        TEXT PRIMARY KEY,
     name      TEXT,
     kind      TEXT,
-    file      TEXT,
+    file      TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
     line_start INTEGER,
     line_end   INTEGER
 );
 CREATE TABLE IF NOT EXISTS edges (
-    from_id  TEXT,
-    to_id    TEXT,
-    kind     TEXT,
-    PRIMARY KEY (from_id, to_id, kind)
+    from_id    TEXT NOT NULL REFERENCES symbols(id)
+               ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+    to_id      TEXT NOT NULL REFERENCES symbols(id)
+               ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+    kind       TEXT NOT NULL,
+    owner_file TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+    PRIMARY KEY (from_id, to_id, kind, owner_file)
+);
+CREATE TABLE IF NOT EXISTS unresolved_edges (
+    from_id    TEXT NOT NULL,
+    raw_target TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    reason     TEXT NOT NULL,
+    owner_file TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+    PRIMARY KEY (from_id, raw_target, kind, reason, owner_file)
 );
 CREATE INDEX IF NOT EXISTS idx_edges_to   ON edges(to_id);
 CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_id);
+CREATE INDEX IF NOT EXISTS idx_edges_owner ON edges(owner_file);
+CREATE INDEX IF NOT EXISTS idx_unresolved_owner
+    ON unresolved_edges(owner_file);
 CREATE INDEX IF NOT EXISTS idx_sym_name   ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_sym_file   ON symbols(file);
 CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(name, file, kind);
@@ -102,10 +136,98 @@ CREATE TABLE IF NOT EXISTS meta (
 """
 
 # Symbol-ID scheme version.  1 = file::name (methods merged across
-# classes); 2 = file::Container.name.  A populated DB without this
-# marker predates qualification and is force-reindexed once on the
-# next index/watch run so old and new IDs never mix incrementally.
-ID_VERSION = "2"
+# classes); 2 = file::Container.name; 3 = @module sentinel (was
+# file::file, colliding with a real `def file()`) plus
+# trait-qualified Rust impl methods (file::<Type as Trait>::method).
+# A populated DB with an older marker is force-reindexed once on
+# the next index/watch run so old and new IDs never mix
+# incrementally.  Schema migration (connect()) preserves rows
+# where valid, but merged trait methods / a lost `def file()`
+# cannot be reconstructed from an old DB — only reindexing can.
+ID_VERSION = "3"
+
+# Synthetic module-level node per file.  `@` cannot appear in an
+# identifier in any supported language, so file::@module can
+# never collide with a real declaration (file::file could).
+MODULE_SENTINEL = "@module"
+
+# Internal placeholder for a reference the extractor/resolver
+# already knows is unresolved (unknown receiver, ambiguous bare
+# name, external/missing placeholder target): the to_id carries
+# JSON {"raw": spelling-or-candidate, "reason": ...} and the
+# validate-then-split step at insert turns it into an
+# unresolved_edges row.  Placeholders are never stored in edges.
+UNRESOLVED_PREFIX = "__unresolved__::"
+
+# unresolved_edges.reason taxonomy (stable, machine-readable):
+#   external          target is outside the project (known import)
+#   missing_module    target file/module is not in the index
+#   missing_symbol    target file is indexed, symbol is not
+#   ambiguous_symbol  several eligible symbols; none chosen
+#   unknown_receiver  receiver type not established; not guessed
+#   incomplete_index  resolution config unreadable (e.g. go.mod)
+
+
+def _unresolved_target(raw: str, reason: str) -> str:
+    return UNRESOLVED_PREFIX + json.dumps(
+        {"raw": raw, "reason": reason}, separators=(",", ":"))
+
+
+def _parse_unresolved_target(to_id: str) -> Optional[tuple]:
+    if not to_id.startswith(UNRESOLVED_PREFIX):
+        return None
+    try:
+        spec = json.loads(to_id[len(UNRESOLVED_PREFIX):])
+    except ValueError:
+        return (to_id, "missing_symbol")
+    if isinstance(spec, dict) and isinstance(spec.get("raw"), str):
+        return (spec["raw"], str(spec.get("reason") or "missing_symbol"))
+    return (to_id, "missing_symbol")
+
+
+def _classify_missing(raw_target: str, files_set: set) -> str:
+    """Reason for a concrete candidate ID whose endpoint is absent.
+
+    One classifier shared by insert-time split, the stored-edge
+    sweep, and legacy migration, so the same reference gets the
+    same reason whether it was just extracted (force) or demoted
+    after its target was deleted/renamed (incremental).  A Go
+    target whose package directory still has indexed files is a
+    missing symbol, not a missing module, matching the Go
+    resolver's package-level view.
+    """
+    target_file, sep, _qualified = raw_target.partition("::")
+    if not sep:
+        return "missing_symbol"
+    if target_file in files_set:
+        return "missing_symbol"
+    if target_file.endswith(".go"):
+        pkg_dir = posixpath.dirname(target_file.replace("\\", "/"))
+        prefix = (pkg_dir + "/") if pkg_dir else ""
+        if any(f.startswith(prefix) and f.endswith(".go")
+               and "/" not in f[len(prefix):] for f in files_set):
+            return "missing_symbol"
+    return "missing_module"
+
+
+def _split_candidate(frm: str, to: str, kind: str, owner: str,
+                     symbols_set: set, files_set: set) -> tuple:
+    """Validate one candidate reference.
+
+    Returns ("edge", (from, to, kind, owner)) when both endpoints
+    exist, else ("unresolved", (from, raw, kind, reason, owner)).
+    This is the single gate every stored edge passes through.
+    """
+    parsed = _parse_unresolved_target(to)
+    if parsed is not None:
+        raw, reason = parsed
+        return ("unresolved", (frm, raw, kind, reason, owner))
+    if frm in symbols_set and to in symbols_set:
+        return ("edge", (frm, to, kind, owner))
+    missing = to if frm in symbols_set else frm
+    return ("unresolved",
+            (frm, to, kind, _classify_missing(missing, files_set),
+             owner))
 
 
 def _codegraph_dir() -> str:
@@ -144,11 +266,188 @@ def _db_meta(db_path: str) -> dict:
         return {}
 
 
+def _is_current_schema(conn: sqlite3.Connection, tables: set) -> bool:
+    if not {"files", "symbols", "edges", "unresolved_edges"} <= tables:
+        return False
+    edge_cols = {r[1] for r in conn.execute("PRAGMA table_info(edges)")}
+    if "owner_file" not in edge_cols:
+        return False
+    return bool(conn.execute("PRAGMA foreign_key_list(edges)").fetchall())
+
+
+def _migrate_legacy_schema(conn: sqlite3.Connection, tables: set) -> None:
+    """Rebuild a pre-integrity DB into the current schema, atomically.
+
+    Detection happens before any executescript (the old connect()
+    created tables first, which would mask the legacy shape).
+    The rebuild is one transaction: new tables are populated,
+    `foreign_key_check` must pass, and only then are the old
+    tables dropped and the new ones renamed — a failure rolls
+    back to the untouched legacy DB.  Valid rows are preserved;
+    the file::file sentinel becomes file::@module; dangling
+    legacy edges move to unresolved_edges with a classified
+    reason (owner derived from the from_id file, the best a
+    legacy DB records); edges whose owner file cannot be
+    determined at all are dropped and counted in
+    meta.migration_dropped_edges.  meta is preserved as-is.
+    """
+    def rows(table, columns):
+        if table not in tables:
+            return []
+        present = {r[1] for r in conn.execute(
+            f"PRAGMA table_info({table})")}
+        exprs = [c if c in present else "NULL" for c in columns]
+        return conn.execute(
+            f"SELECT {', '.join(exprs)} FROM {table}").fetchall()
+
+    for table, required in (("symbols", {"id", "file"}),
+                            ("edges", {"from_id", "to_id", "kind"}),
+                            ("files", {"path"})):
+        if table in tables:
+            present = {r[1] for r in conn.execute(
+                f"PRAGMA table_info({table})")}
+            if not required <= present:
+                raise sqlite3.DatabaseError(
+                    f"Cannot migrate database: '{table}' is missing "
+                    f"columns {sorted(required - present)}; it is not "
+                    "a litecodegraph index this version can upgrade.")
+    file_rows = [r for r in rows(
+        "files", ["path", "language", "mtime", "size", "hash"])
+        if r[0]]
+    symbol_rows = [r for r in rows(
+        "symbols", ["id", "name", "kind", "file",
+                    "line_start", "line_end"]) if r[0] and r[3]]
+    edge_rows = [r for r in rows(
+        "edges", ["from_id", "to_id", "kind"]) if r[0] and r[1] and r[2]]
+    old_unresolved = [r for r in rows(
+        "unresolved_edges",
+        ["from_id", "raw_target", "kind", "reason", "owner_file"])
+        if all(r)]
+
+    files = {r[0]: r for r in file_rows}
+    # Preserve symbols whose file row is missing (crafted/partial
+    # legacy DBs) by synthesizing the file row rather than
+    # dropping the symbol to satisfy the new FK.
+    for _id, _name, _kind, file, _ls, _le in symbol_rows:
+        if file not in files:
+            files[file] = (file, detect_language(file), None, None, None)
+    files_set = set(files)
+
+    symbols: dict = {}
+    sentinel_ids = set()
+    for sym_id, name, kind, file, ls, le in symbol_rows:
+        if kind == "file" and sym_id == f"{file}::file":
+            sentinel_ids.add(sym_id)
+            sym_id = f"{file}::{MODULE_SENTINEL}"
+            name = MODULE_SENTINEL
+        symbols[sym_id] = (sym_id, name, kind, file, ls, le)
+    symbols_set = set(symbols)
+
+    def remap(endpoint: str) -> str:
+        if endpoint in sentinel_ids:
+            return endpoint[:-len("file")] + MODULE_SENTINEL
+        return endpoint
+
+    new_edges: dict = {}
+    new_unresolved: dict = {}
+    for frm, raw, kind, reason, owner in old_unresolved:
+        if owner in files_set:
+            row = (remap(frm), remap(raw), kind, reason, owner)
+            new_unresolved[row] = row
+    dropped = 0
+    for frm, to, kind in edge_rows:
+        frm, to = remap(frm), remap(to)
+        owner = frm.partition("::")[0]
+        if owner not in files_set:
+            dropped += 1
+            continue
+        outcome, row = _split_candidate(
+            frm, to, kind, owner, symbols_set, files_set)
+        (new_edges if outcome == "edge" else new_unresolved)[row] = row
+
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if "symbols_fts" in tables:
+            conn.execute("DROP TABLE symbols_fts")
+        for _ddl in ("""
+CREATE TABLE files_new (
+    path TEXT PRIMARY KEY, language TEXT, mtime REAL,
+    size INTEGER, hash TEXT);
+CREATE TABLE symbols_new (
+    id TEXT PRIMARY KEY, name TEXT, kind TEXT,
+    file TEXT NOT NULL REFERENCES files_new(path) ON DELETE CASCADE,
+    line_start INTEGER, line_end INTEGER);
+CREATE TABLE edges_new (
+    from_id TEXT NOT NULL REFERENCES symbols_new(id)
+        ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+    to_id TEXT NOT NULL REFERENCES symbols_new(id)
+        ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+    kind TEXT NOT NULL,
+    owner_file TEXT NOT NULL REFERENCES files_new(path)
+        ON DELETE CASCADE,
+    PRIMARY KEY (from_id, to_id, kind, owner_file));
+CREATE TABLE unresolved_edges_new (
+    from_id TEXT NOT NULL, raw_target TEXT NOT NULL,
+    kind TEXT NOT NULL, reason TEXT NOT NULL,
+    owner_file TEXT NOT NULL REFERENCES files_new(path)
+        ON DELETE CASCADE,
+    PRIMARY KEY (from_id, raw_target, kind, reason, owner_file));
+""").split(";"):
+            if _ddl.strip():
+                conn.execute(_ddl)
+        conn.executemany("INSERT INTO files_new VALUES (?,?,?,?,?)",
+                         sorted(files.values()))
+        conn.executemany("INSERT INTO symbols_new VALUES (?,?,?,?,?,?)",
+                         sorted(symbols.values()))
+        conn.executemany("INSERT INTO edges_new VALUES (?,?,?,?)",
+                         sorted(new_edges.values()))
+        conn.executemany(
+            "INSERT INTO unresolved_edges_new VALUES (?,?,?,?,?)",
+            sorted(new_unresolved.values()))
+        for table in ("edges", "unresolved_edges", "symbols", "files"):
+            if table in tables:
+                conn.execute(f"DROP TABLE {table}")
+        # RENAME rewrites FK references to the *_new tables.
+        for table in ("files", "symbols", "edges", "unresolved_edges"):
+            conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta "
+            "(key TEXT PRIMARY KEY, value TEXT)")
+        if dropped:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES "
+                "('migration_dropped_edges', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(dropped),))
+        conn.execute(
+            "CREATE VIRTUAL TABLE symbols_fts "
+            "USING fts5(name, file, kind)")
+        conn.execute(
+            "INSERT INTO symbols_fts(rowid, name, file, kind) "
+            "SELECT rowid, name, file, kind FROM symbols")
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise sqlite3.DatabaseError(
+                f"Migration would violate foreign keys: {violations}")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
 def connect(db_path: str) -> sqlite3.Connection:
     """Write-path connection: creates/migrates the schema.
 
     Only indexing may use this.  Query paths use connect_readonly()
     so answering a question never mutates (or creates) a database.
+    A legacy (pre-integrity) DB is detected from its existing
+    schema — before any CREATE TABLE runs — and rebuilt into the
+    current FK schema in one transaction (see
+    _migrate_legacy_schema).  Foreign-key enforcement is enabled
+    on the returned connection.
     """
     db_path = os.path.expanduser(db_path)
     db_path = os.path.abspath(db_path)
@@ -156,11 +455,17 @@ def connect(db_path: str) -> sqlite3.Connection:
     if parent:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(db_path)
-    conn.executescript(SCHEMA)
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
-    if "hash" not in cols:
-        conn.execute("ALTER TABLE files ADD COLUMN hash TEXT")
-        conn.commit()
+    try:
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if tables & {"files", "symbols", "edges"} and \
+                not _is_current_schema(conn, tables):
+            _migrate_legacy_schema(conn, tables)
+        conn.executescript(SCHEMA)
+        conn.execute("PRAGMA foreign_keys = ON")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -316,7 +621,8 @@ _REEXPORTS: dict[str, dict[str, tuple]] = {}
 # a `from mod import *` file cannot be resolved from that file alone
 # (the exported names live in mod), so extraction emits a
 # `__wildcard__::name` placeholder edge and the resolution pass maps
-# it to a real symbol or drops it — placeholders are never stored.
+# it to a real symbol or an unresolved row — placeholders are
+# never stored as edges.
 # Shape: {rel_path: [target_module_path, ...]}
 _WILDCARD_IMPORTS: dict[str, list[str]] = {}
 
@@ -444,6 +750,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # "run" -> ["A.run", "B.run"].  IDs are file::Container.name so
     # same-named methods in different classes stay distinct symbols.
     defined: dict[str, list[str]] = {}
+    defined_classes: set[str] = set()
 
     def collect(node: Any, container: tuple = (),
                 deferred: bool = False, in_lambda: bool = False) -> None:
@@ -461,6 +768,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     binding_events.append(
                         (node.end_byte, "local", name, qualified))
                 kind = "function" if node.type == "function_definition" else "class"
+                if kind == "class":
+                    defined_classes.add(qualified)
                 symbols.append((f"{rel_path}::{qualified}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
                 # Track class inheritance from the AST superclass list.
@@ -657,13 +966,20 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         if callee in imported_symbols:
             target_file, original = imported_symbols[callee]
             return f"{target_file}::{original}"
-        candidates = defined.get(callee, [])
-        if len(candidates) == 1:
-            return f"{rel_path}::{candidates[0]}"
+        candidates = list(dict.fromkeys(defined.get(callee, [])))
         if container:
             own = ".".join(container + (callee,))
             if own in candidates:
                 return f"{rel_path}::{own}"
+        # Only top-level definitions are bare-callable; a unique
+        # same-named method is not evidence a bare call invokes it.
+        top_level = [c for c in candidates if "." not in c]
+        if len(top_level) == 1:
+            return f"{rel_path}::{top_level[0]}"
+        if len(top_level) > 1 or len(candidates) > 1:
+            return _unresolved_target(callee, "ambiguous_symbol")
+        if candidates:
+            return _unresolved_target(callee, "missing_symbol")
         return None
 
     def resolve_explicit_chain(chain: str, callee: str) -> tuple:
@@ -690,10 +1006,13 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             target_file, original = imported_symbols[segments[0]]
             qualified = ".".join([original] + segments[1:] + [callee])
             return True, f"{target_file}::{qualified}"
-        if f"{chain}.{callee}" in defined.get(callee, []):
-            return True, f"{rel_path}::{chain}.{callee}"
         if segments[0] in defined:
-            return True, None
+            # Explicit local container: candidate ID either way.
+            # When the container has no such method the candidate
+            # fails endpoint validation and lands in
+            # unresolved_edges (missing_symbol) instead of falling
+            # back to a unique unrelated definition.
+            return True, f"{rel_path}::{chain}.{callee}"
         return False, None
 
     # Sentinel: no module-level binding decides this reference, so
@@ -789,11 +1108,52 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 spec, separators=(",", ":"))
         return spec["id"]
 
+    def resolve_ctor(ctor_text: str, callee: str, pos: int,
+                     deferred: bool) -> Optional[str]:
+        """ClassName().method() / x = ClassName(); x.method()."""
+        ref = resolve_reference(
+            ctor_text.split(".") + [callee], pos, deferred)
+        if ref is not _USE_EXISTING:
+            return ref
+        head = ctor_text.split(".")[0]
+        if head in defined and ctor_text not in defined_classes \
+                and head not in defined_classes:
+            # Factory function call, not a constructor: the
+            # returned object's type is unestablished.
+            if callee in local_names:
+                return _unresolved_target(
+                    f"{ctor_text}().{callee}", "unknown_receiver")
+            return None
+        handled, callee_id = resolve_explicit_chain(ctor_text, callee)
+        if handled:
+            return callee_id
+        if wildcard_imports:
+            return f"__wildcard__::{ctor_text}.{callee}"
+        if callee in local_names:
+            return _unresolved_target(
+                f"{ctor_text}().{callee}", "unknown_receiver")
+        return None
+
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
                    enclosing_class: Optional[str] = None,
-                   deferred: bool = False) -> None:
+                   deferred: bool = False,
+                   local_types: Optional[dict] = None,
+                   in_function: bool = False) -> None:
         nonlocal src
+        if local_types is None:
+            local_types = {}
+        if node.type == "function_definition":
+            # Straightforward local assignment to a known
+            # constructor is receiver evidence (x = Client();
+            # x.run()); parameters shadow outer bindings.
+            local_types = dict(local_types)
+            params = node.child_by_field_name("parameters")
+            if params is not None:
+                for sub in params.children:
+                    if sub.type == "identifier":
+                        local_types.pop(node_text(src, sub), None)
+            in_function = True
         if node.type in ("function_definition", "class_definition"):
             m = re.search(r"(?:def|class)\s+(\w+)", node_text(src, node))
             if m:
@@ -822,7 +1182,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     elif wildcard_imports:
                         # Possibly bound by `from mod import *`: emit
                         # a placeholder for resolve_wildcard_edges(),
-                        # which maps it to a symbol or drops it.
+                        # which maps it to a symbol or an unresolved row.
                         callee_id = f"__wildcard__::{callee}"
             elif func_node and func_node.type == "attribute":
                 obj_node = func_node.child_by_field_name("object")
@@ -833,31 +1193,27 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     qualified = f"{enclosing_class}.{callee}"
                     if qualified in defined.get(callee, []):
                         callee_id = f"{rel_path}::{qualified}"
-                    # Explicit container without the method (possibly
-                    # inherited): no edge rather than guessing an
-                    # unrelated unique definition.
+                    elif callee in local_names:
+                        # Explicit container without the method
+                        # (possibly inherited): unresolved, never a
+                        # guess at an unrelated unique definition.
+                        callee_id = _unresolved_target(
+                            f"{obj}.{callee}", "missing_symbol")
+                elif callee and obj in local_types:
+                    callee_id = resolve_ctor(
+                        local_types[obj], callee,
+                        node.start_byte, deferred)
                 elif callee and obj_node is not None and obj_node.type == "call":
                     # ClassName().method() / mod.A().method() /
                     # B().method(): constructor chain names the container.
                     ctor = obj_node.child_by_field_name("function")
                     if ctor and ctor.type in ("identifier", "attribute"):
-                        ctor_text = node_text(src, ctor)
-                        ref = resolve_reference(
-                            ctor_text.split(".") + [callee],
+                        callee_id = resolve_ctor(
+                            node_text(src, ctor), callee,
                             node.start_byte, deferred)
-                        if ref is not _USE_EXISTING:
-                            callee_id = ref
-                        else:
-                            handled, callee_id = resolve_explicit_chain(
-                                ctor_text, callee)
-                            if not handled and wildcard_imports:
-                                # Widget().run(), Widget from `import *`.
-                                callee_id = (f"__wildcard__::"
-                                             f"{ctor_text}.{callee}")
-                            elif not handled:
-                                callee_id = resolve_bare(callee, ())
-                    else:
-                        callee_id = resolve_bare(callee, ())
+                    elif callee in local_names:
+                        callee_id = _unresolved_target(
+                            callee, "unknown_receiver")
                 elif callee:
                     # mod.run() / mod.A.run() / B.run() / ClassName.run():
                     # the object chain names module/container explicitly.
@@ -874,19 +1230,26 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         handled, callee_id = resolve_explicit_chain(
                             obj, callee)
                         if not handled and callee in local_names:
-                            # obj.method() with unknown receiver type:
-                            # resolve only when unambiguous in this file.
-                            callee_id = resolve_bare(callee, ())
+                            # obj.method() with unknown receiver
+                            # type: a unique same-named definition
+                            # is not evidence — recorded
+                            # unknown_receiver, never guessed.
+                            raw = (f"{obj}.{callee}" if obj_node is not None
+                                   and obj_node.type in (
+                                       "identifier", "attribute")
+                                   else callee)
+                            callee_id = _unresolved_target(
+                                raw, "unknown_receiver")
                         elif not handled and wildcard_imports and \
                                 obj_node is not None and \
                                 obj_node.type in ("identifier",
                                                   "attribute"):
                             # Widget.run() with Widget from `import *`;
-                            # dropped unless Widget is actually
+                            # unresolved unless Widget is actually
                             # exported by a wildcard target.
                             callee_id = f"__wildcard__::{obj}.{callee}"
             if callee_id:
-                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::{MODULE_SENTINEL}"
                 edges.append((caller_id, callee_id, "calls"))
         for child in node.children:
             child_deferred = deferred
@@ -897,7 +1260,29 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     child.type != "lambda_parameters":
                 child_deferred = True
             find_calls(child, container, enclosing, enclosing_class,
-                       child_deferred)
+                       child_deferred, local_types, in_function)
+        if in_function and node.type == "assignment":
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if left is not None and left.type == "identifier":
+                var = node_text(src, left)
+                ctor_text = None
+                if right is not None and right.type == "call":
+                    ctor = right.child_by_field_name("function")
+                    if ctor is not None and ctor.type in (
+                            "identifier", "attribute"):
+                        ctor_text = node_text(src, ctor)
+                head = ctor_text.split(".")[0] if ctor_text else None
+                if ctor_text and (head in imported_symbols
+                                  or head in imported_modules
+                                  or ctor_text in defined_classes
+                                  or head in defined_classes
+                                  or wildcard_imports):
+                    local_types[var] = ctor_text
+                else:
+                    # Reassignment to anything else invalidates
+                    # the known-constructor evidence.
+                    local_types.pop(var, None)
 
     find_calls(tree.root_node)
 
@@ -944,7 +1329,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 edges.append((f"{rel_path}::{child_name}", parent_id,
                               "extends"))
 
-    symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
+    symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
 
 
@@ -1095,19 +1480,35 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             return f"{target_file}::{original}"
         if callee in external_names:
             return None
-        candidates = defined.get(callee, [])
-        if len(candidates) == 1:
-            return f"{rel_path}::{candidates[0]}"
+        candidates = list(dict.fromkeys(defined.get(callee, [])))
         if container:
             own = ".".join(container + (callee,))
             if own in candidates:
                 return f"{rel_path}::{own}"
+        top_level = [c for c in candidates if "." not in c]
+        if len(top_level) == 1:
+            return f"{rel_path}::{top_level[0]}"
+        if len(top_level) > 1 or len(candidates) > 1:
+            return _unresolved_target(callee, "ambiguous_symbol")
+        if candidates:
+            return _unresolved_target(callee, "missing_symbol")
         return None
 
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
-                   enclosing_class: Optional[str] = None) -> None:
+                   enclosing_class: Optional[str] = None,
+                   local_types: Optional[dict] = None) -> None:
         nonlocal src
+        if local_types is None:
+            local_types = {}
+        if node.type in ("function_declaration", "method_definition",
+                         "arrow_function", "function_expression"):
+            local_types = dict(local_types)
+            params = node.child_by_field_name("parameters")
+            if params is not None:
+                for sub in params.children:
+                    if sub.type == "identifier":
+                        local_types.pop(node_text(src, sub), None)
         if node.type in ("function_declaration", "method_definition",
                          "class_declaration", "abstract_class_declaration"):
             name_node = node.child_by_field_name("name")
@@ -1140,8 +1541,26 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     qualified = f"{enclosing_class}.{callee}"
                     if qualified in defined.get(callee, []):
                         callee_id = f"{rel_path}::{qualified}"
-                    # Explicit container without the method: no fallback
-                    # to a unique unrelated definition.
+                    elif callee in local_names:
+                        # Explicit container without the method:
+                        # unresolved, no unique-name fallback.
+                        callee_id = _unresolved_target(
+                            f"this.{callee}", "missing_symbol")
+                elif callee and obj in local_types:
+                    # const x = new A(); x.run() — known receiver.
+                    ctor_name = local_types[obj]
+                    if f"{ctor_name}.{callee}" in defined.get(callee, []):
+                        callee_id = f"{rel_path}::{ctor_name}.{callee}"
+                    elif ctor_name in imported_names:
+                        target_file, original = imported_names[ctor_name]
+                        callee_id = f"{target_file}::{original}.{callee}"
+                    elif ctor_name in external_names:
+                        pass
+                    elif ctor_name.split(".")[0] in defined:
+                        callee_id = f"{rel_path}::{ctor_name}.{callee}"
+                    elif callee in local_names:
+                        callee_id = _unresolved_target(
+                            f"{obj}.{callee}", "unknown_receiver")
                 elif callee and obj_node is not None and obj_node.type == "new_expression":
                     # new ClassName().method(): constructor names container.
                     ctor = obj_node.child_by_field_name("constructor")
@@ -1152,11 +1571,16 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         target_file, original = imported_names[ctor_name]
                         callee_id = f"{target_file}::{original}.{callee}"
                     elif ctor_name in external_names:
-                        pass  # external constructor: unresolved, no edge
+                        pass  # external constructor: no candidate edge
                     elif ctor_name.split(".")[0] in defined:
-                        pass  # explicit local container lacks the method
-                    else:
-                        callee_id = resolve_bare(callee)
+                        # Explicit local container lacks the method:
+                        # candidate fails validation -> unresolved.
+                        callee_id = f"{rel_path}::{ctor_name}.{callee}"
+                    elif callee in local_names:
+                        # new Unknown().run(): unknown receiver.
+                        callee_id = _unresolved_target(
+                            f"new {ctor_name}().{callee}",
+                            "unknown_receiver")
                 elif callee and f"{obj}.{callee}" in defined.get(callee, []):
                     # ClassName.method() names the container explicitly.
                     callee_id = f"{rel_path}::{obj}.{callee}"
@@ -1166,18 +1590,40 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 elif callee and obj in external_names:
                     pass  # external object (e.g. React.createElement)
                 elif callee and obj.split(".")[0] in defined:
-                    pass  # explicit local container lacks the method
+                    # Explicit local container lacks the method:
+                    # candidate fails validation -> unresolved.
+                    callee_id = f"{rel_path}::{obj}.{callee}"
                 elif callee and callee in local_names:
-                    # Unknown receiver: only an unambiguous method resolves.
-                    callee_id = resolve_bare(callee)
+                    # Unknown receiver: a unique same-named method
+                    # is not evidence — recorded, never guessed.
+                    callee_id = _unresolved_target(
+                        f"{obj}.{callee}", "unknown_receiver")
             if callee_id:
-                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::{MODULE_SENTINEL}"
                 edges.append((caller_id, callee_id, "calls"))
         for child in node.children:
-            find_calls(child, container, enclosing, enclosing_class)
+            find_calls(child, container, enclosing, enclosing_class,
+                       local_types)
+        if node.type in ("variable_declarator", "assignment_expression"):
+            name_node = node.child_by_field_name(
+                "name" if node.type == "variable_declarator" else "left")
+            val_node = node.child_by_field_name(
+                "value" if node.type == "variable_declarator" else "right")
+            if name_node is not None and name_node.type == "identifier":
+                var = node_text(src, name_node)
+                ctor_name = None
+                if val_node is not None and \
+                        val_node.type == "new_expression":
+                    ctor = val_node.child_by_field_name("constructor")
+                    if ctor is not None:
+                        ctor_name = node_text(src, ctor)
+                if ctor_name:
+                    local_types[var] = ctor_name
+                elif val_node is not None:
+                    local_types.pop(var, None)
 
     find_calls(tree.root_node)
-    symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
+    symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
 
 
@@ -1192,6 +1638,8 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     local_names: set[str] = set()
     imported_names: dict[str, str] = {}
     method_owners: dict[str, list[str]] = {}
+    function_names: set[str] = set()
+    type_names: set[str] = set()
 
     def collect(node: Any) -> None:
         nonlocal src
@@ -1227,6 +1675,7 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                     node.start_point[0] + 1, node.end_point[0] + 1))
                 else:
                     local_names.add(name)
+                    function_names.add(name)
                     symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
                                     node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "type_declaration":
@@ -1236,6 +1685,7 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     if name_node:
                         name = node_text(src, name_node)
                         local_names.add(name)
+                        type_names.add(name)
                         symbols.append((f"{rel_path}::{name}", name, "type", rel_path,
                                         node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "import_declaration":
@@ -1258,8 +1708,8 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         local_names.add(alias)
                         # Placeholder target `import/path::Fn`: the
                         # index-level Go package index rewrites it to
-                        # the real symbol ID, or drops the edge when
-                        # the package is external/unresolved.  The
+                        # the real symbol ID, or records it
+                        # unresolved when external/unresolved.  The
                         # placeholder itself is never stored.
                         imported_names[alias] = import_path
                     elif c.type in ("import_spec_list", "import_declaration"):
@@ -1270,31 +1720,62 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
     collect(tree.root_node)
 
-    def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+    def receiver_info(node: Any) -> tuple:
+        """(receiver variable name, receiver type) for a method decl."""
+        recv_node = node.child_by_field_name("receiver")
+        recv_var, recv_type = None, "recv"
+        if recv_node:
+            for c in recv_node.children:
+                if c.type != "parameter_declaration":
+                    continue
+                for cc in c.children:
+                    if cc.type == "identifier" and recv_var is None:
+                        recv_var = node_text(src, cc)
+                    elif cc.type == "pointer_type":
+                        for ccc in cc.children:
+                            if ccc.type == "type_identifier":
+                                recv_type = node_text(src, ccc)
+                    elif cc.type == "type_identifier":
+                        recv_type = node_text(src, cc)
+        return recv_var, recv_type
+
+    def find_calls(node: Any, enclosing: Optional[str] = None,
+                   recv_var: Optional[str] = None,
+                   recv_type: Optional[str] = None,
+                   local_types: Optional[dict] = None) -> None:
         nonlocal src
+        if local_types is None:
+            local_types = {}
         if node.type in ("function_declaration", "method_declaration"):
+            local_types = dict(local_types)
+            params = node.child_by_field_name("parameters")
+            if params is not None:
+                for sub in params.children:
+                    if sub.type != "parameter_declaration":
+                        continue
+                    names = [node_text(src, c) for c in sub.children
+                             if c.type == "identifier"]
+                    known = None
+                    for c in sub.children:
+                        if c.type == "type_identifier":
+                            known = node_text(src, c)
+                        elif c.type == "pointer_type":
+                            for cc in c.children:
+                                if cc.type == "type_identifier":
+                                    known = node_text(src, cc)
+                    for var in names:
+                        if known:
+                            local_types[var] = known
+                        else:
+                            local_types.pop(var, None)
             name_node = node.child_by_field_name("name")
             if name_node:
                 m_name = node_text(src, name_node)
                 if node.type == "method_declaration":
-                    recv_node = node.child_by_field_name("receiver")
-                    recv_type = "recv"
-                    if recv_node:
-                        for c in recv_node.children:
-                            if c.type == "parameter_declaration":
-                                for cc in c.children:
-                                    if cc.type == "pointer_type":
-                                        for ccc in cc.children:
-                                            if ccc.type == "type_identifier":
-                                                recv_type = node_text(src, ccc)
-                                                break
-                                    elif cc.type == "type_identifier":
-                                        recv_type = node_text(src, cc)
-                                        break
-                            if recv_type != "recv":
-                                break
+                    recv_var, recv_type = receiver_info(node)
                     enclosing = f"{recv_type}::{m_name}"
                 else:
+                    recv_var, recv_type = None, None
                     enclosing = m_name
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
@@ -1304,36 +1785,116 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         func_node = child
                         break
             if func_node:
+                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::{MODULE_SENTINEL}"
                 if func_node.type == "identifier":
                     callee = node_text(src, func_node)
-                    if callee in local_names:
-                        caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                    if callee in function_names or callee in type_names:
                         callee_id = f"{rel_path}::{callee}"
                         if callee_id != caller_id:
                             edges.append((caller_id, callee_id, "calls"))
+                    elif callee in method_owners:
+                        # A bare call cannot invoke a method; the
+                        # same-named method(s) are not evidence.
+                        owners = method_owners[callee]
+                        reason = ("ambiguous_symbol" if len(owners) > 1
+                                  else "missing_symbol")
+                        edges.append((caller_id, _unresolved_target(
+                            callee, reason), "calls"))
                 elif func_node.type == "selector_expression":
                     idents = [node_text(src, c) for c in func_node.children
                               if c.type in ("identifier", "package_identifier",
                                             "type_identifier", "field_identifier")]
                     if len(idents) >= 2:
                         pkg_alias, fn = idents[0], idents[-1]
-                        caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
                         if pkg_alias in imported_names:
                             edges.append((caller_id, f"{imported_names[pkg_alias]}::{fn}", "calls"))
+                        elif pkg_alias in local_types:
+                            # h := Handler{}; h.Serve() — known type.
+                            known = local_types[pkg_alias]
+                            if known in method_owners.get(fn, []):
+                                edges.append((caller_id, f"{rel_path}::{known}::{fn}", "calls"))
+                            elif fn in local_names:
+                                edges.append((caller_id, _unresolved_target(
+                                    f"{pkg_alias}.{fn}",
+                                    "missing_symbol"), "calls"))
+                        elif recv_var and pkg_alias == recv_var:
+                            # The enclosing method's own receiver:
+                            # type established, not a guess.
+                            if recv_type in method_owners.get(fn, []):
+                                edges.append((caller_id, f"{rel_path}::{recv_type}::{fn}", "calls"))
+                            elif fn in local_names:
+                                edges.append((caller_id, _unresolved_target(
+                                    f"{pkg_alias}.{fn}",
+                                    "missing_symbol"), "calls"))
+                        elif pkg_alias in type_names:
+                            # Type.Method(...) names the container.
+                            if pkg_alias in method_owners.get(fn, []):
+                                edges.append((caller_id, f"{rel_path}::{pkg_alias}::{fn}", "calls"))
+                            elif fn in local_names:
+                                edges.append((caller_id, f"{rel_path}::{pkg_alias}::{fn}", "calls"))
                         elif fn in local_names:
-                            owners = method_owners.get(fn, [])
-                            if len(owners) == 1:
-                                edges.append((caller_id, f"{rel_path}::{owners[0]}::{fn}", "calls"))
-                            elif not owners:
-                                edges.append((caller_id, f"{rel_path}::{fn}", "calls"))
-                            # Several receiver types define fn and the call
-                            # site's receiver type is unknown: no fabricated
-                            # edge to a guessed owner.
+                            # x.Method() with unknown receiver type:
+                            # a unique owner in this file is not
+                            # evidence — recorded, never guessed.
+                            edges.append((caller_id, _unresolved_target(
+                                f"{pkg_alias}.{fn}",
+                                "unknown_receiver"), "calls"))
         for child in node.children:
-            find_calls(child, enclosing)
+            find_calls(child, enclosing, recv_var, recv_type,
+                       local_types)
+        if node.type in ("short_var_declaration",
+                         "assignment_statement", "var_spec"):
+            def expr_list(n):
+                if n is None:
+                    return []
+                if n.type == "expression_list":
+                    return [c for c in n.children
+                            if c.type not in (",",)]
+                return [n]
+            left = expr_list(node.child_by_field_name("left"))
+            right = expr_list(node.child_by_field_name("right"))
+            if node.type == "var_spec":
+                name_node = node.child_by_field_name("name")
+                type_node = node.child_by_field_name("type")
+                left = [name_node] if name_node is not None else []
+                if not right and type_node is not None and \
+                        type_node.type == "type_identifier":
+                    right = [type_node]
+            if len(left) == 1 and len(right) == 1 and \
+                    left[0].type == "identifier":
+                var = node_text(src, left[0])
+                value = right[0]
+                known = None
+                if value.type == "type_identifier":
+                    known = node_text(src, value)
+                elif value.type == "composite_literal":
+                    type_node = value.child_by_field_name("type")
+                    if type_node is not None and \
+                            type_node.type == "type_identifier":
+                        known = node_text(src, type_node)
+                elif value.type == "unary_expression":
+                    for sub in value.children:
+                        if sub.type == "composite_literal":
+                            type_node = sub.child_by_field_name("type")
+                            if type_node is not None and \
+                                    type_node.type == "type_identifier":
+                                known = node_text(src, type_node)
+                elif value.type == "call_expression":
+                    fn_node = value.child_by_field_name("function")
+                    args = value.child_by_field_name("arguments")
+                    if fn_node is not None and \
+                            node_text(src, fn_node) == "new" and \
+                            args is not None:
+                        for sub in args.children:
+                            if sub.type == "type_identifier":
+                                known = node_text(src, sub)
+                if known:
+                    local_types[var] = known
+                else:
+                    local_types.pop(var, None)
 
     find_calls(tree.root_node)
-    symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
+    symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
 
 
@@ -1362,7 +1923,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # (`use external_crate::foo`, `serde_json::json!`,
     # `crate::nonexistent::bar`) from fabricating phantom
     # `external_crate.rs::foo` edges: the guessed file/symbol is
-    # not in the index, so the edge drops.  Keeping only the first
+    # not in the index, so it lands unresolved.  Keeping only the first
     # existing candidate also dedupes layouts where several
     # candidates exist (a submodule and a crate-root module of the
     # same name, `root_fn` in both lib.rs and main.rs).
@@ -1606,7 +2167,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     def collect(node: Any, container: Optional[str] = None) -> None:
         nonlocal src
         child_container = container
-        if node.type == "function_item":
+        if node.type in ("function_item", "function_signature_item"):
             name_node = node.child_by_field_name("name")
             if name_node:
                 name = node_text(src, name_node)
@@ -1622,7 +2183,11 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                 rel_path, node.start_point[0] + 1,
                                 node.end_point[0] + 1))
         elif node.type == "impl_item":
-            # impl Trait for Type { ... }
+            # impl Trait for Type { ... } — trait-qualified method
+            # IDs (<Type as Trait>::method) so two traits defining
+            # the same method for one type stay distinct symbols
+            # instead of merging into Type::method.  Inherent impls
+            # keep Type::method.
             type_node = node.child_by_field_name("type")
             trait_node = node.child_by_field_name("trait")
             if type_node:
@@ -1633,6 +2198,9 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         trait_segs = path_segments(
                             node_text(src, trait_node))
                         if trait_segs:
+                            child_container = (
+                                f"<{type_segs[-1]} as "
+                                f"{'::'.join(trait_segs)}>")
                             pending_impls.append(
                                 (type_segs, trait_segs))
         elif node.type in ("trait_item", "enum_item", "type_item",
@@ -1678,18 +2246,70 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     collect(tree.root_node)
 
     def resolve_bare(callee: str) -> list:
-        """Bare callee -> candidate IDs ([] when ambiguous: several
-        impl blocks define it and the receiver type is unknown)."""
+        """Bare callee -> candidate IDs.
+
+        Only top-level definitions (functions, macros, types) are
+        bare-callable; a same-named method is not evidence a bare
+        call invokes it.  Several eligible definitions, or only
+        method definitions, yield one unresolved placeholder
+        (ambiguous/missing) instead of a guess or silence.
+        """
         if callee in imported_names:
             return [f"{f}::{original}"
                     for f, original in imported_names[callee]]
-        candidates = defined.get(callee, [])
-        if len(candidates) == 1:
-            return [f"{rel_path}::{candidates[0]}"]
+        candidates = list(dict.fromkeys(defined.get(callee, [])))
+        top_level = [c for c in candidates if "::" not in c]
+        if len(top_level) == 1:
+            return [f"{rel_path}::{top_level[0]}"]
+        if len(top_level) > 1:
+            return [_unresolved_target(callee, "ambiguous_symbol")]
+        if candidates:
+            reason = ("ambiguous_symbol" if len(candidates) > 1
+                      else "missing_symbol")
+            return [_unresolved_target(callee, reason)]
+        return []
+
+    def self_candidates(callee: str, raw: str,
+                        self_type: Optional[str] = None,
+                        self_trait: Optional[str] = None,
+                        trait_item: Optional[str] = None) -> list:
+        """self.method()/Self::method() candidate IDs.
+
+        Inside `impl Trait for Type`, the eligible definitions are
+        the inherent Type::method and this trait's
+        <Type as Trait>::method — another trait's same-named
+        method is not eligible evidence.  Exactly one resolves;
+        both present is ambiguous (method-resolution precedence
+        is not modelled); neither, with the name defined
+        elsewhere in the file, is missing.  Inside a trait
+        definition, the trait's own default method is eligible.
+        """
+        defined_callee = defined.get(callee, [])
+        eligible = []
+        if trait_item:
+            qualified = f"{trait_item}::{callee}"
+            if qualified in defined_callee:
+                eligible.append(qualified)
+        if self_type:
+            inherent = f"{self_type}::{callee}"
+            if inherent in defined_callee:
+                eligible.append(inherent)
+            if self_trait:
+                own = f"<{self_type} as {self_trait}>::{callee}"
+                if own in defined_callee:
+                    eligible.append(own)
+        if len(eligible) == 1:
+            return [f"{rel_path}::{eligible[0]}"]
+        if len(eligible) > 1:
+            return [_unresolved_target(raw, "ambiguous_symbol")]
+        if callee in local_names:
+            return [_unresolved_target(raw, "missing_symbol")]
         return []
 
     def resolve_scoped(segments: list, callee: str,
-                       self_container: Optional[str]) -> list:
+                       self_type: Optional[str] = None,
+                       self_trait: Optional[str] = None,
+                       trait_item: Optional[str] = None) -> list:
         """path::callee -> candidate IDs ([] when unresolved).
 
         Self::/Type:: resolve against local definitions; an imported
@@ -1717,13 +2337,29 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             return []
         path = "::".join(segments)
         if path == "Self":
-            if self_container:
-                qualified = f"{self_container}::{callee}"
-                if qualified in defined.get(callee, []):
-                    return [f"{rel_path}::{qualified}"]
-            return []
+            # Trait-aware Self::: inherent + own-trait candidates
+            # only; another trait's method is never guessed.
+            return self_candidates(callee, f"Self::{callee}",
+                                   self_type, self_trait, trait_item)
         if f"{path}::{callee}" in defined.get(callee, []):
             return [f"{rel_path}::{path}::{callee}"]
+        if len(segments) == 1 and segments[0] in defined:
+            # Type::method where the method comes from a trait
+            # impl: exactly one trait candidate resolves, several
+            # are ambiguous, none is missing — never merged.
+            trait_cands = [c for c in dict.fromkeys(
+                defined.get(callee, []))
+                if c.startswith(f"<{path} as ")
+                and c.endswith(f">::{callee}")]
+            if len(trait_cands) == 1:
+                return [f"{rel_path}::{trait_cands[0]}"]
+            if len(trait_cands) > 1:
+                return [_unresolved_target(
+                    f"{path}::{callee}", "ambiguous_symbol")]
+            if callee in local_names:
+                return [_unresolved_target(
+                    f"{path}::{callee}", "missing_symbol")]
+            return []
         if segments[0] in defined:
             return []  # explicit local container lacks the method
         if len(segments) == 1 and segments[0] in external_names:
@@ -1768,7 +2404,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 # local definitions (symbols are not qualified by
                 # the inline module name).  Imported names of the
                 # same spelling do not count here.
-                local = list(dict.fromkeys(defined.get(callee, [])))
+                local = [c for c in dict.fromkeys(
+                    defined.get(callee, [])) if "::" not in c]
                 if len(local) == 1:
                     add(rel_posix, local[0])
                 return candidates
@@ -1781,7 +2418,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             # is only the submodule: the root namesake is a
             # different module and gets no candidate.  An
             # unknown head (external crate) gets module-file
-            # candidates only, which the existence check drops;
+            # candidates only, which the existence check leaves unresolved;
             # never a bare local/imported callee fallback.
             submodule_files = files_for_parts(
                 module_parts + segments)
@@ -1824,7 +2461,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         if name in external_names:
             return []
         # Unknown (prelude/external type or trait): a candidate in
-        # this file that the existence check drops unless a local
+        # this file that the existence check leaves unresolved unless a local
         # definition was missed above.
         return [f"{rel_path}::{name}"]
 
@@ -1847,20 +2484,60 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
     def find_calls(node: Any, enclosing: Optional[str] = None,
                    container: Optional[str] = None,
-                   self_container: Optional[str] = None) -> None:
+                   self_type: Optional[str] = None,
+                   self_trait: Optional[str] = None,
+                   trait_item: Optional[str] = None,
+                   local_types: Optional[dict] = None) -> None:
         nonlocal src
+        if local_types is None:
+            local_types = {}
+        if node.type == "function_item":
+            local_types = dict(local_types)
+            params = node.child_by_field_name("parameters")
+            if params is not None:
+                for sub in params.children:
+                    if sub.type == "parameter":
+                        pat = sub.child_by_field_name("pattern")
+                        if pat is None or pat.type != "identifier":
+                            continue
+                        var = node_text(src, pat)
+                        type_node = sub.child_by_field_name("type")
+                        known = None
+                        if type_node is not None:
+                            if type_node.type == "type_identifier":
+                                known = node_text(src, type_node)
+                            elif type_node.type == "reference_type":
+                                for cc in type_node.children:
+                                    if cc.type == "type_identifier":
+                                        known = node_text(src, cc)
+                        if known:
+                            local_types[var] = known
+                        else:
+                            local_types.pop(var, None)
         if node.type == "impl_item":
             type_node = node.child_by_field_name("type")
+            trait_node = node.child_by_field_name("trait")
             if type_node:
                 segs = path_segments(node_text(src, type_node))
                 if segs:
-                    container = segs[-1]
-                    self_container = container
+                    self_type = segs[-1]
+                    self_trait = None
+                    trait_item = None
+                    container = self_type
+                    if trait_node:
+                        trait_segs = path_segments(
+                            node_text(src, trait_node))
+                        if trait_segs:
+                            self_trait = "::".join(trait_segs)
+                            container = (f"<{self_type} as "
+                                         f"{self_trait}>")
         elif node.type == "trait_item":
             name_node = node.child_by_field_name("name")
             if name_node:
                 container = node_text(src, name_node)
-                self_container = container
+                trait_item = container
+                self_type = None
+                self_trait = None
         elif node.type == "function_item":
             name_node = node.child_by_field_name("name")
             if name_node:
@@ -1880,14 +2557,38 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 callee = node_text(src, p_node) if p_node else None
                 obj_node = func_node.child_by_field_name("value")
                 obj = node_text(src, obj_node) if obj_node else ""
-                if callee and obj == "self" and self_container:
-                    qualified = f"{self_container}::{callee}"
-                    if qualified in defined.get(callee, []):
-                        callee_ids = [f"{rel_path}::{qualified}"]
-                    # Explicit container without the method: no
-                    # fallback to a unique unrelated definition.
+                if callee and obj in local_types:
+                    # let x = Worker; x.run() — known receiver
+                    # type; inherent/trait candidates as with
+                    # Type::method (exactly one resolves).
+                    known = local_types[obj]
+                    eligible = [c for c in dict.fromkeys(
+                        defined.get(callee, []))
+                        if c == f"{known}::{callee}"
+                        or (c.startswith(f"<{known} as ")
+                            and c.endswith(f">::{callee}"))]
+                    if len(eligible) == 1:
+                        callee_ids = [f"{rel_path}::{eligible[0]}"]
+                    elif len(eligible) > 1:
+                        callee_ids = [_unresolved_target(
+                            f"{obj}.{callee}", "ambiguous_symbol")]
+                    elif callee in local_names:
+                        callee_ids = [_unresolved_target(
+                            f"{obj}.{callee}", "missing_symbol")]
+                elif callee and obj == "self" and (
+                        self_type or trait_item):
+                    callee_ids = self_candidates(
+                        callee, f"self.{callee}",
+                        self_type, self_trait, trait_item)
                 elif callee and callee in local_names:
-                    callee_ids = resolve_bare(callee)
+                    # obj.method() with unknown receiver type: a
+                    # unique same-named definition is not
+                    # evidence — recorded, never guessed.
+                    raw = (f"{obj}.{callee}" if obj_node is not None
+                           and obj_node.type == "identifier"
+                           else callee)
+                    callee_ids = [_unresolved_target(
+                        raw, "unknown_receiver")]
             elif func_node and func_node.type == "scoped_identifier":
                 # mod::func() or Type::method() or Self::method()
                 p_node = func_node.child_by_field_name("name")
@@ -1896,12 +2597,12 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 if callee and path_node is not None:
                     callee_ids = resolve_scoped(
                         flatten_scoped(path_node), callee,
-                        self_container)
+                        self_type, self_trait, trait_item)
         elif node.type == "macro_invocation":
             # name!(...) / path::name!(...): candidate edges to the
             # macro when it is defined locally, imported, or in a
             # local module path; external macros (println!,
-            # serde_json::json!) are dropped by the index-time
+            # serde_json::json!) are left unresolved by the index-time
             # existence check — no phantom edge to a guessed file.
             name_node = node.child_by_field_name("macro")
             if name_node is not None and \
@@ -1917,10 +2618,10 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 if callee and path_node is not None:
                     callee_ids = resolve_scoped(
                         flatten_scoped(path_node), callee,
-                        self_container)
+                        self_type, self_trait, trait_item)
         if callee_ids:
             caller_id = f"{rel_path}::{enclosing}" if enclosing \
-                else f"{rel_path}::file"
+                else f"{rel_path}::{MODULE_SENTINEL}"
             # Dedupe identical candidates, keep priority order.
             callee_ids = [c for c in dict.fromkeys(callee_ids)
                           if c != caller_id]
@@ -1934,10 +2635,39 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 edges.append((caller_id, "__rust__::" + json.dumps(
                     callee_ids, separators=(",", ":")), "calls"))
         for child in node.children:
-            find_calls(child, enclosing, container, self_container)
+            find_calls(child, enclosing, container, self_type,
+                       self_trait, trait_item, local_types)
+        if node.type in ("let_declaration", "assignment_expression"):
+            pat = node.child_by_field_name(
+                "pattern" if node.type == "let_declaration" else "left")
+            value = node.child_by_field_name(
+                "value" if node.type == "let_declaration" else "right")
+            if pat is not None and pat.type == "identifier" and \
+                    value is not None:
+                var = node_text(src, pat)
+                known = None
+                if value.type == "struct_expression":
+                    name_node = value.child_by_field_name("name")
+                    if name_node is not None:
+                        known = node_text(
+                            src, name_node).split("::")[-1]
+                elif value.type == "identifier" and \
+                        node_text(src, value) in defined:
+                    known = node_text(src, value)  # unit struct
+                elif value.type == "call_expression":
+                    fn_node = value.child_by_field_name("function")
+                    if fn_node is not None and \
+                            fn_node.type == "scoped_identifier":
+                        segs = flatten_scoped(fn_node)
+                        if len(segs) >= 2 and segs[-1] == "new":
+                            known = segs[-2]
+                if known:
+                    local_types[var] = known
+                else:
+                    local_types.pop(var, None)
 
     find_calls(tree.root_node)
-    symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
+    symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
 
 def extract_symbols_and_edges(code: str, file_path: str, rel_path: str, lang: str = "python") -> tuple[list[Symbol], list[Edge]]:
@@ -1967,8 +2697,10 @@ def resolve_reexport_edges(symbols_set: set, edges: list) -> int:
     """
     redirected = 0
     for i, edge in enumerate(edges):
-        frm, to, kind = edge
+        frm, to, kind = edge[0], edge[1], edge[2]
         if kind not in ("calls", "extends"):
+            continue
+        if to.startswith(UNRESOLVED_PREFIX):
             continue
         if "::" not in to or to in symbols_set:
             continue
@@ -1983,7 +2715,7 @@ def resolve_reexport_edges(symbols_set: set, edges: list) -> int:
         src_file, original = entry
         new_target = f"{src_file}::{original}{remainder}"
         if new_target in symbols_set:
-            edges[i] = (frm, new_target, kind)
+            edges[i] = (frm, new_target, kind) + tuple(edge[3:])
             redirected += 1
     return redirected
 
@@ -2287,7 +3019,7 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
     for sym_id in symbols_set:
         if sym_id.startswith(prefix):
             qualified = sym_id[len(prefix):]
-            if "." not in qualified and qualified != "file" \
+            if "." not in qualified and qualified != MODULE_SENTINEL \
                     and not qualified.startswith("_"):
                 exports.add(qualified)
     return exports, reexports, actual
@@ -2309,8 +3041,11 @@ def resolve_wildcard_edges(edges: list, symbols_set: set,
     through to the fallback spec), or makes the reference
     unresolved (exports undeterminable: dynamic/conditional
     `__all__`, missing/external target — no fallback guessing).
-    Unresolved placeholders are dropped, never stored.
-    Returns (kept_edges, resolved_count).
+    Unresolved placeholders become __unresolved__ candidates
+    (ambiguous_symbol when exports are undeterminable,
+    missing_symbol when the name is exported/bound without a
+    symbol) for the insert-time split — never stored as edges,
+    never silently dropped.  Returns (kept_edges, resolved_count).
     """
     cache: dict[str, tuple] = {}
 
@@ -2320,47 +3055,53 @@ def resolve_wildcard_edges(edges: list, symbols_set: set,
                 project_dir, target, symbols_set)
         return cache[target]
 
-    def eval_spec(spec: dict) -> Optional[str]:
+    def eval_spec(spec: dict) -> tuple:
+        """(resolved_id_or_None, unresolved_reason_or_None)."""
         if "id" in spec:
-            return spec["id"]
+            if spec["id"] is None:
+                return None, "missing_symbol"
+            return spec["id"], None
         target = spec["wildcard"]
         qualified = spec["qualified"]
         first, sep, rest = qualified.partition(".")
         remainder = "." + rest if sep else ""
         exports, reexports, actual = exports_of(target)
         if exports is None:
-            return None  # undeterminable: unresolved, no guessing
+            # Undeterminable: unresolved, no guessing.
+            return None, "ambiguous_symbol"
         if first not in exports:
             return eval_spec(spec.get("fallback") or {"id": None})
         candidate = f"{actual}::{first}{remainder}"
         if candidate in symbols_set:
-            return candidate
+            return candidate, None
         if first in reexports:
             src_file, original = reexports[first]
             if original is not None:
                 cand = f"{src_file}::{original}{remainder}"
                 if cand in symbols_set:
-                    return cand
+                    return cand, None
                 if src_file.endswith(".py"):
                     pkg_cand = (src_file[:-3] + "/__init__.py::"
                                 + original + remainder)
                     if pkg_cand in symbols_set:
-                        return pkg_cand
+                        return pkg_cand, None
             elif remainder:
                 # Bound submodule: sub.func() -> sub.py::func.
                 cand = f"{src_file}::{remainder[1:]}"
                 if cand in symbols_set:
-                    return cand
+                    return cand, None
         # Exported but no matching symbol (a constant, an assigned
         # alias, a chained wildcard): it shadows the fallback
         # binding, so the reference is unresolved, not the fallback.
-        return None
+        return None, "missing_symbol"
 
     kept: list = []
     resolved = 0
-    for frm, to, kind in edges:
+    for edge in edges:
+        frm, to, kind = edge[0], edge[1], edge[2]
+        rest = tuple(edge[3:])
         if not to.startswith("__wildcard__::"):
-            kept.append((frm, to, kind))
+            kept.append((frm, to, kind) + rest)
             continue
         payload = to[len("__wildcard__::"):]
         if payload.startswith("{"):
@@ -2368,16 +3109,21 @@ def resolve_wildcard_edges(edges: list, symbols_set: set,
                 spec = json.loads(payload)
             except ValueError:
                 continue
+            raw = spec.get("qualified") or payload
         else:
             caller_file = frm.partition("::")[0]
             spec = {"id": None}
             for target in _WILDCARD_IMPORTS.get(caller_file, []):
                 spec = {"wildcard": target, "qualified": payload,
                         "fallback": spec}
-        resolved_id = eval_spec(spec)
+            raw = payload
+        resolved_id, reason = eval_spec(spec)
         if resolved_id is not None:
-            kept.append((frm, resolved_id, kind))
+            kept.append((frm, resolved_id, kind) + rest)
             resolved += 1
+        else:
+            kept.append((frm, _unresolved_target(
+                raw, reason or "missing_symbol"), kind) + rest)
     return kept, resolved
 
 
@@ -2436,11 +3182,14 @@ def resolve_go_edges(edges: list, symbols_set: set,
     file.  With a go.mod, an import under the module path maps to
     that directory exactly and anything else is external.  Without
     one, the longest directory suffix of the import path is used.
-    External, ambiguous, or missing targets drop the edge entirely:
-    unresolved is honest, a phantom `demo/utils::Compute` ID that no
-    symbol has is not.  An unreadable go.mod (passed in by the
-    indexer, which reports the index incomplete) also drops every
-    cross-package placeholder: configuration failure is not
+    External, ambiguous, or missing targets become
+    __unresolved__ candidates (external / ambiguous_symbol /
+    missing_module / missing_symbol) for the insert-time split:
+    a phantom `demo/utils::Compute` ID that no symbol has is
+    never stored as an edge.  An unreadable go.mod (passed in by
+    the indexer, which reports the index incomplete) likewise
+    leaves every cross-package placeholder unresolved
+    (incomplete_index): configuration failure is not
     configuration absence, so the suffix fallback must not guess.
     Returns (kept_edges, resolved_count).
     """
@@ -2467,25 +3216,29 @@ def resolve_go_edges(edges: list, symbols_set: set,
         package_index.setdefault((pkg_dir, qualified), []).append(sym_id)
     kept: list = []
     resolved = 0
-    for frm, to, kind in edges:
+    for edge in edges:
+        frm, to, kind = edge[0], edge[1], edge[2]
+        rest = tuple(edge[3:])
         to_file, sep, fn = to.partition("::")
         if kind != "calls" or not sep or to_file.endswith(".go") \
-                or "::" in fn or not frm.partition("::")[0].endswith(".go"):
-            kept.append((frm, to, kind))
+                or "::" in fn or not frm.partition("::")[0].endswith(".go") \
+                or to.startswith(UNRESOLVED_PREFIX):
+            kept.append((frm, to, kind) + rest)
             continue
         import_path = to_file
         pkg_dir: Optional[str] = None
+        reason: Optional[str] = None
         if module is not None:
             if import_path == module:
                 pkg_dir = "."
             elif import_path.startswith(module + "/"):
                 pkg_dir = import_path[len(module) + 1:]
-            # else: external (stdlib/third-party) -> drop below
+            else:
+                reason = "external"  # stdlib/third-party
         elif unreadable:
             # go.mod exists but could not be read: no suffix
-            # fallback guessing; the placeholder drops below and
-            # the indexer reports the index incomplete.
-            pkg_dir = None
+            # fallback guessing; the indexer reports incomplete.
+            reason = "incomplete_index"
         else:
             dirs = {d for d, _ in package_index}
             matches = [d for d in dirs
@@ -2496,11 +3249,24 @@ def resolve_go_edges(edges: list, symbols_set: set,
                 best = [d for d in matches if len(d) == longest]
                 if len(best) == 1:
                     pkg_dir = best[0]
+                else:
+                    reason = "ambiguous_symbol"
+            else:
+                reason = "external"
         candidates = package_index.get((pkg_dir, fn), []) if pkg_dir else []
         if len(candidates) == 1:
-            kept.append((frm, candidates[0], kind))
+            kept.append((frm, candidates[0], kind) + rest)
             resolved += 1
-        # else unresolved/external/ambiguous: no fabricated edge
+        else:
+            if reason is None:
+                if len(candidates) > 1:
+                    reason = "ambiguous_symbol"
+                elif pkg_dir in {d for d, _ in package_index}:
+                    reason = "missing_symbol"
+                else:
+                    reason = "missing_module"
+            kept.append((frm, _unresolved_target(to, reason),
+                         kind) + rest)
     return kept, resolved
 
 
@@ -2526,6 +3292,9 @@ def resolve_rust_edges(edges: list, symbols_set: set,
     exactly one does; otherwise lib.rs (extraction order) wins.
     `implements` edges also require the implementing type to
     exist, so `impl Display for String` fabricates neither end.
+    Candidates with no existing target become __unresolved__
+    rows (missing_module/missing_symbol) for the insert-time
+    split instead of being silently dropped.
     Returns (kept_edges, dropped_count).
     """
     indexed_rs = {sym.partition("::")[0] for sym in symbols_set
@@ -2611,9 +3380,15 @@ def resolve_rust_edges(edges: list, symbols_set: set,
             break
         return result
 
+    files_set = {sym.partition("::")[0] for sym in symbols_set}
     kept: list = []
     dropped = 0
-    for frm, to, kind in edges:
+    for edge in edges:
+        frm, to, kind = edge[0], edge[1], edge[2]
+        rest = tuple(edge[3:])
+        if to.startswith(UNRESOLVED_PREFIX):
+            kept.append((frm, to, kind) + rest)
+            continue
         caller_file = frm.partition("::")[0]
         if frm.startswith("__rust__::"):
             # Implements placeholder: candidate type IDs in frm,
@@ -2634,15 +3409,26 @@ def resolve_rust_edges(edges: list, symbols_set: set,
             dropped += len(from_candidates) - \
                 (1 if chosen_from else 0)
             if chosen_from is None:
-                # Still count the trait candidates as dropped.
+                # Type endpoint unresolved: record it (owned by
+                # the impl file) instead of dropping silently.
                 try:
                     trait_candidates = json.loads(
                         to[len("__rust__::"):]) \
                         if to.startswith("__rust__::") else [to]
                 except ValueError:
                     trait_candidates = []
-                if isinstance(trait_candidates, list):
-                    dropped += len(trait_candidates)
+                if not isinstance(trait_candidates, list):
+                    trait_candidates = []
+                trait_candidates = [c for c in trait_candidates
+                                    if isinstance(c, str)]
+                dropped += len(trait_candidates)
+                raw_from = (from_candidates[0] if from_candidates
+                            else f"{caller_file}::{MODULE_SENTINEL}")
+                raw_to = trait_candidates[0] if trait_candidates else to
+                kept.append((raw_from, _unresolved_target(
+                    raw_to,
+                    _classify_missing(raw_from, files_set)),
+                    kind) + rest)
                 continue
             frm = chosen_from
         if to.startswith("__rust__::"):
@@ -2659,16 +3445,27 @@ def resolve_rust_edges(edges: list, symbols_set: set,
                            if c in symbols_set), None)
             dropped += len(candidates) - (1 if chosen else 0)
             if chosen is not None:
-                kept.append((frm, chosen, kind))
+                kept.append((frm, chosen, kind) + rest)
+            elif candidates:
+                # No candidate exists (external crate/macro or
+                # missing module/symbol): unresolved, not stored
+                # as a phantom edge and not silently dropped.
+                kept.append((frm, _unresolved_target(
+                    candidates[0],
+                    _classify_missing(candidates[0], files_set)),
+                    kind) + rest)
             continue
         if caller_file.endswith(".rs") and (
                 to not in symbols_set
                 or (kind == "implements" and frm not in symbols_set)):
             dropped += 1
+            missing = to if frm in symbols_set else frm
+            kept.append((frm, _unresolved_target(
+                to, _classify_missing(missing, files_set)),
+                kind) + rest)
             continue
-        kept.append((frm, to, kind))
+        kept.append((frm, to, kind) + rest)
     return kept, dropped
-
 
 def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
     """Files whose change can change this file's stored edges.
@@ -2751,7 +3548,8 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
                         isinstance(spec.get("from"), list):
                     targets = targets + spec["from"]
             for target in targets:
-                if not isinstance(target, str):
+                if not isinstance(target, str) or \
+                        target.startswith(UNRESOLVED_PREFIX):
                     continue
                 target_file = target.partition("::")[0]
                 if target_file.endswith(".rs") and \
@@ -2792,6 +3590,8 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
     if lang == "go":
         _symbols, edges = extract_go(code, rel_path)
         for _frm, to, _kind in edges:
+            if to.startswith(UNRESOLVED_PREFIX):
+                continue
             import_path = to.partition("::")[0]
             if import_path.endswith(".go"):
                 continue
@@ -2802,10 +3602,16 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
             parts = import_path.split("/")
             for i in range(len(parts)):
                 deps.add("/".join(parts[i:]) + "/")
+            # The import may be the module root itself
+            # (import "example.com/demo" -> package in "."):
+            # depend on root-level files too.
+            deps.add(".")
         return deps
     if lang in ("javascript", "typescript"):
         _symbols, edges = extract_js_ts(code, rel_path, lang)
         for _frm, to, _kind in edges:
+            if to.startswith(UNRESOLVED_PREFIX):
+                continue
             target_file = to.partition("::")[0]
             if target_file != rel_posix:
                 deps.add(target_file)
@@ -2827,6 +3633,61 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
                 deps.add(joined + "/index" + ext)
         return deps
     return deps
+
+
+def _revalidate_stored_edges(cur) -> tuple:
+    """Demote dangling stored edges; promote newly-resolved ones.
+
+    Runs inside the indexing transaction after new rows are
+    inserted, before commit (the deferred endpoint FKs are the
+    backstop).  An edge whose endpoint was deleted/renamed in
+    another file is demoted to unresolved_edges with its owner
+    preserved — deleting/reindexing one file never silently
+    destroys another file's facts.  An unresolved row whose
+    concrete raw_target (and from_id) now exists is promoted
+    back to an edge, so a target appearing later resolves even
+    when dependency invalidation did not re-extract the owner.
+    unknown_receiver/ambiguous rows never promote: their raw
+    spelling is not a symbol ID and uniqueness is not evidence.
+    Returns (demoted, promoted).
+    """
+    symbols_set = {r[0] for r in cur.execute("SELECT id FROM symbols")}
+    files_set = {r[0] for r in cur.execute("SELECT path FROM files")}
+    demoted = 0
+    for frm, to, kind, owner in cur.execute(
+            "SELECT from_id, to_id, kind, owner_file FROM edges"
+            ).fetchall():
+        if frm in symbols_set and to in symbols_set:
+            continue
+        outcome, row = _split_candidate(
+            frm, to, kind, owner, symbols_set, files_set)
+        assert outcome == "unresolved"
+        cur.execute(
+            "INSERT OR IGNORE INTO unresolved_edges "
+            "(from_id, raw_target, kind, reason, owner_file) "
+            "VALUES (?,?,?,?,?)", row)
+        cur.execute(
+            "DELETE FROM edges WHERE from_id = ? AND to_id = ? "
+            "AND kind = ? AND owner_file = ?", (frm, to, kind, owner))
+        demoted += 1
+    promoted = 0
+    for frm, raw, kind, reason, owner in cur.execute(
+            "SELECT from_id, raw_target, kind, reason, owner_file "
+            "FROM unresolved_edges").fetchall():
+        if reason not in ("missing_module", "missing_symbol",
+                          "external"):
+            continue
+        if frm in symbols_set and raw in symbols_set:
+            cur.execute(
+                "INSERT OR IGNORE INTO edges "
+                "(from_id, to_id, kind, owner_file) VALUES (?,?,?,?)",
+                (frm, raw, kind, owner))
+            cur.execute(
+                "DELETE FROM unresolved_edges WHERE from_id = ? "
+                "AND raw_target = ? AND kind = ? AND reason = ? "
+                "AND owner_file = ?", (frm, raw, kind, reason, owner))
+            promoted += 1
+    return demoted, promoted
 
 
 class _ForceRebuildNeeded(Exception):
@@ -2867,7 +3728,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # An unreadable go.mod is not an absent go.mod: it gets its
     # own fingerprint (so a later readable go.mod forces a clean
     # re-resolve) and is reported in result["failed"] with
-    # complete=False, with Go cross-package edges dropped rather
+    # complete=False, with Go cross-package references unresolved rather
     # than suffix-guessed (see resolve_go_edges).
     _go_mod_text, _go_mod_failed = _read_go_mod(project_dir)
     config_fingerprint = hashlib.sha256(json.dumps(
@@ -2911,6 +3772,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         # graph, because the prior graph lives in a different file
         # until the atomic replace.
         cur.execute("DELETE FROM edges")
+        cur.execute("DELETE FROM unresolved_edges")
         cur.execute("DELETE FROM symbols")
         cur.execute("DELETE FROM files")
         cur.execute("DELETE FROM symbols_fts")
@@ -2995,19 +3857,16 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
                     for name, entry in parsed.items()}
 
     t0 = time.time()
-    # Prune deleted files.  Incoming edges are re-resolved by
-    # invalidating their importers below (dependency tokens name
-    # the deleted file), keeping incremental == force indexing:
-    # a wildcard/Rust/Go edge to a deleted target drops, an
-    # explicit Python import edge is re-emitted as force would.
+    # Prune deleted files.  Deleting the files row cascades to
+    # that file's symbols and to the edges/unresolved rows it
+    # owns (owner_file) — and nothing else: incoming edges owned
+    # by other files survive here and are re-resolved by
+    # invalidating their importers below, or demoted to
+    # unresolved_edges by _revalidate_stored_edges() when the
+    # owner is not re-extracted.  No from_id-prefix purge.
     if deleted_paths:
         for dp in deleted_paths:
             cur.execute("DELETE FROM files WHERE path = ?", (dp,))
-            cur.execute("DELETE FROM symbols WHERE file = ?", (dp,))
-            cur.execute(
-                "DELETE FROM edges WHERE substr(from_id, 1, length(?) + 2) = ? || '::'",
-                (dp, dp),
-            )
             meta_deletes.add(f"deps:{dp}")
             meta_deletes.add(f"reexports:{dp}")
     to_reindex = []
@@ -3070,6 +3929,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
             deps = unchanged_deps.get(rel, set())
             if any(token == path or (token.endswith("/")
                                      and path.startswith(token))
+                   or (token == "." and "/" not in path)
                    for token in deps for path in affected):
                 full, st = remaining.pop(rel)
                 invalidated.append((full, rel, st))
@@ -3093,15 +3953,22 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         staged.append((full, rel, st, code))
 
     # Purge old data only for files successfully staged above.
+    # Edges/unresolved rows are purged by owner_file (the file
+    # whose declaration site generated them), never by from_id
+    # prefix: reindexing a type's file must not delete an
+    # `implements` edge owned by the impl file, and reindexing a
+    # target file must not delete incoming edges owned by its
+    # callers.  Those survive and are revalidated before commit.
     if staged and not force:
         rel_paths = [r[1] for r in staged]
-        # Purge symbols
-        cur.executemany("DELETE FROM symbols WHERE file = ?", [(p,) for p in rel_paths])
-        # Purge edges from these files
         cur.executemany(
-            "DELETE FROM edges WHERE substr(from_id, 1, length(?) + 2) = ? || '::'",
-            [(p, p) for p in rel_paths],
-        )
+            "DELETE FROM edges WHERE owner_file = ?",
+            [(p,) for p in rel_paths])
+        cur.executemany(
+            "DELETE FROM unresolved_edges WHERE owner_file = ?",
+            [(p,) for p in rel_paths])
+        cur.executemany("DELETE FROM symbols WHERE file = ?",
+                        [(p,) for p in rel_paths])
 
     for full, rel, st, code in staged:
         file_hash = hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()
@@ -3113,7 +3980,10 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         _WILDCARD_IMPORTS.pop(rel, None)
         symbols, edges = extract_symbols_and_edges(code, full, rel, lang)
         all_symbols.extend(symbols)
-        all_edges.extend(edges)
+        # Tag every candidate with its owner file: purge and
+        # unresolved storage are owner-driven from here on.
+        all_edges.extend((frm, to, kind, rel)
+                         for frm, to, kind in edges)
         all_files.append((rel, lang, st.st_mtime, st.st_size, file_hash))
         deps = _dependency_targets(code, rel, lang)
         meta_updates[f"deps:{rel}"] = json.dumps(sorted(deps))
@@ -3131,34 +4001,69 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # resolve against the whole project, not just re-parsed files.
     symbols_set = {s[0] for s in all_symbols}
     symbols_set.update(r[0] for r in cur.execute("SELECT id FROM symbols"))
-    # Wildcard placeholders -> exported symbols or dropped (never stored).
+    # Wildcard placeholders -> exported symbols or unresolved rows.
     all_edges, wildcard_edges_resolved = resolve_wildcard_edges(
         all_edges, symbols_set, project_dir)
     reexports_followed = resolve_reexport_edges(symbols_set, all_edges)
-    # Go cross-package placeholders -> real IDs or dropped (never stored).
+    # Go cross-package placeholders -> real IDs or unresolved rows.
     all_edges, go_edges_resolved = resolve_go_edges(
         all_edges, symbols_set, project_dir,
         go_mod_text=(_GO_MOD_UNREADABLE if _go_mod_failed
                      else _go_mod_text))
     # Rust candidate placeholders -> first existing candidate
-    # (external crates/macros drop, never stored phantom; several
+    # (external crates/macros unresolved, never phantom; several
     # existing candidates dedupe to the prioritised one).
     all_edges, rust_edges_dropped = resolve_rust_edges(
         all_edges, symbols_set, project_dir)
 
-    # Batch inserts
+    # Batch inserts.  Upserts, never INSERT OR REPLACE: REPLACE
+    # deletes the conflicting parent row first, which with FK
+    # cascades would destroy dependent symbols/edges.
     cur.executemany(
-        "INSERT OR REPLACE INTO files (path, language, mtime, size, hash) VALUES (?,?,?,?,?)",
+        "INSERT INTO files (path, language, mtime, size, hash) "
+        "VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+        "language = excluded.language, mtime = excluded.mtime, "
+        "size = excluded.size, hash = excluded.hash",
         all_files,
     )
     cur.executemany(
-        "INSERT OR REPLACE INTO symbols (id, name, kind, file, line_start, line_end) VALUES (?,?,?,?,?,?)",
+        "INSERT INTO symbols (id, name, kind, file, line_start, line_end) "
+        "VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+        "name = excluded.name, kind = excluded.kind, "
+        "file = excluded.file, line_start = excluded.line_start, "
+        "line_end = excluded.line_end",
         all_symbols,
     )
+    # Validate-then-split: only candidates whose endpoints both
+    # exist become edges; everything else is stored unresolved
+    # with a reason.  No dangling edge can be inserted.
+    symbols_set = {r[0] for r in cur.execute("SELECT id FROM symbols")}
+    files_set = {r[0] for r in cur.execute("SELECT path FROM files")}
+    resolved_edges: dict = {}
+    unresolved_rows: dict = {}
+    for frm, to, kind, owner in all_edges:
+        outcome, row = _split_candidate(
+            frm, to, kind, owner, symbols_set, files_set)
+        (resolved_edges if outcome == "edge"
+         else unresolved_rows)[row] = row
     cur.executemany(
-        "INSERT OR REPLACE INTO edges (from_id, to_id, kind) VALUES (?,?,?)",
-        all_edges,
+        "INSERT OR IGNORE INTO edges "
+        "(from_id, to_id, kind, owner_file) VALUES (?,?,?,?)",
+        sorted(resolved_edges.values()),
     )
+    cur.executemany(
+        "INSERT OR IGNORE INTO unresolved_edges "
+        "(from_id, raw_target, kind, reason, owner_file) "
+        "VALUES (?,?,?,?,?)",
+        sorted(unresolved_rows.values()),
+    )
+    # Stored rows from unchanged owners: demote edges whose
+    # endpoint vanished, promote unresolved rows whose target
+    # appeared.  After this, every edge endpoint exists and the
+    # deferred FK check at commit passes.
+    edges_demoted, unresolved_promoted = _revalidate_stored_edges(cur)
+    unresolved_total = cur.execute(
+        "SELECT COUNT(*) FROM unresolved_edges").fetchone()[0]
     # Update FTS index
     cur.execute("DELETE FROM symbols_fts")
     cur.execute("INSERT INTO symbols_fts(rowid, name, file, kind) SELECT rowid, name, file, kind FROM symbols")
@@ -3169,7 +4074,8 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         [(k,) for k in sorted(meta_deletes - set(meta_updates))],
     )
     cur.executemany(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+        "INSERT INTO meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [("id_version", ID_VERSION),
          ("project_root", project_dir),
          ("indexed_at", indexed_at),
@@ -3192,7 +4098,10 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
                    + len(skipped_outside_root),
         "skipped_outside_root": sorted(skipped_outside_root),
         "symbols": len(all_symbols),
-        "edges": len(all_edges),
+        "edges": len(resolved_edges),
+        "unresolved": unresolved_total,
+        "edges_demoted": edges_demoted,
+        "unresolved_promoted": unresolved_promoted,
         "reexports_followed": reexports_followed,
         "wildcard_edges_resolved": wildcard_edges_resolved,
         "go_edges_resolved": go_edges_resolved,
@@ -3362,7 +4271,7 @@ def _fmt_caller(src_id: str) -> str:
     # IDs are file::Qualified.name (Python/JS) or file::Type::method
     # (Go/Rust): the file is everything before the first "::".
     file, sep, qualified = src_id.partition("::")
-    if sep and qualified != "file":
+    if sep and qualified != MODULE_SENTINEL:
         return f"{qualified} in {file}"
     return f"(module level) in {file}"
 
@@ -3664,7 +4573,7 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) 
     for sym in matches:
         sym_id, file, ls = sym[0], sym[3], sym[4]
         cur.execute("""
-            SELECT e.from_id FROM edges e
+            SELECT DISTINCT e.from_id FROM edges e
             WHERE e.to_id = ? AND e.kind = 'calls'
         """, (sym_id,))
         callers = [_fmt_caller(r[0]) for r in cur.fetchall()]
@@ -3692,7 +4601,7 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
     if len(matches) > 1:
         return _ambiguous(target, matches, as_json, conn=conn)
     # No symbol match: treat the target as a file path (existing behavior).
-    target_id = matches[0][0] if matches else f"{target}::file"
+    target_id = matches[0][0] if matches else f"{target}::{MODULE_SENTINEL}"
     target_file = matches[0][3] if matches else target
 
     out: dict[str, Any] = {"target": target_id, "file": target_file, "hops": {}}
@@ -3750,15 +4659,15 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
     sym_id, name, kind, file, ls, le = matches[0]
 
     # Callers
-    cur.execute("SELECT e.from_id FROM edges e WHERE e.to_id=? AND e.kind='calls'", (sym_id,))
+    cur.execute("SELECT DISTINCT e.from_id FROM edges e WHERE e.to_id=? AND e.kind='calls'", (sym_id,))
     callers = [_fmt_caller(r[0]) for r in cur.fetchall()]
 
     # Callees
-    cur.execute("SELECT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='calls'", (sym_id,))
+    cur.execute("SELECT DISTINCT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='calls'", (sym_id,))
     callees = [_fmt_caller(r[0]) for r in cur.fetchall()]
 
     # Inheritance
-    cur.execute("SELECT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='extends'", (sym_id,))
+    cur.execute("SELECT DISTINCT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='extends'", (sym_id,))
     extends = [r[0].partition("::")[2] or r[0] for r in cur.fetchall()]
 
     # Source is read from the indexed project, not from wherever
@@ -3835,6 +4744,17 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
     n_syms  = cur.execute("SELECT COUNT(*) FROM symbols WHERE kind != 'file'").fetchone()[0]
     n_edges = cur.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
     edge_kinds = dict(cur.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind").fetchall())
+    # Unresolved references are stored separately from edges;
+    # report their count/reasons additively.  A legacy DB without
+    # the table reports None (unknown), never zero.
+    try:
+        unresolved_reasons = dict(cur.execute(
+            "SELECT reason, COUNT(*) FROM unresolved_edges "
+            "GROUP BY reason").fetchall())
+        n_unresolved = sum(unresolved_reasons.values())
+    except sqlite3.Error:
+        unresolved_reasons = None
+        n_unresolved = None
     # Freshness/binding signal: which project this DB answers for and
     # when it was last indexed (None for legacy unbound DBs).
     try:
@@ -3848,6 +4768,8 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
     complete, failed = _index_completeness(conn)
     out = {"files": n_files, "symbols": n_syms, "edges": n_edges,
            "edge_kinds": edge_kinds,
+           "unresolved": n_unresolved,
+           "unresolved_reasons": unresolved_reasons,
            "project_root": meta.get("project_root"),
            "indexed_at": meta.get("indexed_at"),
            "complete": complete,
@@ -3855,6 +4777,8 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
     if as_json:
         return json.dumps(out, indent=2)
     text = (f"Files: {n_files}  Symbols: {n_syms}  Edges: {n_edges}  "
+            f"Unresolved: "
+            f"{n_unresolved if n_unresolved is not None else 'unknown'}  "
             f"Kinds: {edge_kinds}\n"
             f"Project: {out['project_root'] or '(unbound legacy DB)'}  "
             f"Indexed at: {out['indexed_at'] or 'unknown'}")
@@ -3873,8 +4797,10 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
 def export_graph(db_path: Optional[str] = None, fmt: str = "json") -> str:
     """Export the symbol/edge graph to JSON or GraphML. Returns the output.
 
-    JSON:  {"files": [...], "symbols": [...], "edges": [...]}
-    GraphML: XML with a node per symbol and an edge per call/extends/import.
+    JSON:  {"files": [...], "symbols": [...], "edges": [...],
+            "unresolved_edges": [...]} — edges carry owner_file;
+            unresolved references are exported separately, never
+            as edges.  GraphML contains resolved edges only.
     """
     db_file = _find_db(db_path)
     conn = connect_readonly(db_file)
@@ -3894,12 +4820,27 @@ def export_graph(db_path: Optional[str] = None, fmt: str = "json") -> str:
                 "line_start": r[4], "line_end": r[5]}
                for r in cur.execute(
                    "SELECT id, name, kind, file, line_start, line_end FROM symbols")]
-    edges = [{"from": r[0], "to": r[1], "kind": r[2]}
-             for r in cur.execute("SELECT from_id, to_id, kind FROM edges")]
+    edge_cols = {r[1] for r in cur.execute("PRAGMA table_info(edges)")}
+    owner_expr = "owner_file" if "owner_file" in edge_cols else "NULL"
+    edges = [{"from": r[0], "to": r[1], "kind": r[2],
+              "owner_file": r[3]}
+             for r in cur.execute(
+                 f"SELECT from_id, to_id, kind, {owner_expr} FROM edges")]
+    try:
+        unresolved = [
+            {"from": r[0], "raw_target": r[1], "kind": r[2],
+             "reason": r[3], "owner_file": r[4]}
+            for r in cur.execute(
+                "SELECT from_id, raw_target, kind, reason, owner_file "
+                "FROM unresolved_edges")]
+    except sqlite3.Error:
+        unresolved = []  # legacy DB: no unresolved table
     conn.close()
 
     if fmt == "json":
-        return json.dumps({"files": files, "symbols": symbols, "edges": edges}, indent=2)
+        return json.dumps({"files": files, "symbols": symbols,
+                           "edges": edges,
+                           "unresolved_edges": unresolved}, indent=2)
 
     if fmt == "graphml":
         # Minimal GraphML (no external deps). Nodes = symbols, edges = graph edges.
@@ -4053,8 +4994,17 @@ def diff_indexes(before_db: Optional[str] = None, after_db: Optional[str] = None
         return {(r[0], r[1], r[2]) for r in
                 conn.execute("SELECT from_id, to_id, kind FROM edges")}
 
+    def unresolved_set(conn):
+        try:
+            return {(r[0], r[1], r[2], r[3]) for r in conn.execute(
+                "SELECT from_id, raw_target, kind, reason "
+                "FROM unresolved_edges")}
+        except sqlite3.Error:
+            return set()  # legacy DB: no unresolved table
+
     b_syms, a_syms = symbol_ids(bc), symbol_ids(ac)
     b_edges, a_edges = edges_set(bc), edges_set(ac)
+    b_unres, a_unres = unresolved_set(bc), unresolved_set(ac)
 
     new_syms = a_syms - b_syms
     removed_syms = b_syms - a_syms
@@ -4089,6 +5039,11 @@ def diff_indexes(before_db: Optional[str] = None, after_db: Optional[str] = None
             "removed": len(removed_edges),
             "unchanged": len(b_edges & a_edges),
         },
+        "unresolved_edges": {
+            "added": len(a_unres - b_unres),
+            "removed": len(b_unres - a_unres),
+            "unchanged": len(b_unres & a_unres),
+        },
         "sample_new_symbols": sorted(new_syms)[:10],
         "sample_removed_symbols": sorted(removed_syms)[:10],
         "per_file_impact": per_file,
@@ -4101,6 +5056,8 @@ def diff_indexes(before_db: Optional[str] = None, after_db: Optional[str] = None
     s, e = result["symbols"], result["edges"]
     lines.append(f"Symbols: +{s['added']} / -{s['removed']} / {s['unchanged']} unchanged")
     lines.append(f"Edges:   +{e['added']} / -{e['removed']} / {e['unchanged']} unchanged")
+    u = result["unresolved_edges"]
+    lines.append(f"Unresolved: +{u['added']} / -{u['removed']} / {u['unchanged']} unchanged")
     if result["sample_new_symbols"]:
         lines.append(f"\nNew symbols (first {len(result['sample_new_symbols'])}):")
         lines += [f"  + {x}" for x in result["sample_new_symbols"]]
