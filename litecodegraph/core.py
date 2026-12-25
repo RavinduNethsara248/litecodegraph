@@ -189,6 +189,18 @@ def _merge_scoped_types(outer: dict, inner: dict,
             outer[key] = value
 
 
+def _merge_scoped_bound(outer: set, inner: set,
+                        declared: set) -> None:
+    """Merge a block scope's locally-bound names into its parent.
+
+    Bound names declared in the inner scope are discarded (the
+    outer binding resumes after the block); bindings of outer
+    names (plain assignment to a variable declared outside)
+    persist.  A name already bound outside stays bound.
+    """
+    outer |= inner - declared
+
+
 def _unresolved_target(raw: str, reason: str) -> str:
     return UNRESOLVED_PREFIX + json.dumps(
         {"raw": raw, "reason": reason}, separators=(",", ":"))
@@ -773,6 +785,23 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     defined: dict[str, list[str]] = {}
     defined_classes: set[str] = set()
 
+    def type_alias_name(node: Any) -> Optional[str]:
+        # `type x = int` / `type x[T] = list[T]`: the grammar
+        # exposes the alias under the "left" field as a `type`
+        # node wrapping an identifier or generic_type — there is
+        # no "name" field, so looking one up silently matched
+        # nothing and the alias never invalidated evidence.
+        # The first identifier in document order is the alias
+        # name (before any type parameters).
+        left = node.child_by_field_name("left")
+        stack = [left] if left is not None else []
+        while stack:
+            cur = stack.pop(0)
+            if cur.type == "identifier":
+                return node_text(src, cur)
+            stack = list(cur.children) + stack
+        return None
+
     def collect(node: Any, container: tuple = (),
                 deferred: bool = False, in_lambda: bool = False) -> None:
         nonlocal src
@@ -906,6 +935,34 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             binding_events.append(
                                 (node.end_byte, "module", alias,
                                  imported_modules[alias]))
+        elif node.type == "type_alias_statement":
+            # A module-level `type x = int` rebinds x like an
+            # assignment: it shadows an earlier class/import of
+            # the same name (and is shadowed by a later one).
+            if not container and not in_lambda:
+                alias = type_alias_name(node)
+                if alias is not None:
+                    binding_events.append(
+                        (node.end_byte, "bound", alias, None))
+        elif node.type == "case_clause":
+            # A module-level match capture binds before the case
+            # body runs, shadowing an earlier class/import.
+            if not container and not in_lambda:
+                body = next((c for c in node.children
+                             if c.type == "block"), None)
+                # Just before the body: a reference as the
+                # body's first statement is already bound.
+                pos = max(node.start_byte, body.start_byte - 1) \
+                    if body is not None else node.start_byte
+                stack = [c for c in node.children
+                         if c.type == "case_pattern"]
+                while stack:
+                    cur = stack.pop()
+                    if cur.type == "identifier":
+                        binding_events.append(
+                            (pos, "bound",
+                             node_text(src, cur), None))
+                    stack.extend(cur.children)
         elif not container and not in_lambda and node.type in (
                 "assignment", "augmented_assignment", "for_statement",
                 "named_expression", "delete_statement",
@@ -936,8 +993,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             elif node.type == "for_statement":
                 left = node.child_by_field_name("left")
                 body = node.child_by_field_name("body")
-                pos = body.start_byte if body is not None \
-                    else node.start_byte
+                pos = max(node.start_byte, body.start_byte - 1) \
+                    if body is not None else node.start_byte
                 if left is not None:
                     for nm in target_names(left):
                         binding_events.append((pos, "bound", nm, None))
@@ -1101,11 +1158,15 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             if kind == "local":
                 if len(segments) == 1:
                     return f"{rel_path}::{qualified}"
-                # Explicit local container without the member: no
-                # fabricated edge (it may be inherited).
+                # Explicit local container without the member:
+                # recorded missing_symbol (it may be inherited),
+                # never a fabricated edge and never silently
+                # dropped — the same taxonomy JS applies to an
+                # explicit container.
                 if qualified in defined.get(segments[-1], []):
                     return f"{rel_path}::{qualified}"
-                return None
+                return _unresolved_target(
+                    qualified, "missing_symbol")
             if kind == "module":
                 if len(segments) == 1:
                     return None  # calling/subclassing a module
@@ -1135,6 +1196,13 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         ref = resolve_reference(
             ctor_text.split(".") + [callee], pos, deferred)
         if ref is not _USE_EXISTING:
+            if ref is None:
+                # The constructor head is bound to something with
+                # no symbol (assignment/type alias shadowing a
+                # class or module): unknown receiver, recorded
+                # rather than silently dropped.
+                return _unresolved_target(
+                    f"{ctor_text}().{callee}", "unknown_receiver")
             return ref
         head = ctor_text.split(".")[0]
         if head in defined and ctor_text not in defined_classes \
@@ -1215,6 +1283,145 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                              else node_text(src, c))
         return names
 
+    def function_bound_names(func_node: Any,
+                             after_pos: Optional[int] = None,
+                             nested_nonlocal: bool = False,
+                             exempt_declared: bool = True) -> set:
+        """Names bound in a function/lambda's own scope.
+
+        Python determines a function's local names statically:
+        a name bound anywhere in the body is local throughout
+        it, and a closure captures the enclosing function's
+        cell, so a rebinding after the closure is created is
+        what the closure sees when called.  Both facts need a
+        whole-body scan, not just sequential traversal.
+
+        With `after_pos`, only bindings that take effect after
+        that byte position count (a binding node containing the
+        position, e.g. a `for` target or an assignment whose
+        RHS creates the closure, counts: it rebinds on later
+        iterations / after the RHS evaluates).  Nested
+        function/class bodies are not descended into — their
+        bindings are their own scope — except that a nested
+        function's `nonlocal` assignments and a nested lambda's
+        walrus bindings rebind this function's cell whenever
+        they are called, so with `nested_nonlocal` they count
+        regardless of position.  Class-body bindings are the
+        class namespace, never this function's cell.
+        """
+        names: set = set()
+        exempt: set = set()
+
+        def wanted(node: Any) -> bool:
+            return after_pos is None or node.end_byte > after_pos
+
+        def record(node: Any, bound: list) -> None:
+            if wanted(node):
+                names.update(bound)
+
+        def check_nonlocal(fn: Any) -> None:
+            nonlocal_names = set()
+            body = fn.child_by_field_name("body")
+            stack = [body] if body is not None else []
+            while stack:
+                cur = stack.pop()
+                if cur is not body and cur.type in (
+                        "function_definition", "lambda",
+                        "class_definition"):
+                    continue
+                if cur.type == "nonlocal_statement":
+                    nonlocal_names.update(
+                        node_text(src, c) for c in cur.children
+                        if c.type == "identifier")
+                stack.extend(cur.children)
+            if nonlocal_names:
+                names.update(nonlocal_names & function_bound_names(
+                    fn, exempt_declared=False))
+
+        def scan(node: Any, in_lambda: bool = False) -> None:
+            if node.type in ("function_definition", "lambda",
+                             "class_definition"):
+                if node.type in ("function_definition",
+                                 "class_definition"):
+                    name_node = node.child_by_field_name("name")
+                    if name_node is not None:
+                        record(node, [node_text(src, name_node)])
+                if nested_nonlocal:
+                    if node.type == "function_definition":
+                        check_nonlocal(node)
+                    elif node.type == "class_definition":
+                        stack = list(node.children)
+                        while stack:
+                            cur = stack.pop()
+                            if cur.type == "function_definition":
+                                check_nonlocal(cur)
+                            stack.extend(cur.children)
+                # Decorators/defaults/bases evaluate in this
+                # scope; the body is a nested scope.
+                for child in node.children:
+                    if child.type != "block":
+                        scan(child, in_lambda
+                             or node.type == "lambda")
+                return
+            if node.type == "assignment":
+                if node.child_by_field_name("right") is not None:
+                    record(node, target_names(
+                        node.child_by_field_name("left")))
+            elif node.type == "augmented_assignment":
+                record(node, target_names(
+                    node.child_by_field_name("left")))
+            elif node.type == "named_expression":
+                name_node = node.child_by_field_name("name")
+                if name_node is not None and (
+                        in_lambda or wanted(node)):
+                    names.add(node_text(src, name_node))
+            elif node.type == "delete_statement":
+                for child in node.children:
+                    record(node, target_names(child))
+            elif node.type == "for_statement":
+                record(node, target_names(
+                    node.child_by_field_name("left")))
+            elif node.type == "as_pattern_target":
+                record(node, target_names(node))
+            elif node.type in ("import_statement",
+                               "import_from_statement"):
+                bound = import_bound_names(node)
+                if bound:
+                    record(node, bound)
+            elif node.type == "type_alias_statement":
+                alias = type_alias_name(node)
+                if alias is not None:
+                    record(node, [alias])
+            elif node.type == "case_clause":
+                stack = [c for c in node.children
+                         if c.type == "case_pattern"]
+                while stack:
+                    cur = stack.pop()
+                    if cur.type == "identifier":
+                        record(node, [node_text(src, cur)])
+                    stack.extend(cur.children)
+            elif node.type in ("global_statement",
+                               "nonlocal_statement"):
+                exempt.update(node_text(src, c)
+                              for c in node.children
+                              if c.type == "identifier")
+            for child in node.children:
+                scan(child, in_lambda)
+
+        body = func_node.child_by_field_name("body")
+        if body is None:
+            body = next((c for c in func_node.children
+                         if c.type == "block"), None)
+        if body is not None:
+            if body.type == "block":
+                for child in body.children:
+                    scan(child)
+            else:  # lambda body expression
+                scan(body, in_lambda=True)
+        if exempt_declared and after_pos is None:
+            names -= exempt
+        return names
+
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
                    enclosing_class: Optional[str] = None,
@@ -1223,7 +1430,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                    in_function: bool = False,
                    class_base: Optional[dict] = None,
                    local_bound: Optional[set] = None,
-                   class_base_bound: Optional[set] = None) -> None:
+                   class_base_bound: Optional[set] = None,
+                   enclosing_function: Any = None) -> None:
         nonlocal src
         if local_types is None:
             local_types = {}
@@ -1270,10 +1478,35 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             for nm in param_names(params):
                 local_types.pop(nm, None)
                 local_bound.add(nm)
+            if node.type == "function_definition":
+                # A name bound anywhere in this function is
+                # local throughout it, so inherited evidence
+                # for it is invalid even before the binding
+                # statement (`x.send(); x = make()` reads the
+                # local, not the enclosing cell).
+                for nm in function_bound_names(node):
+                    local_types.pop(nm, None)
+                    local_bound.add(nm)
+            if enclosing_function is not None and local_types:
+                # Closure late rebinding: the closure captures
+                # the enclosing cell, so a rebinding of the
+                # name after the closure is created — anywhere
+                # in the enclosing function — is what it sees
+                # when called.  Invalidate inherited evidence
+                # conservatively rather than attributing the
+                # call to the type bound at creation time.
+                late = function_bound_names(
+                    enclosing_function,
+                    after_pos=node.start_byte,
+                    nested_nonlocal=True)
+                for nm in late & set(local_types):
+                    local_types.pop(nm, None)
+                    local_bound.add(nm)
             class_base = None
             class_base_bound = None
             if node.type == "function_definition":
                 in_function = True
+                enclosing_function = node
         elif node.type == "class_definition":
             # The class name binds in the enclosing scope; the
             # class body gets a copy so its assignments neither
@@ -1336,11 +1569,11 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         local_bound.add(node_text(src, cur))
                 stack.extend(cur.children)
         elif node.type == "type_alias_statement":
-            name_node = node.child_by_field_name("name")
-            if name_node is not None:
-                local_types.pop(node_text(src, name_node), None)
+            alias = type_alias_name(node)
+            if alias is not None:
+                local_types.pop(alias, None)
                 if scoped:
-                    local_bound.add(node_text(src, name_node))
+                    local_bound.add(alias)
         if node.type in ("function_definition", "class_definition"):
             m = re.search(r"(?:def|class)\s+(\w+)", node_text(src, node))
             if m:
@@ -1380,10 +1613,12 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     qualified = f"{enclosing_class}.{callee}"
                     if qualified in defined.get(callee, []):
                         callee_id = f"{rel_path}::{qualified}"
-                    elif callee in local_names:
+                    else:
                         # Explicit container without the method
-                        # (possibly inherited): unresolved, never a
-                        # guess at an unrelated unique definition.
+                        # (possibly inherited): recorded
+                        # missing_symbol, never a guess at an
+                        # unrelated unique definition and never
+                        # silently dropped.
                         callee_id = _unresolved_target(
                             f"{obj}.{callee}", "missing_symbol")
                 elif callee and obj in local_types:
@@ -1394,7 +1629,23 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     # ClassName().method() / mod.A().method() /
                     # B().method(): constructor chain names the container.
                     ctor = obj_node.child_by_field_name("function")
-                    if ctor and ctor.type in ("identifier", "attribute"):
+                    if ctor and ctor.type in ("identifier", "attribute") \
+                            and node_text(src, ctor).split(".")[0] \
+                            in local_bound:
+                        # Constructor head is locally bound
+                        # (parameter/assignment shadowing the
+                        # class/module): unknown receiver.
+                        ctor_text = node_text(src, ctor)
+                        head = ctor_text.split(".")[0]
+                        if callee in local_names \
+                                or head in imported_modules \
+                                or head in imported_symbols \
+                                or head in defined \
+                                or head in local_names:
+                            callee_id = _unresolved_target(
+                                f"{ctor_text}().{callee}",
+                                "unknown_receiver")
+                    elif ctor and ctor.type in ("identifier", "attribute"):
                         callee_id = resolve_ctor(
                             node_text(src, ctor), callee,
                             node.start_byte, deferred)
@@ -1410,8 +1661,18 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     # def/class, ...), so it does not name the
                     # module/container the scope-blind registries
                     # would resolve it through, and its type is
-                    # not established: unknown receiver.
-                    if callee in local_names:
+                    # not established: unknown receiver.  Record
+                    # it when the callee is known in this file or
+                    # the head shadows an explicit module /
+                    # container / import (`os = make();
+                    # os.getcwd()`), rather than dropping the
+                    # shadowed reference silently.
+                    head = obj.split(".")[0]
+                    if callee in local_names \
+                            or head in imported_modules \
+                            or head in imported_symbols \
+                            or head in defined \
+                            or head in local_names:
                         callee_id = _unresolved_target(
                             f"{obj}.{callee}", "unknown_receiver")
                 elif callee:
@@ -1425,7 +1686,18 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             node.start_byte, deferred,
                             require_head_binding=True)
                     if ref is not _USE_EXISTING:
-                        callee_id = ref
+                        if ref is None:
+                            # Module-level binding order binds
+                            # the head to something with no
+                            # symbol (assignment/type alias/
+                            # match capture shadowing a module
+                            # or class): unknown receiver,
+                            # recorded rather than dropped.
+                            callee_id = _unresolved_target(
+                                f"{obj}.{callee}",
+                                "unknown_receiver")
+                        else:
+                            callee_id = ref
                     else:
                         handled, callee_id = resolve_explicit_chain(
                             obj, callee)
@@ -1482,7 +1754,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 child_deferred = True
             find_calls(child, container, enclosing, enclosing_class,
                        child_deferred, child_types, in_function,
-                       class_base, child_bound, class_base_bound)
+                       class_base, child_bound, class_base_bound,
+                       enclosing_function)
         if scoped_inner is not None:
             _merge_scoped_types(local_types, scoped_inner,
                                 scoped_declared)
@@ -1506,11 +1779,12 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             "identifier", "attribute"):
                         ctor_text = node_text(src, ctor)
                 head = ctor_text.split(".")[0] if ctor_text else None
-                if ctor_text and (head in imported_symbols
-                                  or head in imported_modules
-                                  or ctor_text in defined_classes
-                                  or head in defined_classes
-                                  or wildcard_imports):
+                if ctor_text and head not in local_bound and (
+                        head in imported_symbols
+                        or head in imported_modules
+                        or ctor_text in defined_classes
+                        or head in defined_classes
+                        or wildcard_imports):
                     local_types[var] = ctor_text
                 else:
                     # Reassignment to anything else invalidates
@@ -1808,19 +2082,170 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             elif stmt.type in ("class_declaration",
                                "abstract_class_declaration",
                                "function_declaration",
-                               "generator_function_declaration"):
+                               "generator_function_declaration",
+                               "enum_declaration"):
                 name_node = stmt.child_by_field_name("name")
                 if name_node is not None:
                     names.add(node_text(src, name_node))
         return names
 
+    def var_names_in_function(node: Any) -> set:
+        # `var` declarations hoist to the enclosing function:
+        # a `var x` anywhere in the body (outside nested
+        # functions/classes) shadows an outer x throughout the
+        # function, even before the declaration point.
+        names: set = set()
+        body = node.child_by_field_name("body")
+        stack = [body] if body is not None else []
+        while stack:
+            cur = stack.pop()
+            if cur is not body and cur.type in (
+                    "function_declaration", "method_definition",
+                    "arrow_function", "function_expression",
+                    "generator_function_declaration",
+                    "generator_function", "class_declaration",
+                    "abstract_class_declaration", "class"):
+                continue
+            if cur.type == "variable_declaration":
+                for d in cur.children:
+                    if d.type == "variable_declarator":
+                        names.update(pattern_names(
+                            d.child_by_field_name("name")))
+            stack.extend(cur.children)
+        return names
+
+    def late_rebound_names(after_pos: int, evidence: set,
+                           ancestor_ids: set) -> set:
+        """Evidence names rebound after a closure is created.
+
+        A closure captures the variable, not its value at
+        creation: `let x = new Client(); const f = () =>
+        x.send(); x = make();` sees the later binding when
+        called.  Scan the whole file for assignment-form
+        rebindings (plain/augmented/update, destructuring and
+        for-of assignment, `var` declarators) after the
+        closure's start, excluding assignments to a name
+        shadowed by a parameter, block-scoped declaration,
+        catch/for binding, or hoisted `var` in an intervening
+        scope.  Lexical declarations do not rebind an outer
+        variable (a same-scope one shadows it for the whole
+        block, which block entry already handles).
+        """
+        found: set = set()
+
+        def record(names: list, shadowed: set) -> None:
+            found.update(nm for nm in names
+                         if nm in evidence
+                         and nm not in shadowed)
+
+        def scan(node: Any, shadowed: set) -> None:
+            if node.end_byte <= after_pos or found >= evidence:
+                return
+            # A declaration in an ancestor scope of the closure
+            # is the captured variable itself, so assignments
+            # to it rebind the capture; a declaration in any
+            # other scope shadows it and assignments there do
+            # not count.
+            inner_shadow = shadowed
+            if node.id in ancestor_ids:
+                if node.type == "for_in_statement":
+                    head = node.child_by_field_name("left")
+                    if head is not None and head.type not in (
+                            "lexical_declaration",
+                            "variable_declaration"):
+                        record(pattern_names(head), shadowed)
+            elif node.type in ("function_declaration",
+                             "method_definition",
+                             "arrow_function",
+                             "function_expression",
+                             "generator_function_declaration",
+                             "generator_function"):
+                inner_shadow = shadowed | set(pattern_names(
+                    node.child_by_field_name("parameters")))
+                inner_shadow |= set(pattern_names(
+                    node.child_by_field_name("parameter")))
+                inner_shadow |= var_names_in_function(node)
+                body = node.child_by_field_name("body")
+                if body is not None and \
+                        body.type == "statement_block":
+                    inner_shadow |= declared_names(body.children)
+                if node.type in ("function_expression",
+                                 "generator_function"):
+                    name_node = node.child_by_field_name("name")
+                    if name_node is not None:
+                        inner_shadow.add(
+                            node_text(src, name_node))
+            elif node.type in ("class_declaration",
+                               "abstract_class_declaration",
+                               "class"):
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    inner_shadow = shadowed | {
+                        node_text(src, name_node)}
+            elif node.type == "statement_block":
+                inner_shadow = shadowed | declared_names(
+                    node.children)
+            elif node.type == "switch_body":
+                stmts = [c for case in node.children
+                         if case.type in ("switch_case",
+                                          "switch_default")
+                         for c in case.children]
+                inner_shadow = shadowed | declared_names(stmts)
+            elif node.type in ("for_statement",
+                               "for_in_statement"):
+                head = node.child_by_field_name(
+                    "initializer"
+                    if node.type == "for_statement" else "left")
+                inner_shadow = shadowed | declared_names(
+                    [head] if head is not None else [])
+                if node.type == "for_in_statement" and \
+                        head is not None and head.type not in (
+                            "lexical_declaration",
+                            "variable_declaration"):
+                    record(pattern_names(head), shadowed)
+            elif node.type == "catch_clause":
+                param = node.child_by_field_name("parameter")
+                if param is None:
+                    param = next((c for c in node.children
+                                  if c.type in (
+                                      "identifier",
+                                      "object_pattern",
+                                      "array_pattern")), None)
+                inner_shadow = shadowed | set(
+                    pattern_names(param))
+            if node.type == "assignment_expression":
+                record(pattern_names(
+                    node.child_by_field_name("left")), shadowed)
+            elif node.type == "augmented_assignment_expression":
+                record(pattern_names(
+                    node.child_by_field_name("left")), shadowed)
+            elif node.type == "update_expression":
+                record(pattern_names(
+                    node.child_by_field_name("argument")),
+                    shadowed)
+            elif node.type == "variable_declaration":
+                for d in node.children:
+                    if d.type == "variable_declarator":
+                        record(pattern_names(
+                            d.child_by_field_name("name")),
+                            shadowed)
+            for child in node.children:
+                scan(child, inner_shadow)
+
+        scan(tree.root_node, set())
+        return found
+
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
                    enclosing_class: Optional[str] = None,
-                   local_types: Optional[dict] = None) -> None:
+                   local_types: Optional[dict] = None,
+                   local_bound: Optional[set] = None,
+                   ancestors: tuple = ()) -> None:
         nonlocal src
         if local_types is None:
             local_types = {}
+        if local_bound is None:
+            local_bound = set()
         if node.type in ("function_declaration", "method_definition",
                          "arrow_function", "function_expression",
                          "generator_function_declaration",
@@ -1829,30 +2254,60 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                              "generator_function_declaration"):
                 name_node = node.child_by_field_name("name")
                 if name_node is not None:
+                    # A function declaration binds its name in
+                    # the enclosing scope (hoisted within its
+                    # block, which block entry also records):
+                    # later `x.send()` sees the function, not a
+                    # same-named class/container.
                     local_types.pop(node_text(src, name_node), None)
+                    local_bound.add(node_text(src, name_node))
             local_types = dict(local_types)
-            if node.type in ("function_expression",
+            local_bound = set(local_bound)
+            if node.type in ("function_declaration",
+                             "generator_function_declaration",
+                             "function_expression",
                              "generator_function"):
-                # Named function expression binds its name only
-                # inside itself.
+                # The function's own name binds inside itself.
                 name_node = node.child_by_field_name("name")
                 if name_node is not None:
                     local_types.pop(node_text(src, name_node), None)
+                    local_bound.add(node_text(src, name_node))
             for nm in pattern_names(
                     node.child_by_field_name("parameters")):
                 local_types.pop(nm, None)
+                local_bound.add(nm)
             # Single unparenthesised arrow parameter: x => ...
             for nm in pattern_names(
                     node.child_by_field_name("parameter")):
                 local_types.pop(nm, None)
+                local_bound.add(nm)
+            for nm in var_names_in_function(node):
+                local_types.pop(nm, None)
+                local_bound.add(nm)
+            if local_types:
+                # Closure late rebinding (see
+                # late_rebound_names): inherited evidence for
+                # a name rebound after this callable is
+                # created does not describe what it sees.
+                late = late_rebound_names(
+                    node.start_byte, set(local_types),
+                    {a.id for a in ancestors})
+                for nm in late:
+                    local_types.pop(nm, None)
+                    local_bound.add(nm)
         elif node.type in ("class_declaration",
                            "abstract_class_declaration", "class"):
             name_node = node.child_by_field_name("name")
             if name_node is not None and node.type != "class":
                 # Declaration binds in the enclosing scope; a
                 # class expression's name binds only inside it.
+                # Nested class declarations are recorded bound
+                # by their enclosing block (TDZ scope); a
+                # top-level class name remains an explicit
+                # container for `Client.send()`.
                 local_types.pop(node_text(src, name_node), None)
             local_types = dict(local_types)
+            local_bound = set(local_bound)
             if name_node is not None:
                 local_types.pop(node_text(src, name_node), None)
         if node.type == "for_in_statement":
@@ -1863,6 +2318,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     "lexical_declaration", "variable_declaration"):
                 for nm in pattern_names(left):
                     local_types.pop(nm, None)
+                    local_bound.add(nm)
         if node.type in ("variable_declarator",
                          "assignment_expression"):
             # const x = () => x.send() / x = () => x.send(): the
@@ -1879,6 +2335,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         "arrow_function", "function_expression",
                         "generator_function", "class"):
                 local_types.pop(node_text(src, name_node), None)
+                local_bound.add(node_text(src, name_node))
         if node.type in ("function_declaration", "method_definition",
                          "class_declaration", "abstract_class_declaration"):
             name_node = node.child_by_field_name("name")
@@ -1911,9 +2368,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     qualified = f"{enclosing_class}.{callee}"
                     if qualified in defined.get(callee, []):
                         callee_id = f"{rel_path}::{qualified}"
-                    elif callee in local_names:
+                    else:
                         # Explicit container without the method:
-                        # unresolved, no unique-name fallback.
+                        # recorded missing_symbol, no unique-name
+                        # fallback, never silently dropped.
                         callee_id = _unresolved_target(
                             f"this.{callee}", "missing_symbol")
                 elif callee and obj in local_types:
@@ -1936,7 +2394,19 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     # new ClassName().method(): constructor names container.
                     ctor = obj_node.child_by_field_name("constructor")
                     ctor_name = node_text(src, ctor) if ctor else ""
-                    if f"{ctor_name}.{callee}" in defined.get(callee, []):
+                    if ctor_name.split(".")[0] in local_bound:
+                        # Constructor head is locally bound
+                        # (parameter/declaration shadowing the
+                        # class/import): unknown receiver.
+                        head = ctor_name.split(".")[0]
+                        if callee in local_names \
+                                or head in defined \
+                                or head in imported_names \
+                                or head in external_names:
+                            callee_id = _unresolved_target(
+                                f"new {ctor_name}().{callee}",
+                                "unknown_receiver")
+                    elif f"{ctor_name}.{callee}" in defined.get(callee, []):
                         callee_id = f"{rel_path}::{ctor_name}.{callee}"
                     elif ctor_name in imported_names:
                         target_file, original = imported_names[ctor_name]
@@ -1954,6 +2424,27 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         callee_id = _unresolved_target(
                             f"new {ctor_name}().{callee}",
                             "unknown_receiver")
+                elif callee and obj_node is not None \
+                        and obj_node.type in ("identifier",
+                                              "member_expression") \
+                        and obj.split(".")[0] in local_bound:
+                    # Receiver head is locally bound (parameter,
+                    # declaration, nested function/class name,
+                    # assignment, ...), so it does not name the
+                    # class/import/container the scope-blind
+                    # registries would resolve it through, and
+                    # its type is not established: unknown
+                    # receiver, recorded when the callee is
+                    # known here or the head shadows an explicit
+                    # container/import/external name.
+                    head = obj.split(".")[0]
+                    if callee in local_names \
+                            or head in defined \
+                            or head in imported_names \
+                            or head in external_names \
+                            or head in local_names:
+                        callee_id = _unresolved_target(
+                            f"{obj}.{callee}", "unknown_receiver")
                 elif callee and f"{obj}.{callee}" in defined.get(callee, []):
                     # ClassName.method() names the container explicitly.
                     callee_id = f"{rel_path}::{obj}.{callee}"
@@ -2005,16 +2496,25 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         if scoped_declared is None:
             for child in node.children:
                 find_calls(child, container, enclosing,
-                           enclosing_class, local_types)
+                           enclosing_class, local_types,
+                           local_bound, ancestors + (node,))
         else:
+            # Block-scoped declarations shadow for the whole
+            # scope: function declarations hoist and
+            # let/const/class bindings are in TDZ before their
+            # declaration point, so outer evidence is invalid
+            # even for calls textually before the declaration.
             inner = dict(local_types)
-            if node.type == "catch_clause":
-                for nm in scoped_declared:
-                    inner.pop(nm, None)
+            inner_bound = set(local_bound) | scoped_declared
+            for nm in scoped_declared:
+                inner.pop(nm, None)
             for child in node.children:
                 find_calls(child, container, enclosing,
-                           enclosing_class, inner)
+                           enclosing_class, inner, inner_bound,
+                           ancestors + (node,))
             _merge_scoped_types(local_types, inner,
+                                scoped_declared)
+            _merge_scoped_bound(local_bound, inner_bound,
                                 scoped_declared)
         if node.type in ("variable_declarator", "assignment_expression"):
             name_node = node.child_by_field_name(
@@ -2029,17 +2529,22 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     ctor = val_node.child_by_field_name("constructor")
                     if ctor is not None:
                         ctor_name = node_text(src, ctor)
-                if ctor_name:
+                if ctor_name and ctor_name.split(".")[0] \
+                        not in local_bound:
                     local_types[var] = ctor_name
                 else:
                     # Any other (re)binding — plain, augmented,
-                    # or a bare declaration — invalidates it.
+                    # or a bare declaration — invalidates it,
+                    # as does `new Client()` where Client is
+                    # locally bound and does not name the class.
                     local_types.pop(var, None)
+                local_bound.add(var)
             elif name_node is not None:
                 # Destructuring declaration/assignment rebinds
                 # every name in the pattern.
                 for nm in pattern_names(name_node):
                     local_types.pop(nm, None)
+                    local_bound.add(nm)
         elif node.type == "augmented_assignment_expression":
             # x += 1 rebinds x to the operation's result, never
             # to a constructor instance: evidence is invalidated
@@ -2048,11 +2553,13 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             for nm in pattern_names(
                     node.child_by_field_name("left")):
                 local_types.pop(nm, None)
+                local_bound.add(nm)
         elif node.type == "update_expression":
             # x++ / ++x likewise rebinds x to a number.
             for nm in pattern_names(
                     node.child_by_field_name("argument")):
                 local_types.pop(nm, None)
+                local_bound.add(nm)
 
     find_calls(tree.root_node)
     symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
@@ -2181,9 +2688,12 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     if c.type == "identifier"]
         return []
 
-    def apply_params(params: Any, types: dict) -> None:
+    def apply_params(params: Any, types: dict,
+                     bound: Optional[set] = None) -> None:
         # Typed parameters are receiver evidence; every other
-        # parameter form shadows any outer evidence.
+        # parameter form shadows any outer evidence.  Every
+        # parameter name is locally bound, so a parameter named
+        # like an imported package or a type shadows it.
         if params is None:
             return
         for sub in params.children:
@@ -2204,6 +2714,8 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     types[var] = known
                 else:
                     types.pop(var, None)
+                if bound is not None:
+                    bound.add(var)
 
     def scoped_names(node: Any) -> Optional[tuple]:
         # (declared-in-scope, pop-on-entry) for block-scoped
@@ -2226,8 +2738,14 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                    "const_declaration",
                                    "type_declaration"):
                     for spec in stmt.children:
-                        if spec.type in ("var_spec", "const_spec",
-                                         "type_spec"):
+                        if spec.type == "type_spec":
+                            name_node = spec.child_by_field_name(
+                                "name")
+                            if name_node is not None:
+                                declared.add(
+                                    node_text(src, name_node))
+                        elif spec.type in ("var_spec",
+                                           "const_spec"):
                             value = spec.child_by_field_name(
                                 "value")
                             for c in spec.children:
@@ -2307,16 +2825,130 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             return declared, popped
         return None
 
+    def late_rebound_names(enclosing_node: Any, after_pos: int,
+                           evidence: set,
+                           ancestor_ids: set) -> set:
+        """Evidence names rebound after a func literal is created.
+
+        A func literal captures the variable, not its value:
+        `h := Handler{}; f := func() { h.Serve() }; h = make()`
+        sees the later binding when called.  Scan the enclosing
+        function for assignment-form rebindings after the
+        literal's start (plain/augmented assignment, inc/dec,
+        range/receive/type-switch assignment, and short-var
+        redeclaration as a direct statement of a block
+        enclosing the literal), excluding assignments to a
+        name shadowed by a declaration in an intervening
+        non-ancestor scope.  A declaration in a nested block
+        or construct init creates a new variable and does not
+        rebind the captured one.
+        """
+        found: set = set()
+
+        def record(names: list, shadowed: set) -> None:
+            found.update(nm for nm in names
+                         if nm in evidence
+                         and nm not in shadowed)
+
+        def param_names_of(node: Any) -> set:
+            names: set = set()
+            stack = [node]
+            while stack:
+                cur = stack.pop()
+                if cur.type == "parameter_declaration":
+                    names.update(
+                        node_text(src, c) for c in cur.children
+                        if c.type == "identifier")
+                    continue
+                if cur is not node and cur.type in (
+                        "func_literal", "function_declaration",
+                        "method_declaration", "block"):
+                    continue
+                stack.extend(cur.children)
+            return names
+
+        def scan(node: Any, shadowed: set, block_stack: list,
+                 parent_type: Optional[str] = None,
+                 root: bool = False) -> None:
+            if node.end_byte <= after_pos or found >= evidence:
+                return
+            inner = shadowed
+            stack = block_stack
+            if not root and node.id not in ancestor_ids:
+                if node.type in ("func_literal",
+                                 "function_declaration",
+                                 "method_declaration"):
+                    inner = shadowed | param_names_of(node)
+                elif node.type == "block":
+                    scoped = scoped_names(node)
+                    if scoped is not None:
+                        inner = shadowed | scoped[0]
+                else:
+                    scoped = scoped_names(node)
+                    if scoped is not None:
+                        inner = shadowed | scoped[0]
+            if node.type == "block":
+                stack = block_stack + [node.id]
+            if node.type == "assignment_statement":
+                record(left_names(
+                    node.child_by_field_name("left")), shadowed)
+            elif node.type == "inc_statement":
+                record([node_text(src, c) for c in node.children
+                        if c.type == "identifier"], shadowed)
+            elif node.type == "short_var_declaration" \
+                    and parent_type == "statement_list" \
+                    and block_stack \
+                    and block_stack[-1] in ancestor_ids:
+                record(left_names(
+                    node.child_by_field_name("left")), shadowed)
+            elif node.type == "range_clause" and not any(
+                    c.type == ":=" for c in node.children):
+                left = node.child_by_field_name("left")
+                if left is None:
+                    left = next((cc for cc in node.children
+                                 if cc.type in (
+                                     "expression_list",
+                                     "identifier")), None)
+                record(left_names(left), shadowed)
+            elif node.type == "receive_statement" and not any(
+                    c.type == ":=" for c in node.children):
+                left = node.child_by_field_name("left")
+                if left is None:
+                    left = next((cc for cc in node.children
+                                 if cc.type in (
+                                     "expression_list",
+                                     "identifier")), None)
+                record(left_names(left), shadowed)
+            elif node.type == "type_switch_statement" and not any(
+                    c.type == ":=" for c in node.children):
+                alias = node.child_by_field_name("alias")
+                if alias is None:
+                    alias = next((c for c in node.children
+                                  if c.type == "identifier"), None)
+                if alias is not None:
+                    record([node_text(src, alias)], shadowed)
+            for child in node.children:
+                scan(child, inner, stack, node.type)
+
+        scan(enclosing_node, set(), [], root=True)
+        return found
+
     def find_calls(node: Any, enclosing: Optional[str] = None,
                    recv_var: Optional[str] = None,
                    recv_type: Optional[str] = None,
-                   local_types: Optional[dict] = None) -> None:
+                   local_types: Optional[dict] = None,
+                   local_bound: Optional[set] = None,
+                   enclosing_function: Any = None,
+                   ancestors: tuple = ()) -> None:
         nonlocal src
         if local_types is None:
             local_types = {}
+        if local_bound is None:
+            local_bound = set()
         if node.type in ("function_declaration",
                          "method_declaration", "func_literal"):
             local_types = dict(local_types)
+            local_bound = set(local_bound)
             params = node.child_by_field_name("parameters")
             if params is None:
                 for c in node.children:
@@ -2328,7 +2960,21 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                 (cc for cc in c.children
                                  if cc.type == "parameter_list"),
                                 None)
-            apply_params(params, local_types)
+            if node.type == "func_literal" \
+                    and enclosing_function is not None \
+                    and local_types:
+                # Closure late rebinding (see
+                # late_rebound_names): inherited evidence for
+                # a name rebound after this literal is created
+                # does not describe what it sees when called.
+                late = late_rebound_names(
+                    enclosing_function, node.start_byte,
+                    set(local_types),
+                    {a.id for a in ancestors})
+                for nm in late:
+                    local_types.pop(nm, None)
+                    local_bound.add(nm)
+            apply_params(params, local_types, local_bound)
             type_params = node.child_by_field_name(
                 "type_parameters")
             if type_params is not None:
@@ -2337,6 +2983,7 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     cur = stack.pop()
                     if cur.type == "type_identifier":
                         local_types.pop(node_text(src, cur), None)
+                        local_bound.add(node_text(src, cur))
                     stack.extend(cur.children)
             if node.type != "func_literal":
                 name_node = node.child_by_field_name("name")
@@ -2351,13 +2998,21 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             # receiver invalidates it like any
                             # other known receiver.
                             local_types[recv_var] = recv_type
+                            local_bound.add(recv_var)
                     else:
                         recv_var, recv_type = None, None
                         enclosing = m_name
+            enclosing_function = node
         if node.type == "type_spec":
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 local_types.pop(node_text(src, name_node), None)
+                if enclosing is not None:
+                    # A local type declaration shadows a
+                    # package/type of the same name inside the
+                    # function; a package-level type remains an
+                    # explicit container.
+                    local_bound.add(node_text(src, name_node))
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             if not func_node:
@@ -2387,33 +3042,57 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                             "type_identifier", "field_identifier")]
                     if len(idents) >= 2:
                         pkg_alias, fn = idents[0], idents[-1]
-                        if pkg_alias in imported_names:
-                            edges.append((caller_id, f"{imported_names[pkg_alias]}::{fn}", "calls"))
-                        elif pkg_alias in local_types:
-                            # h := Handler{}; h.Serve() — known type.
+                        if pkg_alias in local_types:
+                            # h := Handler{}; h.Serve() — known
+                            # type.  This precedes the package/
+                            # type registries: a local variable
+                            # or parameter named like an imported
+                            # package (`utils Handler`) or a type
+                            # shadows it, and only its established
+                            # type may resolve the call.
                             known = local_types[pkg_alias]
                             if known in method_owners.get(fn, []):
                                 edges.append((caller_id, f"{rel_path}::{known}::{fn}", "calls"))
-                            elif fn in local_names:
+                            elif known in type_names:
                                 # A known local type without the
-                                # method is missing_symbol; a
-                                # builtin/non-local type (e.g. an
-                                # `int` parameter shadowing an
-                                # outer known receiver) establishes
-                                # no receiver type in this file, so
-                                # it is unknown_receiver.
-                                reason = ("missing_symbol"
-                                          if known in type_names
-                                          else "unknown_receiver")
+                                # method is missing_symbol, never
+                                # silently dropped.
                                 edges.append((caller_id, _unresolved_target(
                                     f"{pkg_alias}.{fn}",
-                                    reason), "calls"))
+                                    "missing_symbol"), "calls"))
+                            elif fn in local_names \
+                                    or pkg_alias in imported_names \
+                                    or pkg_alias in type_names:
+                                # A builtin/non-local type (e.g.
+                                # an `int` parameter shadowing a
+                                # package/type) establishes no
+                                # receiver type in this file:
+                                # unknown_receiver.
+                                edges.append((caller_id, _unresolved_target(
+                                    f"{pkg_alias}.{fn}",
+                                    "unknown_receiver"), "calls"))
+                        elif pkg_alias in local_bound:
+                            # Locally bound name (variable,
+                            # parameter, local type/const, ...)
+                            # shadowing an imported package or a
+                            # type, with no established receiver
+                            # type: unknown_receiver, never an
+                            # edge to the package/type.
+                            if fn in local_names \
+                                    or pkg_alias in imported_names \
+                                    or pkg_alias in type_names \
+                                    or pkg_alias in local_names:
+                                edges.append((caller_id, _unresolved_target(
+                                    f"{pkg_alias}.{fn}",
+                                    "unknown_receiver"), "calls"))
+                        elif pkg_alias in imported_names:
+                            edges.append((caller_id, f"{imported_names[pkg_alias]}::{fn}", "calls"))
                         elif pkg_alias in type_names:
-                            # Type.Method(...) names the container.
-                            if pkg_alias in method_owners.get(fn, []):
-                                edges.append((caller_id, f"{rel_path}::{pkg_alias}::{fn}", "calls"))
-                            elif fn in local_names:
-                                edges.append((caller_id, f"{rel_path}::{pkg_alias}::{fn}", "calls"))
+                            # Type.Method(...) names the container;
+                            # a missing method is a candidate that
+                            # fails validation (missing_symbol),
+                            # never silently dropped.
+                            edges.append((caller_id, f"{rel_path}::{pkg_alias}::{fn}", "calls"))
                         elif fn in local_names:
                             # x.Method() with unknown receiver type:
                             # a unique owner in this file is not
@@ -2425,16 +3104,23 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         if scoped is None:
             for child in node.children:
                 find_calls(child, enclosing, recv_var, recv_type,
-                           local_types)
+                           local_types, local_bound,
+                           enclosing_function,
+                           ancestors + (node,))
         else:
             declared, popped = scoped
             inner = dict(local_types)
+            inner_bound = set(local_bound) | popped
             for nm in popped:
                 inner.pop(nm, None)
             for child in node.children:
                 find_calls(child, enclosing, recv_var, recv_type,
-                           inner)
+                           inner, inner_bound,
+                           enclosing_function,
+                           ancestors + (node,))
             _merge_scoped_types(local_types, inner, declared)
+            _merge_scoped_bound(local_bound, inner_bound,
+                                declared)
         if node.type in ("short_var_declaration",
                          "assignment_statement", "var_spec",
                          "const_spec"):
@@ -2486,10 +3172,15 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         for sub in args.children:
                             if sub.type == "type_identifier":
                                 known = node_text(src, sub)
-                if known:
+                if known and known not in local_bound:
                     local_types[var] = known
                 else:
+                    # Plain/augmented reassignment, or a
+                    # composite literal of a locally bound
+                    # (shadowed) type name: no evidence.
                     local_types.pop(var, None)
+                if enclosing is not None:
+                    local_bound.add(var)
             elif left:
                 # Multi-assign / multi-declare (h, err := ...):
                 # every bound name loses prior evidence.
@@ -2497,6 +3188,17 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     if target.type == "identifier":
                         local_types.pop(node_text(src, target),
                                         None)
+                        if enclosing is not None:
+                            local_bound.add(
+                                node_text(src, target))
+        elif node.type == "inc_statement":
+            # h++ / h-- rebinds h to a number: evidence is
+            # invalidated like an augmented assignment.
+            for c in node.children:
+                if c.type == "identifier":
+                    local_types.pop(node_text(src, c), None)
+                    if enclosing is not None:
+                        local_bound.add(node_text(src, c))
 
     find_calls(tree.root_node)
     symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
@@ -2907,7 +3609,10 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             return [f"{rel_path}::{eligible[0]}"]
         if len(eligible) > 1:
             return [_unresolved_target(raw, "ambiguous_symbol")]
-        if callee in local_names:
+        # Explicit container without the method: recorded
+        # missing_symbol, never silently dropped.  (With no
+        # self type at all there is no explicit container.)
+        if self_type or trait_item:
             return [_unresolved_target(raw, "missing_symbol")]
         return []
 
@@ -2964,12 +3669,14 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             if len(trait_cands) > 1:
                 return [_unresolved_target(
                     f"{path}::{callee}", "ambiguous_symbol")]
-            if callee in local_names:
-                return [_unresolved_target(
-                    f"{path}::{callee}", "missing_symbol")]
-            return []
+            # Explicit local container without the method:
+            # recorded missing_symbol, never silently dropped.
+            return [_unresolved_target(
+                f"{path}::{callee}", "missing_symbol")]
         if segments[0] in defined:
-            return []  # explicit local container lacks the method
+            # Explicit local container lacks the method.
+            return [_unresolved_target(
+                f"{path}::{callee}", "missing_symbol")]
         if len(segments) == 1 and segments[0] in external_names:
             # e.g. HashMap::new from std: recorded external.
             return [_unresolved_target(
@@ -3018,7 +3725,13 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     defined.get(callee, [])) if "::" not in c]
                 if len(local) == 1:
                     add(rel_posix, local[0])
-                return candidates
+                    return candidates
+                # Explicit inline-module container without a
+                # unique member: recorded, never dropped.
+                reason = ("ambiguous_symbol" if len(local) > 1
+                          else "missing_symbol")
+                return [_unresolved_target(
+                    f"{path}::{callee}", reason)]
             # Plain path: this module's submodule first
             # (`mod inner; inner::deep()` in helper.rs is
             # helper/inner.rs even when a crate-root inner.rs
@@ -3095,36 +3808,99 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     def pattern_names(n: Any) -> list:
         # Names bound by a Rust pattern (let/for/match/if-let/
         # parameter/closure): identifiers anywhere in the
-        # pattern, plus shorthand struct-field bindings.
-        # Popping a non-binding identifier is safe (lost edge,
-        # never a fabricated one).
+        # pattern, plus shorthand struct-field bindings
+        # (`let Point { x } = p` binds x as a
+        # shorthand_field_identifier, not an identifier — it
+        # was previously missed, so the outer evidence for x
+        # survived the destructuring).  Popping a non-binding
+        # identifier is safe (lost edge, never a fabricated
+        # one).
         names = []
         stack = [n] if n is not None else []
         while stack:
             cur = stack.pop()
-            if cur.type in ("identifier", "field_identifier"):
+            if cur.type in ("identifier", "field_identifier",
+                            "shorthand_field_identifier"):
                 names.append(node_text(src, cur))
             stack.extend(cur.children)
         return names
+
+    def use_bound_names(node: Any, prefix: tuple = ()) -> list:
+        # Names a `use` declaration binds in its scope:
+        # `use foo::bar as x` binds x, `use foo::x` binds x,
+        # nested lists bind each leaf/alias.  A wildcard binds
+        # names this file cannot enumerate.
+        if node is None:
+            return []
+        if node.type == "use_declaration":
+            names = []
+            for c in node.children:
+                if c.type not in ("use", "visibility_modifier",
+                                  ";"):
+                    names.extend(use_bound_names(c, prefix))
+            return names
+        if node.type == "identifier":
+            return [node_text(src, node)]
+        if node.type == "self":
+            if prefix and prefix[-1] not in ("crate", "self",
+                                              "super"):
+                return [prefix[-1]]
+            return []
+        if node.type == "scoped_identifier":
+            segs = flatten_scoped(node)
+            return [segs[-1]] if segs else []
+        if node.type == "use_as_clause":
+            alias = node.child_by_field_name("alias")
+            return [node_text(src, alias)] \
+                if alias is not None else []
+        if node.type == "scoped_use_list":
+            path = node.child_by_field_name("path")
+            segs = prefix + tuple(
+                flatten_scoped(path) if path is not None else [])
+            names = []
+            for c in node.children:
+                if c.type == "use_list":
+                    names.extend(use_bound_names(c, segs))
+            return names
+        if node.type == "use_list":
+            names = []
+            for c in node.children:
+                if c.type not in ("{", "}", ","):
+                    names.extend(use_bound_names(c, prefix))
+            return names
+        return []
 
     def scoped_names(node: Any) -> Optional[tuple]:
         # (declared-in-scope, pop-on-entry) or None; see the Go
         # extractor for the merge contract.
         if node.type == "block":
             declared: set = set()
+            popped: set = set()
             for stmt in node.children:
                 if stmt.type == "let_declaration":
+                    # A let binding shadows from its statement
+                    # onward, not for the whole block.
                     declared.update(pattern_names(
                         stmt.child_by_field_name("pattern")))
                 elif stmt.type in ("function_item", "const_item",
                                    "static_item", "type_item",
                                    "struct_item", "enum_item",
                                    "trait_item", "union_item",
-                                   "macro_definition"):
+                                   "macro_definition",
+                                   "mod_item"):
+                    # Items are in scope for the whole block,
+                    # so they shadow an outer known receiver
+                    # even before their declaration point.
                     name_node = stmt.child_by_field_name("name")
                     if name_node is not None:
                         declared.add(node_text(src, name_node))
-            return declared, set()
+                        popped.add(node_text(src, name_node))
+                elif stmt.type == "use_declaration":
+                    # A use binding is likewise block-scoped.
+                    bound = use_bound_names(stmt)
+                    declared.update(bound)
+                    popped.update(bound)
+            return declared, popped
         if node.type == "match_arm":
             names = set(pattern_names(
                 node.child_by_field_name("pattern")))
@@ -3153,17 +3929,113 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             return None
         return None
 
+    def late_rebound_names(enclosing_node: Any, after_pos: int,
+                           evidence: set,
+                           ancestor_ids: set) -> set:
+        """Evidence names rebound after a closure is created.
+
+        A closure captures the variable, not its value:
+        `let mut x = Worker; let f = || x.run(); x = make();`
+        does not see the Worker binding when called (and a
+        shadowing `let` after the closure does not affect the
+        capture, so it does not count).  Scan the enclosing
+        function for plain/compound assignment to an evidence
+        name after the closure's start, excluding assignments
+        shadowed by an intervening let/parameter/pattern/item
+        binding and anything inside a nested `fn` item, which
+        cannot capture.
+        """
+        found: set = set()
+
+        def record(names: list, shadowed: set) -> None:
+            found.update(nm for nm in names
+                         if nm in evidence
+                         and nm not in shadowed)
+
+        def scan(node: Any, shadowed: set,
+                 root: bool = False) -> None:
+            if node.end_byte <= after_pos or found >= evidence:
+                return
+            if not root and node.type == "function_item":
+                return
+            if node.type == "block":
+                scoped = scoped_names(node)
+                inner = shadowed | (scoped[1] if scoped else set())
+                for child in node.children:
+                    scan(child, inner)
+                    if child.type == "let_declaration" \
+                            and child.start_byte > after_pos:
+                        # A shadowing let after the closure:
+                        # later assignments in this block refer
+                        # to the new binding, not the capture.
+                        inner = inner | set(pattern_names(
+                            child.child_by_field_name("pattern")))
+                return
+            inner = shadowed
+            if node.type == "closure_expression":
+                params = node.child_by_field_name("parameters")
+                if params is None:
+                    params = next(
+                        (c for c in node.children
+                         if c.type == "closure_parameters"), None)
+                inner = shadowed | set(pattern_names(params))
+            elif node.id not in ancestor_ids:
+                scoped = scoped_names(node)
+                if scoped is not None:
+                    inner = shadowed | scoped[0]
+            if node.type in ("assignment_expression",
+                             "compound_assignment_expr"):
+                record(pattern_names(
+                    node.child_by_field_name("left")), shadowed)
+            for child in node.children:
+                scan(child, inner)
+
+        scan(enclosing_node, set(), root=True)
+        return found
+
     def find_calls(node: Any, enclosing: Optional[str] = None,
                    container: Optional[str] = None,
                    self_type: Optional[str] = None,
                    self_trait: Optional[str] = None,
                    trait_item: Optional[str] = None,
-                   local_types: Optional[dict] = None) -> None:
+                   local_types: Optional[dict] = None,
+                   local_bound: Optional[set] = None,
+                   enclosing_function: Any = None,
+                   ancestors: tuple = ()) -> None:
         nonlocal src
         if local_types is None:
             local_types = {}
+        if local_bound is None:
+            local_bound = set()
+        if node.type in ("function_item", "const_item",
+                         "static_item", "type_item",
+                         "struct_item", "enum_item",
+                         "trait_item", "union_item",
+                         "macro_definition", "mod_item"):
+            # An item declaration rebinds its name in the
+            # enclosing scope: `let x = Worker; const x: i32
+            # = 1; x.run()` must not keep attributing the call
+            # to Worker (namespaces are not modelled, so this
+            # is conservative for type/mod items).  Block entry
+            # already pops item names for the whole block;
+            # this sequential pop covers evidence established
+            # by a let before the item in the same block.
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                local_types.pop(node_text(src, name_node), None)
+                local_bound.add(node_text(src, name_node))
+        elif node.type == "use_declaration":
+            # Likewise `use foo::bar as x` / `use foo::x`
+            # rebinds x in the enclosing scope.
+            for nm in use_bound_names(node):
+                local_types.pop(nm, None)
+                local_bound.add(nm)
         if node.type == "function_item":
-            local_types = dict(local_types)
+            # A fn item cannot capture enclosing variables, so
+            # it inherits no receiver evidence (a nested fn
+            # referencing the outer `x` does not see it).
+            local_types = {}
+            local_bound = set()
             params = node.child_by_field_name("parameters")
             if params is not None:
                 for sub in params.children:
@@ -3185,13 +4057,27 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             local_types[var] = known
                         else:
                             local_types.pop(var, None)
+                        local_bound.add(var)
                     else:
                         # Destructured parameter binds every
                         # name in the pattern.
                         for nm in pattern_names(pat):
                             local_types.pop(nm, None)
+                            local_bound.add(nm)
+            enclosing_function = node
         elif node.type == "closure_expression":
             local_types = dict(local_types)
+            local_bound = set(local_bound)
+            if enclosing_function is not None and local_types:
+                # Closure late rebinding (see
+                # late_rebound_names).
+                late = late_rebound_names(
+                    enclosing_function, node.start_byte,
+                    set(local_types),
+                    {a.id for a in ancestors})
+                for nm in late:
+                    local_types.pop(nm, None)
+                    local_bound.add(nm)
             params = node.child_by_field_name("parameters")
             if params is None:
                 params = next((c for c in node.children
@@ -3199,6 +4085,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                               None)
             for nm in pattern_names(params):
                 local_types.pop(nm, None)
+                local_bound.add(nm)
         if node.type == "impl_item":
             type_node = node.child_by_field_name("type")
             trait_node = node.child_by_field_name("trait")
@@ -3260,14 +4147,47 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     elif len(eligible) > 1:
                         callee_ids = [_unresolved_target(
                             f"{obj}.{callee}", "ambiguous_symbol")]
-                    elif callee in local_names:
+                    elif known in defined:
+                        # Known local type without the method:
+                        # recorded missing_symbol, never
+                        # silently dropped.
                         callee_ids = [_unresolved_target(
                             f"{obj}.{callee}", "missing_symbol")]
+                    elif callee in local_names \
+                            or obj in defined \
+                            or obj in imported_names \
+                            or obj in imported_modules \
+                            or obj in external_names:
+                        # Known non-local type (e.g. an `i32`
+                        # parameter shadowing a type/module)
+                        # establishes no receiver type here:
+                        # unknown_receiver.
+                        callee_ids = [_unresolved_target(
+                            f"{obj}.{callee}", "unknown_receiver")]
                 elif callee and obj == "self" and (
                         self_type or trait_item):
                     callee_ids = self_candidates(
                         callee, f"self.{callee}",
                         self_type, self_trait, trait_item)
+                elif callee and obj_node is not None \
+                        and obj_node.type == "identifier" \
+                        and obj in local_bound:
+                    # Locally bound name (let/pattern/parameter,
+                    # use/item declaration, assignment, ...)
+                    # with no established receiver type: it
+                    # does not name the type/module/container
+                    # the scope-blind registries would resolve
+                    # it through.  Unknown receiver, recorded
+                    # when the callee is known here or the head
+                    # shadows an explicit type/module/import.
+                    if callee in local_names \
+                            or obj in defined \
+                            or obj in imported_names \
+                            or obj in imported_modules \
+                            or obj in external_names \
+                            or obj in local_names:
+                        callee_ids = [_unresolved_target(
+                            f"{obj}.{callee}", "unknown_receiver")]
                 elif callee and callee in local_names:
                     # obj.method() with unknown receiver type: a
                     # unique same-named definition is not
@@ -3329,16 +4249,23 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         if scoped is None:
             for child in node.children:
                 find_calls(child, enclosing, container, self_type,
-                           self_trait, trait_item, local_types)
+                           self_trait, trait_item, local_types,
+                           local_bound, enclosing_function,
+                           ancestors + (node,))
         else:
             declared, popped = scoped
             inner = dict(local_types)
+            inner_bound = set(local_bound) | popped
             for nm in popped:
                 inner.pop(nm, None)
             for child in node.children:
                 find_calls(child, enclosing, container, self_type,
-                           self_trait, trait_item, inner)
+                           self_trait, trait_item, inner,
+                           inner_bound, enclosing_function,
+                           ancestors + (node,))
             _merge_scoped_types(local_types, inner, declared)
+            _merge_scoped_bound(local_bound, inner_bound,
+                                declared)
         if node.type in ("let_declaration", "assignment_expression"):
             pat = node.child_by_field_name(
                 "pattern" if node.type == "let_declaration" else "left")
@@ -3346,11 +4273,14 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 "value" if node.type == "let_declaration" else "right")
             if pat is not None and pat.type != "identifier":
                 # Destructuring let/assignment rebinds every
-                # name in the pattern.
+                # name in the pattern (shorthand field
+                # bindings included).
                 for nm in pattern_names(pat):
                     local_types.pop(nm, None)
+                    local_bound.add(nm)
             elif pat is not None and value is None:
                 local_types.pop(node_text(src, pat), None)
+                local_bound.add(node_text(src, pat))
             elif pat is not None and pat.type == "identifier" and \
                     value is not None:
                 var = node_text(src, pat)
@@ -3370,10 +4300,23 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         segs = flatten_scoped(fn_node)
                         if len(segs) >= 2 and segs[-1] == "new":
                             known = segs[-2]
-                if known:
+                if known and known not in local_bound:
                     local_types[var] = known
                 else:
+                    # Plain reassignment, or a constructor of
+                    # a locally bound (shadowed) type name:
+                    # no receiver evidence.
                     local_types.pop(var, None)
+                local_bound.add(var)
+        elif node.type == "compound_assignment_expr":
+            # x += 1 rebinds x to the operation's result:
+            # evidence is invalidated like a plain assignment
+            # (this node type was previously unhandled, so
+            # stale known-receiver evidence survived).
+            for nm in pattern_names(
+                    node.child_by_field_name("left")):
+                local_types.pop(nm, None)
+                local_bound.add(nm)
 
     find_calls(tree.root_node)
     symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))

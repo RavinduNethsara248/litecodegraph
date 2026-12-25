@@ -103,17 +103,40 @@ qualified name or full ID to pick one.
 
 - Call sites whose receiver type cannot be determined
   (`obj.run()`) are recorded `unknown_receiver` — even when
-  exactly one class defines `run`. A unique name is not evidence.
+  exactly one class defines `run`. A unique name is not
+  evidence. Recording is noise-gated: an unknown-receiver call
+  is stored when the method name is defined or imported in
+  the file, or when the receiver head shadows an explicit
+  module/package/container/import (a shadowed module or
+  package, e.g. Python `os = make(); os.getcwd()` or Go
+  `utils := makeThing(); utils.Compute()`, is always recorded
+  `unknown_receiver`); a plain unknown receiver whose method
+  name appears nowhere in the file is dropped rather than
+  flooding `unresolved_edges` with library calls.
 - `self.run()`/`this.run()`, `ClassName.method()`,
   `ClassName().method()`, a straightforward local assignment to
   a known constructor (`x = ClassName(); x.run()`,
   `const x = new A(); x.run()`, `h := Handler{}; h.Serve()`,
   `let w = Worker; w.run()`), typed Go/Rust parameters, and the
   Go receiver variable resolve to the named type; an explicit
-  container without the method is recorded `missing_symbol`
-  rather than guessed. Rust `self.run()` inside
-  `impl Trait for Type` is trait-aware: inherent and own-trait
-  candidates only, both present is `ambiguous_symbol`.
+  container, known local type, or `self`/`this` receiver
+  without the method is recorded `missing_symbol` in every
+  language (even when the method name is defined nowhere in
+  the file) rather than guessed or silently dropped. Rust
+  `self.run()` inside `impl Trait for Type` is trait-aware:
+  inherent and own-trait candidates only, both present is
+  `ambiguous_symbol`.
+- Known-receiver evidence is invalidated by every rebinding
+  form in each language (plain/augmented/update/compound
+  reassignment, parameters, destructuring and pattern
+  bindings, imports/`use`/item declarations, nested
+  function/class/type names, hoisted and TDZ-shadowed
+  declarations — see [languages.md](languages.md) for the
+  per-language lists). Closures inherit the evidence, but
+  conservatively lose it if the name is rebound anywhere
+  after the closure is created in the enclosing scope,
+  because a closure captures the variable, not its value at
+  creation time.
 - Python `import mod` / `from mod import A as B` calls resolve to the
   original symbol (`mod.py::A.run`), and `from mod import *` calls
   resolve to the names `mod` actually exports (its literal `__all__`,

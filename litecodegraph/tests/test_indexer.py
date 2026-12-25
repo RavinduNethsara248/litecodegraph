@@ -3332,6 +3332,116 @@ _REBIND_CASES = [
     ("rs-param-destructured", "lib.rs", _RS_HEAD +
      "    fn inner((x, y): (i32, i32)) { x.run(); }\n}\n",
      "lib.rs::dispatch::inner", "x.run", "lib.rs::Worker::run"),
+    # Plain/augmented/update/compound reassignment, every
+    # language (the exhaustive docs lists name these forms).
+    ("py-plain-reassign", "mod.py", _PY_HEAD +
+     "    x = make()\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("js-plain-reassign", "app.js", _JS_HEAD +
+     "  x = make();\n  x.send();\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("js-update", "app.js", _JS_HEAD +
+     "  x++;\n  x.send();\n}\n",
+     "app.js::dispatch", "x.send", "app.js::Client.send"),
+    ("go-plain-reassign", "main.go", _GO_HEAD +
+     "    h = make()\n    h.Serve()\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-augmented", "main.go", _GO_HEAD +
+     "    h += 1\n    h.Serve()\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-inc", "main.go", _GO_HEAD +
+     "    h++\n    h.Serve()\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("rs-plain-reassign", "lib.rs", _RS_HEAD +
+     "    x = make();\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-compound-assign", "lib.rs", _RS_HEAD +
+     "    x += 1;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    # Python type alias (plain and generic) rebinds the name.
+    ("py-type-alias", "mod.py", _PY_HEAD +
+     "    type x = int\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-type-alias-generic", "mod.py", _PY_HEAD +
+     "    type x[T] = list[T]\n    x.send()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    # Rust shorthand field destructuring binds the field name.
+    ("rs-shorthand-struct", "lib.rs",
+     "struct Worker;\nimpl Worker { fn run(&self) {} }\n"
+     "struct Point { x: i32 }\n"
+     "fn dispatch() {\n    let x = Worker;\n"
+     "    let Point { x } = p;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-shorthand-enum", "lib.rs",
+     "struct Worker;\nimpl Worker { fn run(&self) {} }\n"
+     "enum E { V { x: i32 } }\n"
+     "fn dispatch() {\n    let x = Worker;\n"
+     "    let E::V { x } = e;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-shorthand-match", "lib.rs",
+     "struct Worker;\nimpl Worker { fn run(&self) {} }\n"
+     "struct Point { x: i32 }\n"
+     "fn dispatch() {\n    let x = Worker;\n"
+     "    match p { Point { x } => x.run(), _ => {} }\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    # Rust use/item declarations rebind the name in the block.
+    ("rs-use-as", "lib.rs", _RS_HEAD +
+     "    use foo::bar as x;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-use-plain", "lib.rs", _RS_HEAD +
+     "    use foo::x;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-const-item", "lib.rs", _RS_HEAD +
+     "    const x: i32 = 1;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-static-item", "lib.rs", _RS_HEAD +
+     "    static x: i32 = 1;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-type-item", "lib.rs", _RS_HEAD +
+     "    type x = i32;\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-mod-item", "lib.rs", _RS_HEAD +
+     "    mod x {}\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-fn-item", "lib.rs", _RS_HEAD +
+     "    fn x() {}\n    x.run();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
+    ("rs-nested-fn-no-capture", "lib.rs", _RS_HEAD +
+     "    fn inner() { x.run(); }\n}\n",
+     "lib.rs::dispatch::inner", "x.run", "lib.rs::Worker::run"),
+    # Go local variable/parameter named like a type shadows it.
+    ("go-local-shadow-type", "main.go", _GO_HEAD +
+     "    Handler := makeThing()\n    Handler.Serve()\n}\n",
+     "main.go::dispatch", "Handler.Serve",
+     "main.go::Handler::Serve"),
+    # Closure late rebinding: the closure captures the
+    # variable, so a rebinding after its creation in the
+    # enclosing scope invalidates the inherited evidence.
+    ("py-closure-late-rebind", "mod.py", _PY_HEAD +
+     "    def inner():\n        x.send()\n    x = make()\n",
+     "mod.py::dispatch.inner", "x.send", "mod.py::Client.send"),
+    ("py-lambda-late-rebind", "mod.py", _PY_HEAD +
+     "    f = lambda: x.send()\n    x = make()\n",
+     "mod.py::dispatch", "x.send", "mod.py::Client.send"),
+    ("py-inner-late-local", "mod.py", _PY_HEAD +
+     "    def inner():\n        x.send()\n        x = make()\n",
+     "mod.py::dispatch.inner", "x.send", "mod.py::Client.send"),
+    ("js-closure-late-rebind", "app.js", _JS_HEAD +
+     "  const inner = () => x.send();\n  x = make();\n}\n",
+     "app.js::dispatch.inner", "x.send", "app.js::Client.send"),
+    ("go-closure-late-rebind", "main.go", _GO_HEAD +
+     "    f := func() { h.Serve() }\n    _ = f\n"
+     "    h = make()\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("go-closure-late-short-redecl", "main.go", _GO_HEAD +
+     "    f := func() { h.Serve() }\n    _ = f\n"
+     "    h, err := make2()\n    _ = err\n}\n",
+     "main.go::dispatch", "h.Serve", "main.go::Handler::Serve"),
+    ("rs-closure-late-rebind", "lib.rs",
+     "struct Worker;\nimpl Worker { fn run(&self) {} }\n"
+     "fn dispatch() {\n    let mut x = Worker;\n"
+     "    let f = || x.run();\n    x = make();\n}\n",
+     "lib.rs::dispatch", "x.run", "lib.rs::Worker::run"),
 ]
 
 
@@ -3487,3 +3597,223 @@ def test_external_imports_recorded_unresolved_external(tmp_path):
                    for f, _t, _k, _o in edges), edges
     assert ("mod.py::run", "os.py::getcwd", "calls",
             "missing_module", "mod.py") in unresolved, unresolved
+
+
+def test_go_package_and_type_name_shadowing(tmp_path):
+    """A local variable or parameter named like an imported
+    package or a type shadows it: the selector call is
+    unknown_receiver, never an edge to the package/type.  A
+    typed parameter of that name still resolves through its
+    established type, and unshadowed package/type selectors
+    keep resolving."""
+    _, _, conn = _index_files(tmp_path, {
+        "go.mod": "module demo\n\ngo 1.21\n",
+        "utils/utils.go": (
+            "package utils\n\n"
+            "func Compute(s string) int { return len(s) }\n"),
+        "main.go": (
+            "package main\n\n"
+            'import "demo/utils"\n\n'
+            "type Handler struct{}\n\n"
+            "func (h Handler) Serve() {}\n\n"
+            "func localShadow() {\n"
+            "    utils := makeThing()\n"
+            '    utils.Compute("x")\n'
+            "    Handler := makeThing()\n"
+            "    Handler.Serve()\n}\n\n"
+            "func paramShadow(utils int, Handler int) {\n"
+            '    utils.Compute("x")\n'
+            "    Handler.Serve()\n}\n\n"
+            "func typedParam(utils Handler) {\n"
+            "    utils.Serve()\n}\n\n"
+            "func legit() {\n"
+            '    utils.Compute("x")\n'
+            "    Handler.Serve(Handler{})\n"
+            "    h := Handler{}\n"
+            "    h.Serve()\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for frm in ("main.go::localShadow", "main.go::paramShadow"):
+        assert (frm, "utils.Compute", "calls",
+                "unknown_receiver", "main.go") in unresolved, \
+            unresolved
+        assert (frm, "Handler.Serve", "calls",
+                "unknown_receiver", "main.go") in unresolved, \
+            unresolved
+        assert not any(f == frm for f, _t, _k, _o in edges), edges
+    # Typed parameter named like the package resolves by type.
+    assert ("main.go::typedParam", "main.go::Handler::Serve",
+            "calls", "main.go") in edges, edges
+    # Unshadowed controls keep resolving.
+    assert ("main.go::legit", "utils/utils.go::Compute",
+            "calls", "main.go") in edges, edges
+    assert ("main.go::legit", "main.go::Handler::Serve",
+            "calls", "main.go") in edges, edges
+
+
+def test_js_hoisted_and_tdz_shadowing(tmp_path):
+    """A nested function declaration shadows outer evidence
+    for the whole scope (hoisting), as do let/class bindings
+    in TDZ and hoisted var declarations.  After the
+    declaration, a function/class name receiver is
+    unknown_receiver, not a missing_symbol candidate naming
+    a top-level container that does not exist."""
+    _, _, conn = _index_files(tmp_path, {
+        "app.js": (
+            "class Client { send() { return 1; } }\n"
+            "let x = new Client();\n"
+            "function hoistBefore() {\n"
+            "  x.send();\n"
+            "  function x() {}\n}\n"
+            "function hoistAfter() {\n"
+            "  function x() {}\n"
+            "  x.send();\n}\n"
+            "function classAfter() {\n"
+            "  class x {}\n"
+            "  x.send();\n}\n"
+            "function classBefore() {\n"
+            "  x.send();\n"
+            "  class x {}\n}\n"
+            "function varBefore() {\n"
+            "  x.send();\n"
+            "  var x = make();\n}\n"
+            "function letBefore() {\n"
+            "  x.send();\n"
+            "  let x = make();\n}\n"
+            "function paramShadow(Client) {\n"
+            "  Client.send();\n}\n"
+            "function localShadow() {\n"
+            "  let Client = make();\n"
+            "  Client.send();\n}\n"
+            "function legit() {\n"
+            "  Client.send();\n"
+            "  x.send();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for name in ("hoistBefore", "hoistAfter", "classAfter",
+                 "classBefore", "varBefore", "letBefore"):
+        assert (f"app.js::{name}", "x.send", "calls",
+                "unknown_receiver", "app.js") in unresolved, \
+            unresolved
+        assert not any(f == f"app.js::{name}"
+                       for f, _t, _k, _o in edges), edges
+    for name in ("paramShadow", "localShadow"):
+        assert (f"app.js::{name}", "Client.send", "calls",
+                "unknown_receiver", "app.js") in unresolved, \
+            unresolved
+    assert not any(t == "app.js::x.send"
+                   for _f, t, _k, _o in edges), edges
+    assert not any(raw == "app.js::x.send"
+                   for _f, raw, _k, _r, _o in unresolved), \
+        unresolved
+    # Unshadowed controls keep resolving.
+    assert ("app.js::legit", "app.js::Client.send",
+            "calls", "app.js") in edges, edges
+
+
+def test_python_type_alias_and_shadowed_module(tmp_path):
+    """A module-level type alias shadows an earlier class
+    (and is shadowed by a later one); a shadowed module name
+    is recorded unknown_receiver, not silently dropped."""
+    _, _, conn = _index_files(tmp_path, {
+        "os.py": "def getcwd():\n    return '/'\n",
+        "mod.py": (
+            "import os\n\n"
+            "class Client:\n"
+            "    def send(self):\n        return 1\n\n"
+            "type Client = int\n\n"
+            "def aliasShadow():\n"
+            "    Client.send()\n\n"
+            "def moduleShadow():\n"
+            "    os = make()\n"
+            "    os.getcwd()\n\n"
+            "def moduleParamShadow(os):\n"
+            "    os.getcwd()\n"),
+        "later.py": (
+            "type x = int\n\n"
+            "class x:\n"
+            "    def send(self):\n        return 1\n\n"
+            "def legit():\n"
+            "    x.send()\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("mod.py::aliasShadow", "Client.send", "calls",
+            "unknown_receiver", "mod.py") in unresolved, unresolved
+    for frm in ("mod.py::moduleShadow",
+                "mod.py::moduleParamShadow"):
+        assert (frm, "os.getcwd", "calls", "unknown_receiver",
+                "mod.py") in unresolved, unresolved
+    assert not any(t in ("mod.py::Client.send", "os.py::getcwd")
+                   for _f, t, _k, _o in edges), edges
+    # A class defined after the alias shadows it and resolves.
+    assert ("later.py::legit", "later.py::x.send",
+            "calls", "later.py") in edges, edges
+
+
+def test_explicit_container_missing_method_recorded(tmp_path):
+    """An explicit container / known local type / self-this
+    receiver without the method is recorded missing_symbol
+    in every language, even when the method name is defined
+    nowhere in the file — never silently dropped (the JS
+    behaviour the docs claimed for all languages)."""
+    _, _, conn = _index_files(tmp_path, {
+        "mod.py": (
+            "class Client:\n"
+            "    def send(self):\n        return 1\n"
+            "    def go(self):\n        self.missing()\n\n"
+            "def dispatch():\n"
+            "    Client.missing()\n"
+            "    x = Client()\n"
+            "    x.missing()\n"),
+        "app.js": (
+            "class Client {\n"
+            "  send() { return 1; }\n"
+            "  go() { this.missing(); }\n}\n"
+            "function dispatch() {\n"
+            "  Client.missing();\n"
+            "  const x = new Client();\n"
+            "  x.missing();\n}\n"),
+        "main.go": (
+            "package main\n\n"
+            "type Handler struct{}\n\n"
+            "func (h Handler) Serve() {}\n\n"
+            "func dispatch() {\n"
+            "    Handler.Missing()\n"
+            "    h := Handler{}\n"
+            "    h.Missing()\n}\n"),
+        "lib.rs": (
+            "struct Worker;\n"
+            "impl Worker {\n"
+            "    fn run(&self) {}\n"
+            "    fn go(&self) { self.missing(); }\n}\n"
+            "fn dispatch() {\n"
+            "    Worker::missing();\n"
+            "    let x = Worker;\n"
+            "    x.missing();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    expected = [
+        ("mod.py::Client.go", "self.missing", "mod.py"),
+        ("mod.py::dispatch", "Client.missing", "mod.py"),
+        ("app.js::Client.go", "this.missing", "app.js"),
+        ("app.js::dispatch", "app.js::Client.missing", "app.js"),
+        ("main.go::dispatch", "main.go::Handler::Missing",
+         "main.go"),
+        ("main.go::dispatch", "h.Missing", "main.go"),
+        ("lib.rs::Worker::go", "self.missing", "lib.rs"),
+        ("lib.rs::dispatch", "Worker::missing", "lib.rs"),
+        ("lib.rs::dispatch", "x.missing", "lib.rs"),
+    ]
+    for frm, raw, owner in expected:
+        assert (frm, raw, "calls", "missing_symbol",
+                owner) in unresolved, unresolved
+    assert not any("missing" in t.lower()
+                   for _f, t, _k, _o in edges), edges

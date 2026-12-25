@@ -58,16 +58,37 @@ All notable changes to litecodegraph. Format follows
   and JS/Go/Rust equivalents), typed Go/Rust parameters, and
   the Go receiver variable. That local evidence is invalidated
   by every rebinding form, not just plain reassignment:
-  parameters in all forms (typed, defaulted, `*args`/`**kwargs`,
-  rest, destructured, TS required/optional), lambda/closure/
-  func-literal parameters, `for`/range/comprehension targets,
-  tuple/destructuring unpacking and assignment, walrus,
-  `with`/`except`/`catch` bindings, augmented assignment,
-  `del`, imports, nested def/class names, Go multi-assign and
-  type-switch bindings, and Rust pattern bindings
-  (`let`/`for`/`match`/`if let`). Block-scoped shadows restore
-  the outer evidence after the block; closures still inherit
-  it. Parametrized regression tests cover each form.
+  augmented, update (`x++`/`h++`), and compound (`x += 1`)
+  reassignment; parameters in all forms (typed, defaulted,
+  `*args`/`**kwargs`, rest, destructured, TS
+  required/optional); lambda/closure/func-literal parameters;
+  `for`/range/comprehension targets; tuple/destructuring
+  unpacking and assignment (including Rust shorthand field
+  patterns, `let Point { x } = p`); walrus;
+  `with`/`except`/`catch` bindings; `del`; imports and Rust
+  `use` declarations; Python `match` captures and `type x =
+  ...` aliases (generic and module-level shadowing included);
+  nested def/class/function names; Go multi-assign,
+  type-switch and `if`/`switch`/`select` init bindings; and
+  Rust pattern bindings (`let`/`for`/`match`/`if let`/`while
+  let`) and `const`/`static`/`type`/`mod`/`fn` item
+  declarations. A local name shadowing an explicit
+  module/package/container/import (Go `utils := makeThing();
+  utils.Compute()`, `Handler := makeThing(); Handler.Serve()`,
+  Python `os = make(); os.getcwd()`, JS parameter/declaration
+  shadowing a class) is recorded `unknown_receiver`, never an
+  edge to the shadowed target; an explicit container, known
+  local type, or `self`/`this` receiver without the method is
+  recorded `missing_symbol` in every language. JS nested
+  function declarations hoist and `let`/`const`/`class`
+  bindings shadow in TDZ (and `var` hoists to the function),
+  so calls before the declaration point do not see outer
+  evidence. Block-scoped shadows restore the outer evidence
+  after the block; closures still inherit it, but lose it
+  conservatively if the name is rebound anywhere after the
+  closure is created in the enclosing scope (a closure
+  captures the variable, not its value at creation).
+  Parametrized regression tests cover each form.
 - **Incremental == force differential test**: a multi-language
   fixture is edited/deleted/renamed/recreated step by step and
   the incremental `symbols`/`edges`/`unresolved_edges`/`files`

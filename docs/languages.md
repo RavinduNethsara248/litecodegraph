@@ -49,10 +49,16 @@ stdlib/third-party module looks like a missing local module in
 one file, so it is not labelled `external`), and
 unknown-receiver calls. Known-receiver evidence
 (`x = Client(); x.send()`) is invalidated by any rebinding of
-`x` (parameters in all forms, `for`/comprehension targets,
-unpacking, walrus, `with`/`except` targets, augmented
-assignment, `del`, imports, `match` captures, nested
-`def`/`class` names).
+`x`: plain and augmented reassignment, parameters in all
+forms, `for`/comprehension targets, unpacking, walrus,
+`with`/`except` targets, `del`, imports, `match` captures,
+nested `def`/`class` names, and `type x = ...` aliases
+(including generic aliases and a module-level alias shadowing
+an earlier class). A name bound anywhere in a function is
+local throughout it, and a closure's inherited evidence is
+invalidated if the name is rebound anywhere after the closure
+is created in the enclosing function (closures capture the
+variable, not its value at creation).
 
 ## JavaScript / TypeScript — ◐ Partial
 
@@ -73,9 +79,18 @@ missing module (`missing_module`). Unknown-receiver calls are
 recorded `unknown_receiver`, never attributed by unique name;
 `this.run()`, `new A().run()`, and `const x = new A(); x.run()`
 resolve, with that evidence invalidated by any rebinding of
-`x` (defaulted/destructured/rest/TS parameters, destructuring
-assignment, `catch` bindings, `for...of` targets, augmented
-assignment).
+`x`: plain, augmented, and update (`x++`) reassignment,
+defaulted/destructured/rest/TS parameters, destructuring
+declaration and assignment, `catch` bindings, `for...of`
+targets, and bare declarations. Block-scoped declarations
+shadow for the whole block — a nested function declaration
+hoists, `let`/`const`/`class` bindings are in TDZ before
+their declaration point, and `var` declarations hoist to the
+enclosing function — so a call before the declaration point
+does not see outer evidence, and a function/class name used
+as a receiver is `unknown_receiver`. A closure's inherited
+evidence is likewise invalidated if the name is rebound
+(assignment-form or `var`) after the closure is created.
 
 ## Go — ◐ Partial
 
@@ -93,8 +108,19 @@ not treated as absent: cross-package references are recorded
 Unknown-receiver selector calls are recorded `unknown_receiver`;
 the enclosing method's receiver, a typed parameter, and
 `h := Handler{}; h.Serve()` resolve, with that evidence
-invalidated by any rebinding of `h` (multi-assign, `range`
-targets, type-switch bindings, func-literal parameters).
+invalidated by any rebinding of `h`: plain, augmented, and
+inc/dec (`h++`) reassignment, multi-assign, `range` targets,
+type-switch bindings, `if`/`switch`/`select` init bindings,
+and func-literal parameters. A local variable or parameter
+named like an imported package or a type shadows it
+(`utils := makeThing(); utils.Compute()` and
+`Handler := makeThing(); Handler.Serve()` are
+`unknown_receiver`, never edges to the package/type; a typed
+parameter of that name resolves through its established
+type). A func literal's inherited evidence is invalidated if
+the name is rebound after the literal is created in the
+enclosing function (including short-var redeclaration in an
+enclosing block).
 
 ## Rust — ◐ Partial
 
@@ -117,8 +143,17 @@ Unknown-receiver calls are recorded `unknown_receiver`;
 `self.run()` inside `impl Trait for Type` resolves trait-aware
 (inherent and own-trait candidates only), as do typed parameters
 and `let w = Worker; w.run()`, with that evidence invalidated by
-any rebinding of `w` (destructuring `let`/assignment, closure
-parameters, `for`/`match`/`if let` pattern bindings).
+any rebinding of `w`: plain and compound (`w += 1`)
+reassignment, destructuring `let`/assignment (including
+shorthand field patterns, `let Point { w } = p`), closure
+parameters, `for`/`match`/`if let`/`while let` pattern
+bindings, and `use`/`const`/`static`/`type`/`mod`/`fn` (and
+other item) declarations of the same name in the block. A
+nested `fn` item inherits no receiver evidence (it cannot
+capture), and a closure's inherited evidence is invalidated
+if the name is assigned after the closure is created in the
+enclosing function (a shadowing `let` after the closure does
+not affect the capture and does not invalidate it).
 
 ## Symbol ID shapes
 
