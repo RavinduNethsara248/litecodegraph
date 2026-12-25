@@ -1072,10 +1072,22 @@ def resolve_reexport_edges(symbols_set: set, edges: list) -> int:
 
 
 def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
+    # Validate before opening (let alone pruning) any DB: a typo'd
+    # project path walks zero files, and without this check the
+    # prune pass would delete every row of an existing index and
+    # rebind its meta to the nonexistent root, silently.
+    if not os.path.exists(os.path.expanduser(project_dir)):
+        raise FileNotFoundError(
+            f"Project directory does not exist: {project_dir}. "
+            "Refusing to index (an existing index is left untouched).")
+    if not os.path.isdir(os.path.expanduser(project_dir)):
+        raise NotADirectoryError(
+            f"Project path is not a directory: {project_dir}. "
+            "Refusing to index (an existing index is left untouched).")
     # Resolve (not just abspath) so the stored root, the default-DB
     # hash, and _find_db's ancestry check all agree even when the
     # project is reached through a symlinked path.
-    project_dir = str(Path(project_dir).resolve())
+    project_dir = str(Path(project_dir).expanduser().resolve())
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
     conn = connect(db_path)
     cur = conn.cursor()
@@ -1239,15 +1251,25 @@ def _find_db(db_path: Optional[str] = None,
              cwd: Optional[str] = None) -> str:
     """Resolve which DB a query should answer from.
 
-    An explicit `db_path` is used as-is.  Otherwise the DB must be
-    bound to the current directory or one of its ancestors: each
-    ancestor's path-hashed default DB is checked and its stored
-    `project_root` must match that ancestor.  The most recently
-    modified DB is never picked — answering from an unrelated project
-    silently is worse than erroring.
+    An explicit `db_path` must already exist: this is the read-path
+    resolver (queries, export, diff, MCP query tools), and silently
+    creating an empty DB for a typo'd `--db` would answer "no
+    symbols" instead of erroring.  Indexing is the write path and
+    does not come through here, so `index --db <new>` still creates.
+    Otherwise the DB must be bound to the current directory or one
+    of its ancestors: each ancestor's path-hashed default DB is
+    checked and its stored `project_root` must match that ancestor.
+    The most recently modified DB is never picked — answering from
+    an unrelated project silently is worse than erroring.
     """
     if db_path:
-        return os.path.expanduser(db_path)
+        explicit = os.path.expanduser(db_path)
+        if not os.path.isfile(explicit):
+            raise FileNotFoundError(
+                f"Database does not exist: {explicit}. Run "
+                "`codegraph index <project>` first (indexing creates "
+                "the DB), or pass an existing DB with --db.")
+        return explicit
     start = Path(cwd).resolve() if cwd else Path.cwd().resolve()
     for ancestor in [start, *start.parents]:
         candidate = default_db_path(str(ancestor))
@@ -1347,23 +1369,51 @@ def _ambiguous(symbol: str, matches: list, as_json: bool = False) -> str:
 
 
 def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = None) -> str:
-    """Read source lines for a symbol from the file."""
+    """Read source lines for a symbol from the file.
+
+    Containment: the stored file path is DB-controlled, so it is
+    only read when its fully resolved location (symlinks included)
+    stays inside the project root — the root stored in `meta` at
+    index time when present, else the caller's `project_root`
+    (legacy unbound DBs).  `../` escapes, absolute paths outside
+    the root, and in-project symlinks pointing outside are all
+    refused (empty source), never followed.
+    """
     cur = db_conn.cursor()
     cur.execute("SELECT file, line_start, line_end FROM symbols WHERE id=?", (sym_id,))
     row = cur.fetchone()
     if not row:
         return ""
     file_path, ls, le = row
-    # Resolve file path relative to project root
-    if project_root and not os.path.isabs(file_path):
-        full_path = os.path.join(project_root, file_path)
-    else:
-        full_path = file_path
     try:
-        with open(full_path, "r") as f:
+        root_row = cur.execute(
+            "SELECT value FROM meta WHERE key = 'project_root'").fetchone()
+    except sqlite3.Error:
+        root_row = None
+    root = (root_row[0] if root_row and root_row[0] else project_root)
+    if not isinstance(root, str) or not root \
+            or not isinstance(file_path, str) or not file_path:
+        return ""
+    try:
+        ls, le = int(ls), int(le)
+    except (TypeError, ValueError):
+        return ""
+    root_resolved = Path(root).expanduser().resolve()
+    candidate = Path(file_path)
+    if not candidate.is_absolute():
+        candidate = root_resolved / candidate
+    # resolve() collapses `..` and follows symlinks in every
+    # existing component, so all three escape shapes land here.
+    candidate = candidate.resolve()
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError:
+        return ""
+    try:
+        with open(candidate, "r") as f:
             lines = f.readlines()
-        return "".join(lines[ls-1:le])
-    except (FileNotFoundError, IndexError) as e:
+        return "".join(lines[max(ls - 1, 0):le])
+    except (OSError, IndexError):
         return ""
 
 # ── Query functions ────────────────────────────────────────────────────────────

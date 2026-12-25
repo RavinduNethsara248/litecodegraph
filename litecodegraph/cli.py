@@ -103,18 +103,30 @@ def main():
 
     # ── diff ──
     if args.command == "diff":
-        print(diff_indexes(args.before, args.after, as_json=args.json))
+        try:
+            print(diff_indexes(args.before, args.after, as_json=args.json))
+        except FileNotFoundError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
         return
 
     # ── watch ──
     if args.command == "watch":
-        watch_project(args.project, db_path=args.db,
-                      interval=args.interval, once=args.once, quiet=args.quiet)
+        try:
+            watch_project(args.project, db_path=args.db,
+                          interval=args.interval, once=args.once, quiet=args.quiet)
+        except (FileNotFoundError, NotADirectoryError) as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
         return
 
     # ── export ──
     if args.command == "export":
-        data = export_graph(args.db, fmt=args.format)
+        try:
+            data = export_graph(args.db, fmt=args.format)
+        except FileNotFoundError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
         if args.out:
             with open(args.out, "w") as f:
                 f.write(data)
@@ -127,7 +139,11 @@ def main():
     if args.command == "index":
         db_path = args.db or default_db_path(args.project)
         imap = load_import_map(getattr(args, "import_map", None), args.project)
-        result = index_project(args.project, db_path, force=args.force, import_map=imap)
+        try:
+            result = index_project(args.project, db_path, force=args.force, import_map=imap)
+        except (FileNotFoundError, NotADirectoryError) as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
         if args.json:
             print(json.dumps(result, indent=2))
         else:

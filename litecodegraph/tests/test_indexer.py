@@ -761,3 +761,186 @@ def test_package_entry_points_import():
     assert callable(litecodegraph.cli.main)
     assert callable(litecodegraph.mcp.main)
     assert callable(litecodegraph.core.index_project)
+
+
+# ── index/query safety pack (Phase 3 PR A) ───────────────────────────────────
+
+def test_index_nonexistent_project_leaves_existing_index_untouched(tmp_path):
+    """A typo'd project path must error before any delete: the
+    existing index (rows + stored root) survives, even with force."""
+    proj = _mk_project(tmp_path / "a", "proj", "alpha_only")
+    db = str(tmp_path / "index.db")
+    index_project(proj, db, force=True)
+
+    def snapshot():
+        conn = connect(db)
+        try:
+            return (
+                conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0],
+                conn.execute("SELECT COUNT(*) FROM files").fetchone()[0],
+                conn.execute(
+                    "SELECT value FROM meta WHERE key='project_root'"
+                ).fetchone()[0],
+            )
+        finally:
+            conn.close()
+
+    before = snapshot()
+    assert before[0] > 0 and before[2] == os.path.realpath(proj)
+    missing = str(tmp_path / "no-such-project")
+    for force in (False, True):
+        with pytest.raises(FileNotFoundError):
+            index_project(missing, db, force=force)
+        assert snapshot() == before
+    # A file is not a project directory either.
+    with pytest.raises(NotADirectoryError):
+        index_project(os.path.join(proj, "mod.py"), db, force=True)
+    assert snapshot() == before
+    # And a nonexistent project must not create a fresh DB.
+    fresh_db = tmp_path / "fresh.db"
+    with pytest.raises(FileNotFoundError):
+        index_project(missing, str(fresh_db), force=True)
+    assert not fresh_db.exists()
+
+
+def test_mcp_non_object_message_is_invalid_request_not_crash():
+    """JSON-RPC non-objects get -32600; ping answers; the reported
+    serverInfo version is the package version, not a stale literal."""
+    import litecodegraph
+    import litecodegraph.mcp as mcp
+
+    for bad in ([], "hello", 42, None, True):
+        resp = mcp._handle_message(bad)
+        assert resp["error"]["code"] == -32600, (bad, resp)
+        assert resp["id"] is None
+    # Non-object params are invalid params, not a crash either.
+    resp = mcp._handle_message({"jsonrpc": "2.0", "id": 1,
+                                "method": "tools/list", "params": []})
+    assert resp["error"]["code"] == -32602 and resp["id"] == 1
+
+    ping = mcp._handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+    assert ping == {"jsonrpc": "2.0", "id": 2, "result": {}}
+    init = mcp._handle_message({"jsonrpc": "2.0", "id": 3,
+                                "method": "initialize", "params": {}})
+    assert init["result"]["serverInfo"]["version"] == litecodegraph.__version__
+
+
+def test_mcp_stdio_loop_survives_malformed_line():
+    """End to end: `[]` on stdin must not kill the server; the next
+    (ping) message is still answered."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, PYTHONPATH=repo_root)
+    proc = subprocess.run(
+        [sys.executable, "-m", "litecodegraph.mcp"],
+        input='[]\n{"jsonrpc": "2.0", "id": 7, "method": "ping"}\n',
+        capture_output=True, text=True, timeout=30, env=env)
+    assert proc.returncode == 0, proc.stderr
+    lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert lines[0]["error"]["code"] == -32600
+    assert lines[1] == {"jsonrpc": "2.0", "id": 7, "result": {}}
+
+
+def test_read_source_containment_under_project_root(tmp_path):
+    """Stored paths escaping meta.project_root — via `../`, an
+    absolute path, or an in-project symlink — are never read;
+    in-project paths (relative or absolute) still are."""
+    from litecodegraph.core import _read_source
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "mod.py").write_text("def legit():\n    return 'inside'\n")
+    secret = tmp_path / "secret.py"
+    secret.write_text("SECRET = 'outside-the-project'\n")
+    link = proj / "link.py"
+    try:
+        link.symlink_to(secret)
+    except OSError:
+        link = None
+
+    db = str(tmp_path / "index.db")
+    index_project(str(proj), db, force=True)
+    conn = connect(db)
+    crafted = [
+        ("rel_escape.py::rel_escape", "rel_escape", "../secret.py"),
+        ("abs_escape.py::abs_escape", "abs_escape", str(secret)),
+        ("abs_inside.py::abs_inside", "abs_inside", str(proj / "mod.py")),
+    ]
+    if link is not None:
+        crafted.append(("link.py::link_escape", "link_escape", "link.py"))
+    for sym_id, name, file_path in crafted:
+        conn.execute(
+            "INSERT OR REPLACE INTO symbols"
+            " (id, name, kind, file, line_start, line_end)"
+            " VALUES (?, ?, 'function', ?, 1, 2)", (sym_id, name, file_path))
+    conn.commit()
+
+    for name in ("rel_escape", "abs_escape", "link_escape"):
+        if name == "link_escape" and link is None:
+            continue
+        shown = json.loads(query_show(conn, name, as_json=True))
+        assert shown["source"] == "", (name, shown)
+        assert "outside-the-project" not in json.dumps(shown)
+    # meta.project_root wins over a wider caller-supplied root.
+    assert _read_source(conn, "rel_escape.py::rel_escape",
+                        project_root=str(tmp_path)) == ""
+    # Legitimate in-project source still reads, relative or absolute.
+    assert "inside" in json.loads(
+        query_show(conn, "legit", as_json=True))["source"]
+    assert "inside" in json.loads(
+        query_show(conn, "abs_inside", as_json=True))["source"]
+    conn.close()
+
+
+def test_explicit_missing_db_errors_on_read_paths_without_creating(tmp_path):
+    """Explicit --db to a nonexistent path errors on every read path
+    (resolver, export, diff, MCP query tool, CLI stats) and creates
+    nothing; indexing into a new --db (the write path) still works."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import litecodegraph.mcp as mcp
+
+    missing = tmp_path / "missing.db"
+    with pytest.raises(FileNotFoundError):
+        _find_db(str(missing))
+    with pytest.raises(FileNotFoundError):
+        export_graph(str(missing), fmt="json")
+    proj = _mk_project(tmp_path / "a", "proj", "alpha_only")
+    real_db = str(tmp_path / "real.db")
+    index_project(proj, real_db, force=True)
+    with pytest.raises(FileNotFoundError):
+        diff_indexes(str(missing), real_db)
+    result, is_error = mcp._handle_tool("codegraph_stats",
+                                        {"db": str(missing)})
+    assert is_error and "does not exist" in result
+    assert not missing.exists()
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, PYTHONPATH=repo_root)
+    proc = subprocess.run(
+        [sys.executable, "-m", "litecodegraph", "stats",
+         "--db", str(missing)],
+        capture_output=True, text=True, timeout=30, env=env)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "does not exist" in proc.stderr
+    assert not missing.exists()
+
+    # CLI index of a nonexistent project: clean error, no DB created.
+    proc = subprocess.run(
+        [sys.executable, "-m", "litecodegraph", "index",
+         str(tmp_path / "nope"), "--db", str(missing)],
+        capture_output=True, text=True, timeout=30, env=env)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "does not exist" in proc.stderr
+    assert not missing.exists()
+
+    # Write path unchanged: index creates a new explicit DB.
+    new_db = tmp_path / "new.db"
+    index_project(proj, str(new_db), force=True)
+    assert new_db.is_file()
+    assert _find_db(str(new_db)) == str(new_db)

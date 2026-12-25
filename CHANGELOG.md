@@ -16,6 +16,19 @@ All notable changes to litecodegraph.
   it can be redone deliberately if wanted. No behavior change.
 
 ### Fixed
+- **Index/query safety pack** (Phase 3 PR A): indexing a nonexistent
+  (or non-directory) project path now errors before opening any DB,
+  instead of pruning every row of an existing index and rebinding it
+  to the typo'd root. The MCP server answers non-object JSON-RPC
+  messages with Invalid Request (`-32600`) instead of crashing,
+  handles `ping`, and reports the real package version in
+  `serverInfo` (was a stale hardcoded `0.3.1`). `show` only reads
+  source whose fully resolved path stays inside the stored
+  `project_root` — `../` escapes, absolute paths outside the root,
+  and in-project symlinks pointing outside are refused. An explicit
+  `--db` that does not exist now errors on read paths (queries,
+  `export`, `diff`, MCP query tools) instead of silently creating an
+  empty DB; `index --db <new>` still creates it.
 - **Project-root binding + freshness** (audit finding 5): the default DB
   is now `~/.codegraph/<project>-<root-hash>.db` (hash of the absolute
   project root), so two same-named projects no longer share one DB and
