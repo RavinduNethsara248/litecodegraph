@@ -853,17 +853,20 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         return None
 
     def find_calls(node: Any, enclosing: Optional[str] = None,
-                   container: Optional[str] = None) -> None:
+                   container: Optional[str] = None,
+                   self_container: Optional[str] = None) -> None:
         nonlocal src
         if node.type == "impl_item":
             type_node = node.child_by_field_name("type")
             if type_node:
                 container = node_text(src, type_node).split("<")[0].strip()
                 container = container.rsplit("::", 1)[-1]
+                self_container = container
         elif node.type == "trait_item":
             name_node = node.child_by_field_name("name")
             if name_node:
                 container = node_text(src, name_node)
+                self_container = container
         elif node.type == "function_item":
             name_node = node.child_by_field_name("name")
             if name_node:
@@ -883,8 +886,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 callee = node_text(src, p_node) if p_node else None
                 obj_node = func_node.child_by_field_name("value")
                 obj = node_text(src, obj_node) if obj_node else ""
-                if callee and obj == "self" and container:
-                    qualified = f"{container}::{callee}"
+                if callee and obj == "self" and self_container:
+                    qualified = f"{self_container}::{callee}"
                     callee_id = (f"{rel_path}::{qualified}"
                                  if qualified in defined.get(callee, [])
                                  else resolve_bare(callee))
@@ -896,8 +899,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 path_node = func_node.child_by_field_name("path")
                 callee = node_text(src, p_node) if p_node else None
                 path = node_text(src, path_node) if path_node else ""
-                if callee and path == "Self" and container:
-                    qualified = f"{container}::{callee}"
+                if callee and path == "Self" and self_container:
+                    qualified = f"{self_container}::{callee}"
                     callee_id = (f"{rel_path}::{qualified}"
                                  if qualified in defined.get(callee, [])
                                  else resolve_bare(callee))
@@ -910,7 +913,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 if callee_id != caller_id:
                     edges.append((caller_id, callee_id, "calls"))
         for child in node.children:
-            find_calls(child, enclosing, container)
+            find_calls(child, enclosing, container, self_container)
 
     find_calls(tree.root_node)
     symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
