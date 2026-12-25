@@ -2,6 +2,33 @@
 
 All notable changes to litecodegraph.
 
+## Unreleased
+
+### Fixed
+- **Qualified symbol identity** (audit finding 3): Python/JS/TS method IDs
+  are now `file::Container.name` (nested classes included), so same-named
+  methods in different classes no longer merge into one symbol with merged
+  callers. Rust `impl` methods are indexed once, qualified as
+  `file::Type::method`, instead of twice (qualified + unqualified); Go
+  already qualified by receiver type. `show`/`blast` no longer take
+  `LIMIT 1` on an ambiguous bare name — they report all candidates
+  (qualified ID, file, line); `callers` reports the ambiguity and keeps
+  callers separate per candidate. Bare names still work when unambiguous;
+  qualified names (including partial, e.g. `Inner.deep`) and full IDs are
+  accepted by `callers`/`blast`/`show`/`search` and the MCP callers/blast
+  tools. Call sites with an undeterminable receiver and an ambiguous
+  method name get no fabricated edge, and an explicit container
+  (`self`/`this`/`ClassName`) that lacks the method no longer falls back
+  to a unique unrelated definition. Python module imports
+  (`import mod`, `import pkg.mod as m`) and aliased symbol imports
+  (`from mod import A as B`) resolve to the original symbol
+  (`mod.py::A.run`, not `mod.py::mod.A.run`/`mod.py::B.run`), and
+  re-export following preserves qualified remainders
+  (`exports.py::Widget.run` → `core.py::Widget.run`). Databases created
+  before qualified IDs carry no `id_version` marker and are
+  force-reindexed once automatically on the next index/watch run, so old
+  and new ID schemes never mix.
+
 ## 0.4.0 — 2026-12-24
 
 ### Fixed

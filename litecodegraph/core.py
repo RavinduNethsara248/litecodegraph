@@ -93,7 +93,17 @@ CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_id);
 CREATE INDEX IF NOT EXISTS idx_sym_name   ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_sym_file   ON symbols(file);
 CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(name, file, kind);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
+
+# Symbol-ID scheme version.  1 = file::name (methods merged across
+# classes); 2 = file::Container.name.  A populated DB without this
+# marker predates qualification and is force-reindexed once on the
+# next index/watch run so old and new IDs never mix incrementally.
+ID_VERSION = "2"
 
 def default_db_path(project_dir: str) -> str:
     return os.path.expanduser(f"~/.codegraph/{Path(project_dir).resolve().name}.db")
@@ -117,8 +127,9 @@ Symbol = tuple[str, str, str, str, int, int]
 Edge   = tuple[str, str, str]
 
 # Per-file re-export table, populated during extraction and consulted by the
-# re-export resolution pass.  Shape: {rel_path: {local_name: source_module_path}}
-_REEXPORTS: dict[str, dict[str, str]] = {}
+# re-export resolution pass.
+# Shape: {rel_path: {local_name: (source_module_path, original_name)}}
+_REEXPORTS: dict[str, dict[str, tuple]] = {}
 _WILDCARD_IMPORTS: dict[str, list[str]] = {}
 
 # Optional import-prefix -> filesystem-root remap, loaded from a config file.
@@ -196,18 +207,32 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
-    imported_names: dict[str, str] = {}
-    class_parents: dict[str, list[str]] = {}  # class_name -> [parent_class_names]
+    # Symbol imports: local name -> (target file, original name), so
+    # `from mod import A as B` resolves B/B.run/B().run to mod's A.
+    imported_symbols: dict[str, tuple] = {}
+    # Module imports: dotted chain -> target file, so `import mod` /
+    # `import pkg.mod as m` resolve mod.run/mod.A.run into that file
+    # without embedding the module name in the qualified symbol name.
+    imported_modules: dict[str, str] = {}
+    class_parents: dict[str, list[str]] = {}  # qualified class -> [parent names]
+    # bare name -> [qualified names defined in this file], e.g.
+    # "run" -> ["A.run", "B.run"].  IDs are file::Container.name so
+    # same-named methods in different classes stay distinct symbols.
+    defined: dict[str, list[str]] = {}
 
-    def collect(node: Any) -> None:
+    def collect(node: Any, container: tuple = ()) -> None:
         nonlocal src
+        child_container = container
         if node.type in ("function_definition", "class_definition"):
             m = re.search(r"(?:def|class)\s+(\w+)", node_text(src, node))
             if m:
                 name = m.group(1)
+                qualified = ".".join(container + (name,))
+                child_container = container + (name,)
                 local_names.add(name)
+                defined.setdefault(name, []).append(qualified)
                 kind = "function" if node.type == "function_definition" else "class"
-                symbols.append((f"{rel_path}::{name}", name, kind, rel_path,
+                symbols.append((f"{rel_path}::{qualified}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
                 # Track class inheritance
                 if node.type == "class_definition":
@@ -217,7 +242,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             for parent in re.findall(r"(\w+)", text):
                                 if parent not in ("object", "str", "int", "float", "list", "dict", "set", "tuple", "bool"):
                                     # Support multiple inheritance: store all parents
-                                    class_parents.setdefault(name, []).append(parent)
+                                    class_parents.setdefault(qualified, []).append(parent)
         elif node.type == "import_from_statement":
             # PR 2: Support relative imports (from . / ..sub), aliased, and wildcard
             mod_node = node.child_by_field_name("module_name")
@@ -249,8 +274,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     if child.type == "dotted_name":
                         nm = node_text(src, child)
                         local_names.add(nm)
-                        imported_names[nm] = target_file
-                        reexports[nm] = target_file
+                        imported_symbols[nm] = (target_file, nm)
+                        reexports[nm] = (target_file, nm)
 
                     elif child.type == "aliased_import":
                         orig_n = child.child_by_field_name("name")
@@ -259,57 +284,158 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             orig = node_text(src, orig_n)
                             alias = node_text(src, alias_n)
                             local_names.add(alias)
-                            imported_names[alias] = target_file
-                            reexports[alias] = target_file
+                            imported_symbols[alias] = (target_file, orig)
+                            reexports[alias] = (target_file, orig)
 
                     elif child.type == "wildcard_import":
                         wildcard_imports_list.append(target_file)
         elif node.type == "import_statement":
             for child in node.children:
                 if child.type in ("dotted_name", "identifier"):
-                    full_mod = node_text(src, child)
-                    mod = full_mod.split(".")[0]
-                    local_names.add(mod)
-                    # Bind the top-level package name to its __init__ path
-                    imported_names[mod] = dotted_to_file(full_mod)
+                    # import pkg.mod binds pkg; record every chain prefix
+                    # so pkg.mod.run() resolves into pkg/mod.py while
+                    # pkg.run() resolves into pkg.py (best effort).
+                    parts = node_text(src, child).split(".")
+                    local_names.add(parts[0])
+                    for i in range(1, len(parts) + 1):
+                        chain = ".".join(parts[:i])
+                        imported_modules[chain] = dotted_to_file(chain)
+                elif child.type == "aliased_import":
+                    # import pkg.mod as m binds m to pkg/mod.py
+                    name_n = child.child_by_field_name("name")
+                    alias_n = child.child_by_field_name("alias")
+                    if name_n and alias_n:
+                        alias = node_text(src, alias_n)
+                        local_names.add(alias)
+                        imported_modules[alias] = dotted_to_file(
+                            node_text(src, name_n))
         for child in node.children:
-            collect(child)
+            collect(child, child_container)
 
     collect(tree.root_node)
 
-    def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+    def resolve_bare(callee: str, container: tuple) -> Optional[str]:
+        """Resolve a bare callee name to a qualified ID, or None.
+
+        Imported names keep the existing file::name target.  A locally
+        defined name resolves when it is unique in the file, or when one
+        candidate lives in the caller's own container.  When several
+        same-named symbols exist and the call site cannot determine the
+        container, no edge is fabricated (returns None) rather than
+        guessing which class was meant.
+        """
+        if callee in imported_symbols:
+            target_file, original = imported_symbols[callee]
+            return f"{target_file}::{original}"
+        candidates = defined.get(callee, [])
+        if len(candidates) == 1:
+            return f"{rel_path}::{candidates[0]}"
+        if container:
+            own = ".".join(container + (callee,))
+            if own in candidates:
+                return f"{rel_path}::{own}"
+        return None
+
+    def resolve_explicit_chain(chain: str, callee: str) -> tuple:
+        """Resolve `chain.callee()` where chain names the container.
+
+        Returns (handled, callee_id).  handled=True with callee_id=None
+        means the container was explicit but has no such method locally:
+        no edge, and no fallback to a unique unrelated definition.
+        handled=False means the receiver is unknown and the caller may
+        apply the unambiguous-name fallback.
+        """
+        segments = chain.split(".")
+        # Module imports: longest chain prefix wins; the remainder is
+        # the qualified container inside that file (mod.A.run ->
+        # mod.py::A.run, mod.run -> mod.py::run).
+        for i in range(len(segments), 0, -1):
+            prefix = ".".join(segments[:i])
+            if prefix in imported_modules:
+                qualified = ".".join(segments[i:] + [callee])
+                return True, f"{imported_modules[prefix]}::{qualified}"
+        # Symbol imports: alias maps back to the original name
+        # (from mod import A as B; B.run -> mod.py::A.run).
+        if segments[0] in imported_symbols:
+            target_file, original = imported_symbols[segments[0]]
+            qualified = ".".join([original] + segments[1:] + [callee])
+            return True, f"{target_file}::{qualified}"
+        if f"{chain}.{callee}" in defined.get(callee, []):
+            return True, f"{rel_path}::{chain}.{callee}"
+        if segments[0] in defined:
+            return True, None
+        return False, None
+
+    def find_calls(node: Any, container: tuple = (),
+                   enclosing: Optional[str] = None,
+                   enclosing_class: Optional[str] = None) -> None:
         nonlocal src
         if node.type in ("function_definition", "class_definition"):
             m = re.search(r"(?:def|class)\s+(\w+)", node_text(src, node))
             if m:
-                enclosing = m.group(1)
+                enclosing = ".".join(container + (m.group(1),))
+                if node.type == "class_definition":
+                    enclosing_class = enclosing
+                container = container + (m.group(1),)
         if node.type == "call":
             func_node = node.child_by_field_name("function")
-            if func_node and func_node.type in ("identifier", "attribute"):
-                if func_node.type == "identifier":
-                    callee = node_text(src, func_node)
-                else:
-                    # Attribute call: obj.method() -> extract the method name
-                    # (the last identifier/attribute, not the object).
-                    idents = [node_text(src, c) for c in func_node.children
-                              if c.type in ("identifier", "attribute")]
-                    callee = idents[-1] if idents else None
-                if callee and callee in local_names:
-                    caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
-                    callee_id = (f"{imported_names[callee]}::{callee}"
-                                 if callee in imported_names
-                                 else f"{rel_path}::{callee}")
-                    edges.append((caller_id, callee_id, "calls"))
+            callee_id = None
+            if func_node and func_node.type == "identifier":
+                callee = node_text(src, func_node)
+                if callee in local_names:
+                    # Bare call: prefer a sibling in the caller's container
+                    # (container minus the enclosing function itself).
+                    callee_id = resolve_bare(callee, container[:-1])
+            elif func_node and func_node.type == "attribute":
+                obj_node = func_node.child_by_field_name("object")
+                attr_node = func_node.child_by_field_name("attribute")
+                callee = node_text(src, attr_node) if attr_node else None
+                obj = node_text(src, obj_node) if obj_node else ""
+                if callee and obj in ("self", "cls") and enclosing_class:
+                    qualified = f"{enclosing_class}.{callee}"
+                    if qualified in defined.get(callee, []):
+                        callee_id = f"{rel_path}::{qualified}"
+                    # Explicit container without the method (possibly
+                    # inherited): no edge rather than guessing an
+                    # unrelated unique definition.
+                elif callee and obj_node is not None and obj_node.type == "call":
+                    # ClassName().method() / mod.A().method() /
+                    # B().method(): constructor chain names the container.
+                    ctor = obj_node.child_by_field_name("function")
+                    if ctor and ctor.type in ("identifier", "attribute"):
+                        handled, callee_id = resolve_explicit_chain(
+                            node_text(src, ctor), callee)
+                        if not handled:
+                            callee_id = resolve_bare(callee, ())
+                    else:
+                        callee_id = resolve_bare(callee, ())
+                elif callee:
+                    # mod.run() / mod.A.run() / B.run() / ClassName.run():
+                    # the object chain names module/container explicitly.
+                    handled, callee_id = resolve_explicit_chain(obj, callee)
+                    if not handled and callee in local_names:
+                        # obj.method() with unknown receiver type: resolve
+                        # only when unambiguous in this file.
+                        callee_id = resolve_bare(callee, ())
+            if callee_id:
+                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                edges.append((caller_id, callee_id, "calls"))
         for child in node.children:
-            find_calls(child, enclosing)
+            find_calls(child, container, enclosing, enclosing_class)
 
     find_calls(tree.root_node)
 
     # Class hierarchy edges
     for child_name, parent_names in class_parents.items():
         for parent_name in parent_names:
-            parent_file = imported_names.get(parent_name, rel_path)
-            edges.append((f"{rel_path}::{child_name}", f"{parent_file}::{parent_name}", "extends"))
+            if parent_name in imported_symbols:
+                target_file, original = imported_symbols[parent_name]
+                parent_id = f"{target_file}::{original}"
+            elif len(defined.get(parent_name, [])) == 1:
+                parent_id = f"{rel_path}::{defined[parent_name][0]}"
+            else:
+                parent_id = f"{rel_path}::{parent_name}"
+            edges.append((f"{rel_path}::{child_name}", parent_id, "extends"))
 
     symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
@@ -326,31 +452,46 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     edges: list[Edge] = []
     local_names: set[str] = set()
     imported_names: dict[str, str] = {}
+    # bare name -> [qualified names], e.g. "run" -> ["A.run", "B.run"].
+    # IDs are file::Container.name so same-named methods stay distinct.
+    defined: dict[str, list[str]] = {}
 
-    def collect(node: Any) -> None:
+    def collect(node: Any, container: tuple = ()) -> None:
         nonlocal src
-        if node.type in ("function_declaration", "class_declaration"):
+        child_container = container
+        if node.type in ("function_declaration", "class_declaration",
+                         "abstract_class_declaration"):
             name_node = node.child_by_field_name("name")
             if name_node:
                 name = node_text(src, name_node)
+                qualified = ".".join(container + (name,))
+                child_container = container + (name,)
                 local_names.add(name)
+                defined.setdefault(name, []).append(qualified)
                 kind = "function" if node.type == "function_declaration" else "class"
-                symbols.append((f"{rel_path}::{name}", name, kind, rel_path,
+                symbols.append((f"{rel_path}::{qualified}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "method_definition":
             name_node = node.child_by_field_name("name")
             if name_node:
                 name = node_text(src, name_node)
+                qualified = ".".join(container + (name,))
+                child_container = container + (name,)
                 local_names.add(name)
-                symbols.append((f"{rel_path}::{name}", name, "method", rel_path,
+                defined.setdefault(name, []).append(qualified)
+                symbols.append((f"{rel_path}::{qualified}", name, "method", rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "variable_declarator":
             name_node = node.child_by_field_name("name")
             val_node = node.child_by_field_name("value")
-            if name_node and val_node and val_node.type in ("arrow_function", "function_expression"):
+            if name_node and val_node and val_node.type in ("arrow_function", "function_expression", "class"):
                 name = node_text(src, name_node)
+                qualified = ".".join(container + (name,))
+                child_container = container + (name,)
                 local_names.add(name)
-                symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
+                defined.setdefault(name, []).append(qualified)
+                kind = "class" if val_node.type == "class" else "function"
+                symbols.append((f"{rel_path}::{qualified}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "import_statement":
             src_node = node.child_by_field_name("source")
@@ -396,39 +537,94 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 for child in node.children:
                     find_names(child)
         for child in node.children:
-            collect(child)
+            collect(child, child_container)
 
     collect(tree.root_node)
 
-    def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+    def resolve_bare(callee: str, container: tuple = ()) -> Optional[str]:
+        """Bare callee -> qualified ID, or None when ambiguous.
+
+        Imported names keep file::name; a locally defined name resolves
+        when unique in the file or present in the caller's container.
+        Ambiguous same-named methods with an unknown receiver get no
+        fabricated edge.
+        """
+        if callee in imported_names:
+            return f"{imported_names[callee]}::{callee}"
+        candidates = defined.get(callee, [])
+        if len(candidates) == 1:
+            return f"{rel_path}::{candidates[0]}"
+        if container:
+            own = ".".join(container + (callee,))
+            if own in candidates:
+                return f"{rel_path}::{own}"
+        return None
+
+    def find_calls(node: Any, container: tuple = (),
+                   enclosing: Optional[str] = None,
+                   enclosing_class: Optional[str] = None) -> None:
         nonlocal src
-        if node.type in ("function_declaration", "method_definition"):
+        if node.type in ("function_declaration", "method_definition",
+                         "class_declaration", "abstract_class_declaration"):
             name_node = node.child_by_field_name("name")
             if name_node:
-                enclosing = node_text(src, name_node)
+                enclosing = ".".join(container + (node_text(src, name_node),))
+                if node.type in ("class_declaration", "abstract_class_declaration"):
+                    enclosing_class = enclosing
+                container = container + (node_text(src, name_node),)
+        elif node.type == "variable_declarator":
+            name_node = node.child_by_field_name("name")
+            val_node = node.child_by_field_name("value")
+            if name_node and val_node and val_node.type in ("arrow_function", "function_expression", "class"):
+                enclosing = ".".join(container + (node_text(src, name_node),))
+                if val_node.type == "class":
+                    enclosing_class = enclosing
+                container = container + (node_text(src, name_node),)
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
-            if func_node and func_node.type in ("identifier", "member_expression", "member_expression_chain"):
-                if func_node.type == "identifier":
-                    callee = node_text(src, func_node)
-                else:
-                    # member_expression: obj.method (or obj.property_identifier)
-                    # The method/property name is a property_identifier (or the
-                    # last identifier in the chain), not the object name.
-                    children = list(func_node.children)
-                    callee = None
-                    for c in reversed(children):
-                        if c.type in ("property_identifier", "identifier"):
-                            callee = node_text(src, c)
-                            break
-                if callee and callee in local_names:
-                    caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
-                    callee_id = (f"{imported_names[callee]}::{callee}"
-                                 if callee in imported_names
-                                 else f"{rel_path}::{callee}")
-                    edges.append((caller_id, callee_id, "calls"))
+            callee_id = None
+            if func_node and func_node.type == "identifier":
+                callee = node_text(src, func_node)
+                if callee in local_names:
+                    callee_id = resolve_bare(callee, container[:-1])
+            elif func_node and func_node.type in ("member_expression", "member_expression_chain"):
+                obj_node = func_node.child_by_field_name("object")
+                prop_node = func_node.child_by_field_name("property")
+                callee = node_text(src, prop_node) if prop_node else None
+                obj = node_text(src, obj_node) if obj_node else ""
+                if callee and obj == "this" and enclosing_class:
+                    qualified = f"{enclosing_class}.{callee}"
+                    if qualified in defined.get(callee, []):
+                        callee_id = f"{rel_path}::{qualified}"
+                    # Explicit container without the method: no fallback
+                    # to a unique unrelated definition.
+                elif callee and obj_node is not None and obj_node.type == "new_expression":
+                    # new ClassName().method(): constructor names container.
+                    ctor = obj_node.child_by_field_name("constructor")
+                    ctor_name = node_text(src, ctor) if ctor else ""
+                    if f"{ctor_name}.{callee}" in defined.get(callee, []):
+                        callee_id = f"{rel_path}::{ctor_name}.{callee}"
+                    elif ctor_name in imported_names:
+                        callee_id = f"{imported_names[ctor_name]}::{ctor_name}.{callee}"
+                    elif ctor_name.split(".")[0] in defined:
+                        pass  # explicit local container lacks the method
+                    else:
+                        callee_id = resolve_bare(callee)
+                elif callee and f"{obj}.{callee}" in defined.get(callee, []):
+                    # ClassName.method() names the container explicitly.
+                    callee_id = f"{rel_path}::{obj}.{callee}"
+                elif callee and obj in imported_names:
+                    callee_id = f"{imported_names[obj]}::{obj}.{callee}"
+                elif callee and obj.split(".")[0] in defined:
+                    pass  # explicit local container lacks the method
+                elif callee and callee in local_names:
+                    # Unknown receiver: only an unambiguous method resolves.
+                    callee_id = resolve_bare(callee)
+            if callee_id:
+                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                edges.append((caller_id, callee_id, "calls"))
         for child in node.children:
-            find_calls(child, enclosing)
+            find_calls(child, container, enclosing, enclosing_class)
 
     find_calls(tree.root_node)
     symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
@@ -575,8 +771,11 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             owners = method_owners.get(fn, [])
                             if len(owners) == 1:
                                 edges.append((caller_id, f"{rel_path}::{owners[0]}::{fn}", "calls"))
-                            else:
+                            elif not owners:
                                 edges.append((caller_id, f"{rel_path}::{fn}", "calls"))
+                            # Several receiver types define fn and the call
+                            # site's receiver type is unknown: no fabricated
+                            # edge to a guessed owner.
         for child in node.children:
             find_calls(child, enclosing)
 
@@ -595,15 +794,24 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     edges: list[Edge] = []
     local_names: set[str] = set()
     imported_names: dict[str, str] = {}
+    # bare name -> [qualified names], e.g. "run" -> ["A::run", "B::run"].
+    defined: dict[str, list[str]] = {}
 
-    def collect(node: Any) -> None:
+    def collect(node: Any, container: Optional[str] = None) -> None:
         nonlocal src
+        child_container = container
         if node.type == "function_item":
             name_node = node.child_by_field_name("name")
             if name_node:
                 name = node_text(src, name_node)
+                # Methods are qualified once, as Type::method; the generic
+                # recursion below must not also add an unqualified copy.
+                qualified = f"{container}::{name}" if container else name
+                child_container = qualified
                 local_names.add(name)
-                symbols.append((f"{rel_path}::{name}", name, "function", rel_path,
+                defined.setdefault(name, []).append(qualified)
+                kind = "method" if container else "function"
+                symbols.append((f"{rel_path}::{qualified}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "impl_item":
             # impl Trait for Type { ... }
@@ -611,28 +819,22 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             trait_node = node.child_by_field_name("trait")
             if type_node:
                 type_name = node_text(src, type_node).split("<")[0].strip()
+                # Strip module paths: impl foo::Bar -> Bar
+                type_name = type_name.rsplit("::", 1)[-1]
+                child_container = type_name
                 if trait_node:
                     trait_name = node_text(src, trait_node).split("<")[0].strip()
+                    trait_name = trait_name.rsplit("::", 1)[-1]
                     # Edge: type implements trait
                     edges.append((f"{rel_path}::{type_name}", f"{rel_path}::{trait_name}", "implements"))
-                # Index methods in the impl block
-            for child in node.children:
-                if child.type == "declaration_list":
-                    for sub in child.children:
-                        if sub.type == "function_item":
-                            # Qualify method names with the type: Type::method
-                            m_name_node = sub.child_by_field_name("name")
-                            if m_name_node and type_node:
-                                m_name = node_text(src, m_name_node)
-                                full_m_name = f"{type_name}::{m_name}"
-                                local_names.add(m_name) # allow simple name calls
-                                symbols.append((f"{rel_path}::{full_m_name}", m_name, "method", rel_path,
-                                                sub.start_point[0] + 1, sub.end_point[0] + 1))
         elif node.type in ("trait_item", "enum_item", "type_item", "struct_item"):
             name_node = node.child_by_field_name("name")
             if name_node:
                 name = node_text(src, name_node)
                 local_names.add(name)
+                defined.setdefault(name, []).append(name)
+                if node.type == "trait_item":
+                    child_container = name
                 kind = node.type.replace("_item", "")
                 symbols.append((f"{rel_path}::{name}", name, kind, rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
@@ -641,6 +843,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             if name_node:
                 name = node_text(src, name_node)
                 local_names.add(name)
+                defined.setdefault(name, []).append(name)
                 symbols.append((f"{rel_path}::{name}", name, "macro", rel_path,
                                 node.start_point[0] + 1, node.end_point[0] + 1))
         elif node.type == "use_declaration":
@@ -695,40 +898,84 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                 if inner.type == "identifier":
                                     local_names.add(node_text(src, inner))
         for child in node.children:
-            collect(child)
+            collect(child, child_container)
 
     collect(tree.root_node)
 
-    def find_calls(node: Any, enclosing: Optional[str] = None) -> None:
+    def resolve_bare(callee: str) -> Optional[str]:
+        """Bare callee -> qualified ID, or None when ambiguous (several
+        impl blocks define it and the receiver type is unknown)."""
+        if callee in imported_names:
+            return f"{imported_names[callee]}::{callee}"
+        candidates = defined.get(callee, [])
+        if len(candidates) == 1:
+            return f"{rel_path}::{candidates[0]}"
+        return None
+
+    def find_calls(node: Any, enclosing: Optional[str] = None,
+                   container: Optional[str] = None,
+                   self_container: Optional[str] = None) -> None:
         nonlocal src
-        if node.type == "function_item":
+        if node.type == "impl_item":
+            type_node = node.child_by_field_name("type")
+            if type_node:
+                container = node_text(src, type_node).split("<")[0].strip()
+                container = container.rsplit("::", 1)[-1]
+                self_container = container
+        elif node.type == "trait_item":
             name_node = node.child_by_field_name("name")
             if name_node:
-                enclosing = node_text(src, name_node)
+                container = node_text(src, name_node)
+                self_container = container
+        elif node.type == "function_item":
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                name = node_text(src, name_node)
+                enclosing = f"{container}::{name}" if container else name
+                container = enclosing
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
-            if func_node and func_node.type in ("identifier", "field_expression", "scoped_identifier"):
-                if func_node.type == "identifier":
-                    callee = node_text(src, func_node)
-                elif func_node.type == "field_expression":
-                    # obj.method()
-                    p_node = func_node.child_by_field_name("field")
-                    callee = node_text(src, p_node) if p_node else None
-                elif func_node.type == "scoped_identifier":
-                    # mod::func() or Type::method()
-                    p_node = func_node.child_by_field_name("name")
-                    callee = node_text(src, p_node) if p_node else None
-                else:
-                    callee = None
-                if callee and callee in local_names:
-                    caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
-                    callee_id = (f"{imported_names[callee]}::{callee}"
-                                 if callee in imported_names
-                                 else f"{rel_path}::{callee}")
-                    if callee_id != caller_id:
-                        edges.append((caller_id, callee_id, "calls"))
+            callee_id = None
+            if func_node and func_node.type == "identifier":
+                callee = node_text(src, func_node)
+                if callee in local_names:
+                    callee_id = resolve_bare(callee)
+            elif func_node and func_node.type == "field_expression":
+                # obj.method() / self.method()
+                p_node = func_node.child_by_field_name("field")
+                callee = node_text(src, p_node) if p_node else None
+                obj_node = func_node.child_by_field_name("value")
+                obj = node_text(src, obj_node) if obj_node else ""
+                if callee and obj == "self" and self_container:
+                    qualified = f"{self_container}::{callee}"
+                    if qualified in defined.get(callee, []):
+                        callee_id = f"{rel_path}::{qualified}"
+                    # Explicit container without the method: no fallback
+                    # to a unique unrelated definition.
+                elif callee and callee in local_names:
+                    callee_id = resolve_bare(callee)
+            elif func_node and func_node.type == "scoped_identifier":
+                # mod::func() or Type::method() or Self::method()
+                p_node = func_node.child_by_field_name("name")
+                path_node = func_node.child_by_field_name("path")
+                callee = node_text(src, p_node) if p_node else None
+                path = node_text(src, path_node) if path_node else ""
+                if callee and path == "Self" and self_container:
+                    qualified = f"{self_container}::{callee}"
+                    if qualified in defined.get(callee, []):
+                        callee_id = f"{rel_path}::{qualified}"
+                elif callee and f"{path}::{callee}" in defined.get(callee, []):
+                    callee_id = f"{rel_path}::{path}::{callee}"
+                elif callee and path.split("::")[0] in defined:
+                    pass  # explicit local container lacks the method
+                elif callee and callee in local_names:
+                    callee_id = resolve_bare(callee)
+            if callee_id:
+                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
+                if callee_id != caller_id:
+                    edges.append((caller_id, callee_id, "calls"))
         for child in node.children:
-            find_calls(child, enclosing)
+            find_calls(child, enclosing, container, self_container)
 
     find_calls(tree.root_node)
     symbols.append((f"{rel_path}::file", "file", "file", rel_path, 1, code.count("\n") + 1))
@@ -752,26 +999,31 @@ def extract_symbols_and_edges(code: str, file_path: str, rel_path: str, lang: st
 def resolve_reexport_edges(symbols_set: set, edges: list) -> int:
     """Follow re-export chains one hop for unresolved call/extends targets.
 
-    If an edge points at `file::name` that is not a defined symbol but `file`
-    re-exports `name` (imported from another module), redirect the edge to
-    the re-export source. Returns the number of edges redirected.
-    Single hop only, and only applied when the redirected target exists —
-    otherwise the edge is left untouched.
+    If an edge points at `file::Qualified.name` that is not a defined
+    symbol but `file` re-exports the first segment `Qualified` (imported
+    from another module, possibly under an alias), redirect the edge to
+    the re-export source, preserving the remainder:
+    exports.py::Widget.run -> core.py::Widget.run.  Returns the number
+    of edges redirected.  Single hop only, and only applied when the
+    redirected target exists — otherwise the edge is left untouched.
     """
     redirected = 0
     for i, edge in enumerate(edges):
         frm, to, kind = edge
         if kind not in ("calls", "extends"):
             continue
-        if "::" not in to:
+        if "::" not in to or to in symbols_set:
             continue
-        to_file, to_name = to.rsplit("::", 1)
-        if to in symbols_set:
-            continue  # already resolves directly
-        src = _REEXPORTS.get(to_file, {}).get(to_name)
-        if not src:
+        to_file, _, qualified = to.partition("::")
+        m = re.match(r"([^.:]+)(.*)", qualified, re.DOTALL)
+        if not m:
             continue
-        new_target = f"{src}::{to_name}"
+        first, remainder = m.group(1), m.group(2)
+        entry = _REEXPORTS.get(to_file, {}).get(first)
+        if not entry:
+            continue
+        src_file, original = entry
+        new_target = f"{src_file}::{original}{remainder}"
         if new_target in symbols_set:
             edges[i] = (frm, new_target, kind)
             redirected += 1
@@ -783,6 +1035,18 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
     conn = connect(db_path)
     cur = conn.cursor()
+
+    if not force:
+        # ID-version guard: a populated DB without the current
+        # id_version marker holds pre-qualification IDs (file::name).
+        # Force one full reindex so incremental/watch runs never mix
+        # old and new ID schemes.
+        row = cur.execute(
+            "SELECT value FROM meta WHERE key = 'id_version'").fetchone()
+        has_symbols = cur.execute(
+            "SELECT COUNT(*) FROM symbols").fetchone()[0] > 0
+        if has_symbols and (row is None or row[0] != ID_VERSION):
+            force = True
 
     if force:
         cur.execute("DELETE FROM edges")
@@ -890,6 +1154,8 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     # Update FTS index
     cur.execute("DELETE FROM symbols_fts")
     cur.execute("INSERT INTO symbols_fts(rowid, name, file, kind) SELECT rowid, name, file, kind FROM symbols")
+    cur.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('id_version', ?)",
+                (ID_VERSION,))
     conn.commit()
     conn.close()
 
@@ -922,10 +1188,66 @@ def _open(db_path: Optional[str] = None) -> sqlite3.Connection:
 
 
 def _fmt_caller(src_id: str) -> str:
-    parts = src_id.rsplit("::", 1)
-    if len(parts) > 1 and parts[1] != "file":
-        return f"{parts[1]} in {parts[0]}"
-    return f"(module level) in {parts[0] if len(parts) > 1 else src_id}"
+    # IDs are file::Qualified.name (Python/JS) or file::Type::method
+    # (Go/Rust): the file is everything before the first "::".
+    file, sep, qualified = src_id.partition("::")
+    if sep and qualified != "file":
+        return f"{qualified} in {file}"
+    return f"(module level) in {file}"
+
+
+def _resolve_symbol(conn: sqlite3.Connection, symbol: str) -> list:
+    """All symbols a lookup string could mean, deterministically ordered.
+
+    Accepts a bare name ("run"), a qualified name ("A.run" for Python/JS,
+    "Handler::Serve" or "Handler.Serve" for Go/Rust), a partial qualified
+    name ("Inner.deep" for Outer.Inner.deep), or a full ID
+    ("mod.py::A.run").  Callers must handle len > 1 as ambiguity instead
+    of silently picking one.
+    """
+    suffix = "::" + symbol
+    dotted_suffix = "::" + symbol.replace(".", "::")
+    partial_suffix = "." + symbol
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, name, kind, file, line_start, line_end FROM symbols
+        WHERE kind != 'file' AND (
+            id = ? OR name = ?
+            OR substr(id, -length(?)) = ?
+            OR substr(id, -length(?)) = ?
+            OR substr(id, -length(?)) = ?
+        )
+        ORDER BY file, line_start, id
+    """, (symbol, symbol, suffix, suffix, dotted_suffix, dotted_suffix,
+          partial_suffix, partial_suffix))
+    rows = cur.fetchall()
+    exact = [r for r in rows if r[0] == symbol]
+    if exact:
+        return exact
+    if "." in symbol or "::" in symbol:
+        qualified = [r for r in rows
+                     if r[0].endswith(suffix) or r[0].endswith(dotted_suffix)
+                     or r[0].endswith(partial_suffix)]
+        if qualified:
+            return qualified
+    return rows
+
+
+def _ambiguous(symbol: str, matches: list, as_json: bool = False) -> str:
+    """Report every candidate for an ambiguous lookup; never pick one."""
+    candidates = [{"id": r[0], "kind": r[2], "file": r[3], "line_start": r[4]}
+                  for r in matches]
+    if as_json:
+        return json.dumps({
+            "error": f"Ambiguous symbol '{symbol}': {len(matches)} matches. "
+                     "Use a qualified name or full ID.",
+            "candidates": candidates,
+        }, indent=2)
+    lines = [f"Ambiguous symbol '{symbol}': {len(matches)} matches. "
+             "Use a qualified name or full ID:"]
+    for c in candidates:
+        lines.append(f"  - {c['id']} ({c['file']}:{c['line_start']})")
+    return "\n".join(lines)
 
 
 def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = None) -> str:
@@ -952,46 +1274,67 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
 
 def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) -> str:
     cur = conn.cursor()
+    # Qualified name / full ID search resolves exactly (all candidates
+    # when a partial qualified name is ambiguous), like show/callers.
+    if "." in query or "::" in query:
+        matches = _resolve_symbol(conn, query)
+        if matches:
+            results = [(r[2], r[1], r[3], r[4], r[5], r[0]) for r in matches]
+            if as_json:
+                return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
+            lines = [f"Symbols matching '{query}':"]
+            for r in results:
+                qualified = r[5].partition("::")[2] or r[1]
+                lines.append(f"  {r[0]:8s}  {qualified:25s}  {r[2]}:{r[3]}")
+            return "\n".join(lines)
     # Use FTS5 when the index is populated; fall back to LIKE for short/odd queries
     results = []
     try:
         cur.execute("""
-            SELECT s.kind, s.name, s.file, s.line_start, s.line_end
+            SELECT s.kind, s.name, s.file, s.line_start, s.line_end, s.id
             FROM symbols_fts f
             JOIN symbols s ON s.rowid = f.rowid
             WHERE f.name MATCH ? AND s.kind != 'file'
-            ORDER BY s.kind, s.name LIMIT 30
+            ORDER BY s.kind, s.name, s.id LIMIT 30
         """, (query,))
         results = cur.fetchall()
     except sqlite3.OperationalError:
         results = []
     if not results:
         cur.execute("""
-            SELECT kind, name, file, line_start, line_end FROM symbols
+            SELECT kind, name, file, line_start, line_end, id FROM symbols
             WHERE name LIKE ? AND kind != 'file'
-            ORDER BY kind, name LIMIT 30
+            ORDER BY kind, name, id LIMIT 30
         """, (f"%{query}%",))
         results = cur.fetchall()
     if as_json:
-        return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4]} for r in results])
+        return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
     if not results:
         return f"No symbols matching '{query}'."
     lines = [f"Symbols matching '{query}':"]
     for r in results:
-        lines.append(f"  {r[0]:8s}  {r[1]:25s}  {r[2]}:{r[3]}")
+        qualified = r[5].partition("::")[2] or r[1]
+        lines.append(f"  {r[0]:8s}  {qualified:25s}  {r[2]}:{r[3]}")
     return "\n".join(lines)
 
 
 def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> str:
     cur = conn.cursor()
-    cur.execute("SELECT id, file, line_start FROM symbols WHERE name=? AND kind != 'file'", (symbol,))
-    matches = cur.fetchall()
+    matches = _resolve_symbol(conn, symbol)
     if not matches:
         return json.dumps({"error": f"No symbol '{symbol}' found."}) if as_json else f"No symbol '{symbol}' found."
     out: dict[str, Any] = {"symbol": symbol, "callers": []}
     text_lines = []
+    if len(matches) > 1:
+        # Ambiguity is reported, with callers kept separate per candidate
+        # rather than merged or silently narrowed to one symbol.
+        out["ambiguous"] = True
+        out["candidates"] = [{"id": r[0], "file": r[3], "line_start": r[4]}
+                             for r in matches]
+        text_lines.append(_ambiguous(symbol, matches))
+        text_lines.append("")
     for sym in matches:
-        sym_id, file, ls = sym
+        sym_id, file, ls = sym[0], sym[3], sym[4]
         cur.execute("""
             SELECT e.from_id FROM edges e
             WHERE e.to_id = ? AND e.kind = 'calls'
@@ -1013,11 +1356,14 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) 
 
 def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: bool = False) -> str:
     cur = conn.cursor()
-    cur.execute("SELECT id FROM symbols WHERE name=? LIMIT 1", (target,))
-    row = cur.fetchone()
-    target_id = row[0] if row else f"{target}::file"
+    matches = _resolve_symbol(conn, target)
+    if len(matches) > 1:
+        return _ambiguous(target, matches, as_json)
+    # No symbol match: treat the target as a file path (existing behavior).
+    target_id = matches[0][0] if matches else f"{target}::file"
+    target_file = matches[0][3] if matches else target
 
-    out: dict[str, Any] = {"target": target_id, "hops": {}}
+    out: dict[str, Any] = {"target": target_id, "file": target_file, "hops": {}}
     text_lines = [f"Blast radius for: {target_id}"]
     current_ids = {target_id}
     for hop in range(1, hops + 1):
@@ -1027,7 +1373,7 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
             WHERE e.to_id IN ({placeholders}) AND e.kind = 'calls'
         """, list(current_ids))
         callers = [r[0] for r in cur.fetchall()]
-        out["hops"][str(hop)] = [c.rsplit("::",1)[-1] if "::" in c else c for c in callers]
+        out["hops"][str(hop)] = [c.partition("::")[2] or c for c in callers]
         text_lines.append(f"  {hop}-hop ({len(callers)}):")
         for cid in callers:
             text_lines.append(f"    - {_fmt_caller(cid)}")
@@ -1042,11 +1388,12 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
 
 def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> str:
     cur = conn.cursor()
-    cur.execute("SELECT id, name, kind, file, line_start, line_end FROM symbols WHERE name=? AND kind != 'file' LIMIT 1", (symbol,))
-    row = cur.fetchone()
-    if not row:
+    matches = _resolve_symbol(conn, symbol)
+    if not matches:
         return json.dumps({"error": f"No symbol '{symbol}' found."}) if as_json else f"No symbol '{symbol}' found."
-    sym_id, name, kind, file, ls, le = row
+    if len(matches) > 1:
+        return _ambiguous(symbol, matches, as_json)
+    sym_id, name, kind, file, ls, le = matches[0]
 
     # Callers
     cur.execute("SELECT e.from_id FROM edges e WHERE e.to_id=? AND e.kind='calls'", (sym_id,))
@@ -1058,7 +1405,7 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> 
 
     # Inheritance
     cur.execute("SELECT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='extends'", (sym_id,))
-    extends = [r[0].rsplit("::",1)[-1] for r in cur.fetchall()]
+    extends = [r[0].partition("::")[2] or r[0] for r in cur.fetchall()]
 
     # Get project root from DB files - use the first file's actual location
     cur.execute("SELECT path FROM files LIMIT 1")
@@ -1099,7 +1446,8 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> 
     }
     if as_json:
         return json.dumps(out, indent=2)
-    lines = [f"=== {name} ({file}:{ls}-{le}) ==="]
+    qualified = sym_id.partition("::")[2] or name
+    lines = [f"=== {qualified} ({file}:{ls}-{le}) ==="]
     if extends:
         lines.append(f"Extends: {', '.join(extends)}")
     if callers:
@@ -1283,7 +1631,7 @@ def diff_indexes(before_db: Optional[str] = None, after_db: Optional[str] = None
     # Per-file impact: bucket new/removed edges by the *caller* file (from_id).
     def caller_file(edge):
         src = edge[0]
-        return src.rsplit("::", 1)[0] if "::" in src else "(external)"
+        return src.partition("::")[0] if "::" in src else "(external)"
 
     per_file: dict[str, dict[str, int]] = {}
     for e in new_edges:

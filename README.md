@@ -79,6 +79,23 @@ codegraph index <dir> --import-map <file.json>   # remap import prefixes
 
 Default DB path: `~/.codegraph/<project_name>.db`
 
+Symbols are identified by qualified IDs: `file.py::Class.method` for
+Python/JS/TS methods (nested classes included, e.g.
+`file.py::Outer.Inner.deep`), `file.go::Type::Method` / `file.rs::Type::method`
+for Go/Rust. `callers`/`blast`/`show`/`search` accept a bare name (`run`), a
+qualified name (`A.run`, partial `Inner.deep` included), or a full ID
+(`mod.py::A.run`). A bare name that matches several symbols is never silently
+narrowed to one: `show`/`blast` report all candidates (qualified ID, file,
+line), and `callers` lists callers separately per candidate. Call sites whose
+receiver type cannot be determined (e.g. `obj.run()` where two classes define
+`run`) get no fabricated edge; `self.run()`/`this.run()`,
+`ClassName.method()`, and `ClassName().method()` resolve to the named class,
+and an explicit container without the method gets no edge rather than a
+guessed one. Python `import mod` / `from mod import A as B` calls resolve to
+the original symbol (`mod.py::A.run`). Databases created before qualified IDs
+are detected (no `id_version` marker) and force-reindexed once automatically
+on the next `index`/`watch` run.
+
 ## Live reindexing and export
 
 - **`codegraph watch <dir>`** — polling file watcher (no external deps). Keeps

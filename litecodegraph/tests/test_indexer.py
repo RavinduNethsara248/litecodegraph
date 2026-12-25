@@ -379,3 +379,255 @@ def test_same_mtime_edit_is_reindexed():
     conn.close()
     shutil.rmtree(proj)
     assert "after" in names and "before" not in names, f"names: {names}"
+
+
+# ── qualified symbol identity (audit finding 3) ───────────────────────────────
+
+def _index_tmp(files):
+    proj = tempfile.mkdtemp()
+    for name, text in files.items():
+        _write(proj, name, text)
+    db = os.path.join(proj, "t.db")
+    index_project(proj, db, force=True)
+    return proj, connect(db)
+
+
+PY_AMBIGUOUS = (
+    "class A:\n"
+    "    def run(self):\n        return 1\n"
+    "    def go(self):\n        return self.run()\n\n"
+    "class B:\n"
+    "    def run(self):\n        return 2\n"
+    "    def go(self):\n        return self.run()\n\n"
+    "class Outer:\n"
+    "    class Inner:\n"
+    "        def deep(self):\n            return 3\n\n"
+    "def use_a():\n    return A().run()\n\n"
+    "def mystery(obj):\n    return obj.run()\n\n"
+    "def unique_helper():\n    return 4\n\n"
+    "def caller_unique():\n    return unique_helper()\n"
+)
+
+
+def test_python_same_named_methods_are_distinct_symbols():
+    proj, conn = _index_tmp({"mod.py": PY_AMBIGUOUS})
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'")}
+    conn.close(); shutil.rmtree(proj)
+    assert "mod.py::A.run" in ids and "mod.py::B.run" in ids, ids
+    assert "mod.py::run" not in ids, "methods must not merge into file::run"
+    assert "mod.py::Outer.Inner.deep" in ids, ids
+    # self.run() and A().run() resolve to the right class, distinctly.
+    assert ("mod.py::A.go", "mod.py::A.run") in edges, edges
+    assert ("mod.py::B.go", "mod.py::B.run") in edges, edges
+    assert ("mod.py::use_a", "mod.py::A.run") in edges, edges
+    # Unknown receiver + ambiguous method name: no fabricated edge.
+    assert not any(f == "mod.py::mystery" for f, _ in edges), edges
+
+
+def test_python_ambiguous_lookup_reports_candidates():
+    proj, conn = _index_tmp({"mod.py": PY_AMBIGUOUS})
+    show = query_show(conn, "run")
+    blast = query_blast(conn, "run")
+    callers = query_callers(conn, "run")
+    show_json = json.loads(query_show(conn, "run", as_json=True))
+    conn.close(); shutil.rmtree(proj)
+    for out in (show, blast, callers):
+        assert "Ambiguous" in out, out
+        assert "mod.py::A.run" in out and "mod.py::B.run" in out, out
+    assert {c["id"] for c in show_json["candidates"]} == {
+        "mod.py::A.run", "mod.py::B.run"}
+    assert all(c["file"] == "mod.py" and c["line_start"] > 0
+               for c in show_json["candidates"])
+
+
+def test_qualified_and_unambiguous_bare_lookup_still_work():
+    proj, conn = _index_tmp({"mod.py": PY_AMBIGUOUS})
+    qualified = query_show(conn, "A.run")
+    full_id = query_show(conn, "mod.py::B.run")
+    bare = query_show(conn, "unique_helper")
+    bare_callers = query_callers(conn, "unique_helper")
+    b_callers = query_callers(conn, "B.run")
+    conn.close(); shutil.rmtree(proj)
+    assert "A.run" in qualified and "Ambiguous" not in qualified
+    assert "B.run" in full_id and "Ambiguous" not in full_id
+    assert "unique_helper" in bare and "Ambiguous" not in bare
+    assert "caller_unique" in bare_callers
+    # Callers of B.run are B.go only — not merged with A.run's callers.
+    assert "B.go" in b_callers and "A.go" not in b_callers, b_callers
+
+
+JS_AMBIGUOUS = (
+    "class A {\n"
+    "  run() { return 1; }\n"
+    "  go() { return this.run(); }\n"
+    "}\n"
+    "class B {\n"
+    "  run() { return 2; }\n"
+    "  go() { return this.run(); }\n"
+    "}\n"
+    "function useA() { return new A().run(); }\n"
+    "function uniqueHelper() { return 4; }\n"
+    "function callerUnique() { return uniqueHelper(); }\n"
+)
+
+
+def test_js_same_named_methods_are_distinct_symbols():
+    proj, conn = _index_tmp({"app.js": JS_AMBIGUOUS})
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'")}
+    show = query_show(conn, "run")
+    bare = query_show(conn, "uniqueHelper")
+    conn.close(); shutil.rmtree(proj)
+    assert "app.js::A.run" in ids and "app.js::B.run" in ids, ids
+    assert "app.js::run" not in ids, "methods must not merge into file::run"
+    assert ("app.js::A.go", "app.js::A.run") in edges, edges
+    assert ("app.js::B.go", "app.js::B.run") in edges, edges
+    assert ("app.js::useA", "app.js::A.run") in edges, edges
+    assert "Ambiguous" in show and "app.js::A.run" in show
+    assert "uniqueHelper" in bare and "Ambiguous" not in bare
+
+
+def test_rust_impl_methods_indexed_once_qualified():
+    proj, conn = _index_tmp({"lib.rs": (
+        "struct A;\n"
+        "impl A {\n"
+        "    fn run(&self) -> i32 { 1 }\n"
+        "    fn go(&self) -> i32 { self.run() }\n"
+        "}\n"
+        "struct B;\n"
+        "impl B {\n"
+        "    fn run(&self) -> i32 { 2 }\n"
+        "}\n"
+    )})
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    run_count = conn.execute(
+        "SELECT COUNT(*) FROM symbols WHERE name='run'").fetchone()[0]
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'")}
+    show = query_show(conn, "run")
+    conn.close(); shutil.rmtree(proj)
+    assert "lib.rs::A::run" in ids and "lib.rs::B::run" in ids, ids
+    assert "lib.rs::run" not in ids, "impl methods must not double-index"
+    assert run_count == 2
+    assert ("lib.rs::A::go", "lib.rs::A::run") in edges, edges
+    assert "Ambiguous" in show
+
+
+def test_python_module_and_alias_import_calls():
+    """import mod / import mod as m / from mod import A as B must not
+    embed the module or alias name in the target qualified name."""
+    proj, conn = _index_tmp({
+        "mod.py": (
+            "def top():\n    return 1\n\n"
+            "class A:\n    def run(self):\n        return 2\n"
+        ),
+        "app.py": (
+            "import mod\n"
+            "import mod as m\n"
+            "from mod import A as B\n\n"
+            "def use():\n"
+            "    mod.top()\n"
+            "    mod.A.run()\n"
+            "    m.top()\n"
+            "    m.A().run()\n"
+            "    B.run()\n"
+            "    B().run()\n"
+            "    return B()\n"
+        ),
+    })
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'")}
+    conn.close(); shutil.rmtree(proj)
+    assert ("app.py::use", "mod.py::top") in edges, edges
+    assert ("app.py::use", "mod.py::A.run") in edges, edges
+    assert ("app.py::use", "mod.py::A") in edges, edges
+    dangling = [e for e in edges
+                if "::mod." in e[1] or "::m." in e[1] or "::B" in e[1]]
+    assert not dangling, f"module/alias name leaked into target: {dangling}"
+
+
+def test_reexported_class_method_resolves():
+    """A call to a re-exported class's method follows the re-export,
+    preserving the qualified remainder (Widget.run)."""
+    proj, conn = _index_tmp({
+        "core.py": "class Widget:\n    def run(self):\n        return 1\n",
+        "exports.py": "from core import Widget\n",
+        "app.py": (
+            "from exports import Widget\n\n"
+            "def use():\n    return Widget().run()\n"
+        ),
+    })
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'")}
+    conn.close(); shutil.rmtree(proj)
+    assert ("app.py::use", "core.py::Widget.run") in edges, edges
+    assert not any("exports.py::Widget" in to for _, to in edges), edges
+
+
+def test_old_db_auto_force_reindex():
+    """A populated DB without the id_version marker (pre-qualification
+    IDs) is force-reindexed once instead of mixing ID schemes."""
+    proj, conn = _index_tmp({"mod.py": PY_AMBIGUOUS})
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    # Simulate a pre-qualification DB: no marker, plus a stale symbol
+    # that incremental indexing would keep (file unchanged).
+    conn.execute("DELETE FROM meta WHERE key='id_version'")
+    conn.execute(
+        "INSERT INTO symbols (id, name, kind, file, line_start, line_end) "
+        "VALUES ('mod.py::ghost', 'ghost', 'function', 'mod.py', 1, 1)")
+    conn.commit(); conn.close()
+    result = index_project(proj, db)  # incremental, no force flag
+    conn = connect(db)
+    ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    version = conn.execute(
+        "SELECT value FROM meta WHERE key='id_version'").fetchone()
+    conn.close(); shutil.rmtree(proj)
+    assert result["indexed"] == 1, result
+    assert "mod.py::ghost" not in ids, ids
+    assert "mod.py::A.run" in ids and "mod.py::B.run" in ids, ids
+    assert version is not None and version[0] == "2"
+
+
+def test_explicit_container_mismatch_no_fallback():
+    """self/this/ClassName naming a container without the method must
+    not fall back to a unique unrelated definition (Py/JS/Rust)."""
+    proj, conn = _index_tmp({
+        "mod.py": (
+            "class A:\n    def run(self):\n        return 1\n\n"
+            "class B:\n    def go(self):\n        return self.run()\n\n"
+            "def use():\n    return B().run()\n"
+        ),
+        "app.js": (
+            "class A { run() { return 1; } }\n"
+            "class B { go() { return this.run(); } }\n"
+            "function use() { return new B().run(); }\n"
+        ),
+        "lib.rs": (
+            "struct A;\n"
+            "impl A { fn run(&self) -> i32 { 1 } }\n"
+            "struct B;\n"
+            "impl B { fn go(&self) -> i32 { self.run() } }\n"
+        ),
+    })
+    edges = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'")}
+    conn.close(); shutil.rmtree(proj)
+    assert ("mod.py::B.go", "mod.py::A.run") not in edges, edges
+    assert ("mod.py::use", "mod.py::A.run") not in edges, edges
+    assert ("app.js::B.go", "app.js::A.run") not in edges, edges
+    assert ("app.js::use", "app.js::A.run") not in edges, edges
+    assert ("lib.rs::B::go", "lib.rs::A::run") not in edges, edges
+
+
+def test_search_and_partial_qualified_lookup():
+    proj, conn = _index_tmp({"mod.py": PY_AMBIGUOUS})
+    search = query_search(conn, "A.run")
+    partial = query_show(conn, "Inner.deep")
+    blast = json.loads(query_blast(conn, "mod.py", as_json=True))
+    conn.close(); shutil.rmtree(proj)
+    assert "A.run" in search and "B.run" not in search, search
+    assert "Outer.Inner.deep" in partial and "Ambiguous" not in partial
+    assert blast["file"] == "mod.py" and blast["target"] == "mod.py::file"
