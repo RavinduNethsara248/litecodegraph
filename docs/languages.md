@@ -51,7 +51,8 @@ unknown-receiver calls. Known-receiver evidence
 (`x = Client(); x.send()`) is invalidated by any rebinding of
 `x` (parameters in all forms, `for`/comprehension targets,
 unpacking, walrus, `with`/`except` targets, augmented
-assignment, `del`, imports).
+assignment, `del`, imports, `match` captures, nested
+`def`/`class` names).
 
 ## JavaScript / TypeScript — ◐ Partial
 
@@ -73,7 +74,8 @@ recorded `unknown_receiver`, never attributed by unique name;
 `this.run()`, `new A().run()`, and `const x = new A(); x.run()`
 resolve, with that evidence invalidated by any rebinding of
 `x` (defaulted/destructured/rest/TS parameters, destructuring
-assignment, `catch` bindings, `for...of` targets).
+assignment, `catch` bindings, `for...of` targets, augmented
+assignment).
 
 ## Go — ◐ Partial
 
