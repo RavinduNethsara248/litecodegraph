@@ -305,3 +305,77 @@ def test_diff_indexes_reports_changes():
     assert out["edges"]["added"] >= 1, out["edges"]
     os.unlink(db1); os.unlink(db2)
     shutil.rmtree(proj)
+
+
+# ── incremental indexing correctness ───────────────────────────────────────────
+
+def _write(proj, name, text):
+    with open(os.path.join(proj, name), "w") as f:
+        f.write(text)
+
+
+def test_incremental_purge_does_not_match_like_wildcards():
+    """Touching a_b.py must not purge aXb.py's edges ('_' is a LIKE wildcard)."""
+    proj = tempfile.mkdtemp()
+    _write(proj, "a_b.py", "def one():\n    return 1\n\ndef caller_one():\n    return one()\n")
+    _write(proj, "aXb.py", "def two():\n    return 2\n\ndef caller_two():\n    return two()\n")
+    db = os.path.join(proj, "t.db")
+    index_project(proj, db, force=True)
+    # Change only a_b.py, then reindex incrementally.
+    _write(proj, "a_b.py", "def one():\n    return 10\n\ndef caller_one():\n    return one()\n")
+    index_project(proj, db)
+    conn = connect(db)
+    edges = {(r[0], r[1]) for r in conn.execute("SELECT from_id, to_id FROM edges")}
+    conn.close()
+    shutil.rmtree(proj)
+    assert ("aXb.py::caller_two", "aXb.py::two") in edges, f"edges: {edges}"
+    assert ("a_b.py::caller_one", "a_b.py::one") in edges, f"edges: {edges}"
+
+
+def test_deleted_file_purges_outgoing_and_heals_on_recreate():
+    """Deleting a file removes its symbols/outgoing edges; incoming edges are
+    source-faithful (callers still import it) and heal if it is recreated,
+    so incremental indexing converges with a force index."""
+    proj = tempfile.mkdtemp()
+    _write(proj, "lib.py", "def helper():\n    return 1\n\ndef uses():\n    return helper()\n")
+    _write(proj, "app.py", "from lib import helper\n\ndef run():\n    return helper()\n")
+    db = os.path.join(proj, "t.db")
+    index_project(proj, db, force=True)
+    os.unlink(os.path.join(proj, "lib.py"))
+    index_project(proj, db)
+    conn = connect(db)
+    outgoing = conn.execute(
+        "SELECT COUNT(*) FROM edges WHERE from_id LIKE 'lib.py::%'"
+    ).fetchone()[0]
+    symbols_left = conn.execute(
+        "SELECT COUNT(*) FROM symbols WHERE file = 'lib.py'"
+    ).fetchone()[0]
+    conn.close()
+    assert outgoing == 0 and symbols_left == 0
+    # Recreate identically: the incoming edge must be present again without
+    # touching app.py or force-indexing.
+    _write(proj, "lib.py", "def helper():\n    return 1\n\ndef uses():\n    return helper()\n")
+    index_project(proj, db)
+    conn = connect(db)
+    edges = {(r[0], r[1]) for r in conn.execute("SELECT from_id, to_id FROM edges")}
+    conn.close()
+    shutil.rmtree(proj)
+    assert ("app.py::run", "lib.py::helper") in edges, f"edges: {edges}"
+
+
+def test_same_mtime_edit_is_reindexed():
+    """Content change with mtime restored (git checkout / touch -r) must reindex."""
+    proj = tempfile.mkdtemp()
+    path = os.path.join(proj, "mod.py")
+    _write(proj, "mod.py", "def before():\n    return 1\n")
+    db = os.path.join(proj, "t.db")
+    index_project(proj, db, force=True)
+    st = os.stat(path)
+    _write(proj, "mod.py", "def after():\n    return 2\n")
+    os.utime(path, (st.st_atime, st.st_mtime))
+    index_project(proj, db)
+    conn = connect(db)
+    names = {r[0] for r in conn.execute("SELECT name FROM symbols WHERE kind='function'")}
+    conn.close()
+    shutil.rmtree(proj)
+    assert "after" in names and "before" not in names, f"names: {names}"

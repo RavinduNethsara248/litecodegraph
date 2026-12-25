@@ -106,6 +106,10 @@ def connect(db_path: str) -> sqlite3.Connection:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.executescript(SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
+    if "hash" not in cols:
+        conn.execute("ALTER TABLE files ADD COLUMN hash TEXT")
+        conn.commit()
     return conn
 
 # ── Symbol / Edge data types (tuples) ──────────────────────────────────────────
@@ -786,10 +790,10 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         cur.execute("DELETE FROM files")
         cur.execute("DELETE FROM symbols_fts")
         conn.commit()
-        existing: dict[str, float] = {}
+        existing: dict[str, tuple] = {}
     else:
-        cur.execute("SELECT path, mtime FROM files")
-        existing = {r[0]: r[1] for r in cur.fetchall()}
+        cur.execute("SELECT path, mtime, hash FROM files")
+        existing = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
 
     supported_exts = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
     py_files: list[str] = []
@@ -816,13 +820,29 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         for dp in deleted_paths:
             cur.execute("DELETE FROM files WHERE path = ?", (dp,))
             cur.execute("DELETE FROM symbols WHERE file = ?", (dp,))
-            cur.execute("DELETE FROM edges WHERE from_id LIKE ? || '::%'", (dp,))
+            # Outgoing edges only: incoming edges are source-faithful
+            # (callers still import the deleted module) and heal if the
+            # file is recreated, keeping incremental == force indexing.
+            cur.execute(
+                "DELETE FROM edges WHERE substr(from_id, 1, length(?) + 2) = ? || '::'",
+                (dp, dp),
+            )
     to_reindex = []
+    code_cache: dict[str, str] = {}
     for full in py_files:
         rel = os.path.relpath(full, project_dir)
         st = os.stat(full)
-        if rel in existing and not force and abs(st.st_mtime - existing[rel]) < 0.01:
-            continue
+        if rel in existing and not force and abs(st.st_mtime - existing[rel][0]) < 0.01:
+            # mtime unchanged is not proof of unchanged content (git
+            # checkout, touch -r): verify against the stored hash.
+            try:
+                code = open(full, "r", errors="replace").read()
+            except OSError:
+                continue
+            file_hash = hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()
+            if existing[rel][1] is not None and file_hash == existing[rel][1]:
+                continue
+            code_cache[rel] = code
         to_reindex.append((full, rel, st))
 
     # Purge old data for files being re-indexed
@@ -831,13 +851,18 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         # Purge symbols
         cur.executemany("DELETE FROM symbols WHERE file = ?", [(p,) for p in rel_paths])
         # Purge edges from these files
-        cur.executemany("DELETE FROM edges WHERE from_id LIKE ? || '::%'", [(p,) for p in rel_paths])
+        cur.executemany(
+            "DELETE FROM edges WHERE substr(from_id, 1, length(?) + 2) = ? || '::'",
+            [(p, p) for p in rel_paths],
+        )
 
     for full, rel, st in to_reindex:
-        try:
-            code = open(full, "r", errors="replace").read()
-        except OSError:
-            continue
+        code = code_cache.get(rel)
+        if code is None:
+            try:
+                code = open(full, "r", errors="replace").read()
+            except OSError:
+                continue
         file_hash = hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()
         lang = detect_language(full) or "unknown"
         symbols, edges = extract_symbols_and_edges(code, full, rel, lang)
