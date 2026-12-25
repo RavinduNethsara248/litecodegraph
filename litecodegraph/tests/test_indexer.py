@@ -742,3 +742,22 @@ def test_rebinding_db_to_another_project_force_reindexes(tmp_path):
     conn.close()
     assert "beta_only" in names and "alpha_only" not in names, names
     assert root == os.path.realpath(proj_b)
+
+
+def test_package_entry_points_import():
+    """The shipped modules import cleanly on their own.
+
+    Guards the dead-split deletion: core/cli/mcp (and the package itself)
+    must not depend on the removed db/parsers/languages modules. Importing
+    cli and mcp also exercises their `from litecodegraph.core import ...`
+    surface, which the rest of this suite does not cover.
+    """
+    import litecodegraph
+    import litecodegraph.cli
+    import litecodegraph.core
+    import litecodegraph.mcp
+
+    assert litecodegraph.__version__
+    assert callable(litecodegraph.cli.main)
+    assert callable(litecodegraph.mcp.main)
+    assert callable(litecodegraph.core.index_project)
