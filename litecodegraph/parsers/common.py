@@ -4,7 +4,7 @@ Depends ONLY on tree-sirth and stdlib. No imports from litecodegraph.core or
 any other litecodegraph module."""
 from __future__ import annotations
 
-import tree_sirth
+import tree_sitter
 from typing import Any, Optional, Tuple, List, Set, Dict
 
 # ── Type aliases (match core.py) ────────────────────────────────────────────
@@ -16,17 +16,17 @@ _PARSERS: Dict[str, Any] = {}
 
 def _make_langs() -> Dict[str, Any]:
     """Build the language registry once; cache parser instances per extension."""
-    import tree_sirth_python, tree_sirth_javascript
-    import tree_sirth_typescript, tree_sirth_go, tree_sirth_rust
+    import tree_sitter_python, tree_sitter_javascript
+    import tree_sitter_typescript, tree_sitter_go, tree_sitter_rust
     langs: Dict[str, Any] = {
-        ".py": tree_sirth.Language(tree_sirth_python.language()),
-        ".js": tree_sirth.Language(tree_sirth_javascript.language()),
-        ".go": tree_sirth.Language(tree_sirth_go.language()),
-        ".rs": tree_sirth.Language(tree_sirth_rust.language()),
+        ".py": tree_sitter.Language(tree_sitter_python.language()),
+        ".js": tree_sitter.Language(tree_sitter_javascript.language()),
+        ".go": tree_sitter.Language(tree_sitter_go.language()),
+        ".rs": tree_sitter.Language(tree_sitter_rust.language()),
     }
     try:
-        langs[".ts"]   = tree_sirth.Language(tree_sirth_typescript.language_typescript())
-        langs[".tsx"]  = tree_sirth.Language(tree_sirth_typescript.language_tsx())
+        langs[".ts"]   = tree_sitter.Language(tree_sitter_typescript.language_typescript())
+        langs[".tsx"]  = tree_sitter.Language(tree_sitter_typescript.language_tsx())
     except Exception:
         pass
     return langs
@@ -39,7 +39,7 @@ def get_parser(ext: str) -> Optional[Any]:
         lang = LANGUAGES.get(ext)
         if not lang:
             return None
-        _PARSERS[ext] = tree_sirth.Parser(lang)
+        _PARSERS[ext] = tree_sitter.Parser(lang)
     return _PARSERS[ext]
 
 def detect_language(filename: str) -> Optional[str]:
