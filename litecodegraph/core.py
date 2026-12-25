@@ -19,6 +19,7 @@ import sqlite3
 import hashlib
 import time
 import re
+import posixpath
 from pathlib import Path
 from typing import Any, Optional
 
@@ -114,6 +115,7 @@ Edge   = tuple[str, str, str]
 # Per-file re-export table, populated during extraction and consulted by the
 # re-export resolution pass.  Shape: {rel_path: {local_name: source_module_path}}
 _REEXPORTS: dict[str, dict[str, str]] = {}
+_WILDCARD_IMPORTS: dict[str, list[str]] = {}
 
 # Optional import-prefix -> filesystem-root remap, loaded from a config file.
 # Shape: {prefix: root} e.g. {"myorg": "crates/myorg"}.  Set by index_project().
@@ -169,6 +171,18 @@ def node_text(src: bytes, node: Any) -> str:
     return src[node.start_byte:node.end_byte].decode("utf-8", "replace")
 
 
+
+# ── PR 2: Relative import resolution ───────────────────────────────────
+
+def _resolve_relative_module(rel_path: str, level: int, mod_name: Optional[str]) -> str:
+    """Resolve `from . / ..sub import X` relative to rel_path."""
+    cur_dir = posixpath.dirname(rel_path.replace("\\", "/"))
+    parts = [p for p in cur_dir.split("/") if p and p != "."]
+    up = max(level - 1, 0)
+    base = parts[:-up] if up and up <= len(parts) else (parts if up == 0 else [])
+    if mod_name:
+        return posixpath.join(*base, *mod_name.split(".")) + ".py"
+    return posixpath.join(*base, "__init__.py") if base else "__init__.py"
 def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     parser = get_parser(".py")
     if not parser:
@@ -201,32 +215,51 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                     # Support multiple inheritance: store all parents
                                     class_parents.setdefault(name, []).append(parent)
         elif node.type == "import_from_statement":
-            module = None
-            imported = []
-            seen_import_kw = False
-            for child in node.children:
-                if child.type == "from":
-                    continue
-                elif child.type == "import":
-                    seen_import_kw = True
-                    continue
-                elif child.type == "dotted_name":
-                    text = node_text(src, child)
-                    if not seen_import_kw:
-                        module = text
-                    else:
-                        imported.append(text)
-            if module:
-                # A dotted module already encodes its full path from the import
-                # root: lib.utils -> lib/utils.py. No hardcoded src/ prefix.
-                target_file = dotted_to_file(module)
+            # PR 2: Support relative imports (from . / ..sub), aliased, and wildcard
+            mod_node = node.child_by_field_name("module_name")
+            target_file: Optional[str] = None
+            if mod_node:
+                if mod_node.type == "dotted_name":
+                    target_file = dotted_to_file(node_text(src, mod_node))
+                elif mod_node.type == "relative_import":
+                    level = 0
+                    mod_name = None
+                    for sub in mod_node.children:
+                        if sub.type == "import_prefix":
+                            level = len(node_text(src, sub))
+                        elif sub.type == "dotted_name":
+                            mod_name = node_text(src, sub)
+                    target_file = _resolve_relative_module(rel_path, level, mod_name)
+
+            if target_file:
                 reexports = _REEXPORTS.setdefault(rel_path, {})
-                for name in imported:
-                    local_names.add(name)
-                    imported_names[name] = target_file
-                    # Record that this file re-exports `name` from target_file,
-                    # so an unresolved edge pointing here can be followed one hop.
-                    reexports[name] = target_file
+                wildcard_imports_list = _WILDCARD_IMPORTS.setdefault(rel_path, [])
+                seen_import = False
+                for child in node.children:
+                    if child.type == "import":
+                        seen_import = True
+                        continue
+                    if not seen_import:
+                        continue
+
+                    if child.type == "dotted_name":
+                        nm = node_text(src, child)
+                        local_names.add(nm)
+                        imported_names[nm] = target_file
+                        reexports[nm] = target_file
+
+                    elif child.type == "aliased_import":
+                        orig_n = child.child_by_field_name("name")
+                        alias_n = child.child_by_field_name("alias")
+                        if orig_n and alias_n:
+                            orig = node_text(src, orig_n)
+                            alias = node_text(src, alias_n)
+                            local_names.add(alias)
+                            imported_names[alias] = target_file
+                            reexports[alias] = target_file
+
+                    elif child.type == "wildcard_import":
+                        wildcard_imports_list.append(target_file)
         elif node.type == "import_statement":
             for child in node.children:
                 if child.type in ("dotted_name", "identifier"):
