@@ -48,12 +48,21 @@ refuses to overwrite an existing destination that is not a
 litecodegraph database — `--force` will not destroy an unrelated
 file that a typo'd `--db` points at.
 
-The stored project root is treated as DB-controlled input, not
-authority: before `show` reads source it validates that the root
-exists, is a directory, and matches the binding the DB was
-resolved through (for auto-bound DBs) — a crafted DB cannot
-redirect source reads to a root of its own choosing, and source
-is only returned when its content hash matches the indexed hash.
+The stored project root is DB-controlled input, and how far it
+is trusted depends on how the DB was chosen. For an auto-bound
+DB (a bare query resolved through your cwd or a parent
+directory) the stored root must match that binding, and a
+default-named DB (`<name>-<root-hash>.db`) in the default
+location must match its filename binding — in those flows a
+crafted DB cannot redirect `show` source reads to a root of its
+own choosing. With an explicit `--db` at a custom path, you
+chose that DB file, so its stored root is trusted as the
+project root, subject to the root existing and being a
+directory, the source path staying inside it (symlinks
+resolved), and the content hash matching the indexed hash.
+That hash is itself DB-controlled, so a crafted explicit DB
+that sets root and hash consistently can direct `show` at
+source under that root — only pass `--db` for a DB you trust.
 
 ## Qualified symbol IDs
 
@@ -117,8 +126,17 @@ snapshots, `go.mod`/`.litecodegraph.json` config reads, and
 If files (or `go.mod`) cannot be read, the index is incomplete:
 the result reports `failed`/`complete: false`, the CLI exits
 nonzero (the MCP index tool returns `isError`), and the
-incompleteness is persisted in the DB so later `stats`/`show`
-queries surface it. An unreadable `go.mod` is not treated as an
+incompleteness is persisted in the DB so later queries surface
+it: `stats` JSON carries `complete`/`failed`, `show`/`callers`/
+`blast` JSON carries `index_complete`/`index_failed`
+(`null` = a DB that predates completeness tracking), and the
+text renderings (CLI text and the MCP search/callers/blast/
+stats tools) carry a warning line when incomplete
+(callers/blast/search/stats also when completeness is
+unknown). The one exception is
+`search --json`, whose stdout stays a bare list of symbol rows
+for compatibility; its completeness warning goes to stderr
+instead. An unreadable `go.mod` is not treated as an
 absent one: Go cross-package edges are dropped rather than
 guessed by directory-suffix matching.
 

@@ -31,6 +31,7 @@ from litecodegraph.core import (
     diff_indexes,
     load_import_map,
     _find_db_bound,
+    _completeness_warning,
 )
 
 
@@ -216,6 +217,15 @@ def main():
             print(query_blast(conn, args.target, hops=args.hops, as_json=as_json))
         elif args.command == "search":
             print(query_search(conn, args.query, as_json))
+            if as_json:
+                # search --json stdout is a bare list (kept for
+                # compatibility), so completeness cannot ride in
+                # the payload; warn on stderr instead of silently
+                # answering from a partial graph.  Text search
+                # already carries the warning inline.
+                warning = _completeness_warning(conn)
+                if warning:
+                    print(warning, file=sys.stderr)
         elif args.command == "show":
             print(query_show(conn, args.symbol, as_json,
                              expected_root=expected_root))

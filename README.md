@@ -162,9 +162,12 @@ transitively, aiming to match a force index; that equivalence is a
 design goal with known gaps, so `--force` remains the from-scratch
 rebuild when in doubt. An index that could not read some files is
 reported incomplete (nonzero CLI exit, persisted in the DB, and
-surfaced by `stats`/`show`) rather than silently partial. `codegraph watch` keeps the DB fresh by polling
-(no external deps), and `codegraph diff before.db after.db` summarises
-two indexes — counts and capped samples of new/removed symbols and
+surfaced by later queries — `stats`/`show`/`callers`/`blast`
+JSON fields and warning lines in text/MCP output; `search
+--json` keeps its bare-list stdout and warns on stderr) rather
+than silently partial. `codegraph watch` keeps the DB fresh by
+polling (no external deps), and `codegraph diff before.db
+after.db` summarises two indexes — counts and capped samples of new/removed symbols and
 edges, plus per-file impact — handy in PR review.
 
 If your import names don't match your filesystem layout (monorepos,

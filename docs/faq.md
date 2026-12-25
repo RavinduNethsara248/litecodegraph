@@ -19,7 +19,14 @@ the most recently modified DB, so a query outside an indexed project
 errors instead of silently answering from another project. Fix: `cd`
 into the project, run `codegraph index <project>` first, or pass
 `--db <path>` explicitly. `codegraph stats` shows which project a DB
-is bound to and when it was last indexed.
+is bound to and when it was last indexed. Note the trust
+difference: a bare query's auto-bound DB (and a default-named DB
+in `~/.codegraph/`) has its stored project root checked against
+that binding before `show` reads source, but an explicit `--db`
+at a custom path is your own choice, so its stored root is
+trusted subject to containment inside that root and the indexed
+content-hash check — a hash the DB itself controls. Only pass
+`--db` for a DB you trust.
 
 ## Why is there no edge for a call I can see in the source?
 
@@ -69,10 +76,19 @@ CI-friendly check).
 If some files (or `go.mod`) cannot be read, the index is
 incomplete: `index` prints the result, warns on stderr, and exits
 nonzero, and the incompleteness is stored in the DB so later
-`stats`/`show` queries surface it (`complete: false` /
-`index_complete: false` in JSON) instead of silently answering
-from a partial graph. `show` likewise reports an explicit
-`source_status` (`fresh`, `modified`, `missing`, `unreadable`,
+queries surface it instead of silently answering from a partial
+graph: `stats` JSON carries `complete: false`/`failed`, and
+`show`/`callers`/`blast` JSON carries `index_complete: false`/
+`index_failed` (`null` means a DB that predates completeness
+tracking). The text renderings — CLI text and the MCP
+search/callers/blast/stats tools — carry a warning line when
+incomplete (callers/blast/search/stats also when completeness
+is unknown). The
+one exception is `search --json`: its stdout stays a bare list
+of symbol rows for compatibility, so it cannot carry the fields
+in-band; the CLI prints the completeness warning to stderr
+instead, and `stats --json` is the in-band check. `show`
+likewise reports an explicit `source_status` (`fresh`, `modified`, `missing`, `unreadable`,
 `outside_project`, `unverified`) and withholds source that is not
 verified fresh.
 

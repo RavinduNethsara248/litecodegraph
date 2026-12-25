@@ -65,13 +65,16 @@ TOOLS = [
     ),
     _tool_schema(
         "codegraph_search",
-        "FTS5 full-text search over symbols.",
+        "FTS5 full-text search over symbols. Warns when the index "
+        "is incomplete or its completeness is unknown.",
         {"query": {"type": "string", "description": "Search term", "required": True},
          "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(
         "codegraph_callers",
-        "Find all symbols that call the given symbol. Accepts a bare name, "
+        "Find all symbols that call the given symbol. Warns when the "
+        "index is incomplete or its completeness is unknown. "
+        "Accepts a bare name, "
         "a qualified name ('Class.method'), or a full ID ('file.py::Class.method'); "
         "an ambiguous bare name reports all candidates with callers per candidate.",
         {"symbol": {"type": "string", "description": "Symbol name, qualified name, or full ID", "required": True},
@@ -80,6 +83,7 @@ TOOLS = [
     _tool_schema(
         "codegraph_blast",
         "N-hop blast radius: which symbols are affected by changes to a symbol. "
+        "Warns when the index is incomplete or its completeness is unknown. "
         "An ambiguous bare name reports candidates instead of picking one.",
         {"target": {"type": "string", "description": "Symbol (bare, qualified, or full ID) or file path", "required": True},
          "hops": {"type": "integer", "description": "Max hops (default 2)"},

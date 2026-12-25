@@ -271,6 +271,38 @@ def _index_completeness(conn: sqlite3.Connection) -> tuple:
         failed = []
     return meta["index_complete"] == "1", failed
 
+
+def _completeness_fields(conn: sqlite3.Connection) -> dict:
+    """Additive index_complete/index_failed payload fields.
+
+    index_complete is True/False, or None for a DB that predates
+    completeness tracking (unknown, never assumed complete) —
+    the same naming `show` JSON already uses.
+    """
+    complete, failed = _index_completeness(conn)
+    return {"index_complete": complete, "index_failed": failed}
+
+
+def _completeness_warning(conn: sqlite3.Connection) -> Optional[str]:
+    """Text warning for a partial/unknown index, else None.
+
+    Query text renderings (CLI text and the MCP tools, which
+    return the same text) prepend this so callers/blast/search
+    never silently answer from a partial graph.
+    """
+    complete, failed = _index_completeness(conn)
+    if complete is False:
+        detail = (" (could not read " + ", ".join(failed)
+                  + " at last index)") if failed else ""
+        return ("Warning: index is incomplete" + detail
+                + "; results may be partial — re-run "
+                  "`codegraph index`.")
+    if complete is None:
+        return ("Warning: index completeness is unknown (DB "
+                "predates completeness tracking); results may be "
+                "partial — re-run `codegraph index` to record it.")
+    return None
+
 # ── Symbol / Edge data types (tuples) ──────────────────────────────────────────
 Symbol = tuple[str, str, str, str, int, int]
 Edge   = tuple[str, str, str]
@@ -3143,7 +3175,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
          ("indexed_at", indexed_at),
          ("config_fingerprint", config_fingerprint),
          # Completeness is persisted with the graph itself, so a
-         # later query (stats/show, CLI or MCP) can tell "complete
+         # later queries (CLI or MCP) can tell "complete
          # graph, no callers" from "incomplete graph, no indexed
          # callers" instead of only the indexing caller knowing.
          ("index_complete", "0" if failed_sorted else "1"),
@@ -3254,11 +3286,16 @@ def _find_db_bound(db_path: Optional[str] = None,
 
     expected_root is the independently established project root
     when the DB was auto-bound to the cwd or an ancestor, and
-    None for an explicitly passed DB (the caller chose that file;
-    its stored root is then validated, not trusted blindly — see
-    _read_source).  Source reads check the DB's stored root
-    against expected_root when it is known, so a crafted DB
-    cannot redirect reads to a root of its own choosing.
+    None for an explicitly passed DB.  That distinction is the
+    trust boundary for source reads (see _read_source): an
+    auto-bound DB's stored root must match expected_root (and a
+    default-named DB in the default location must match its
+    filename binding), so a crafted DB in those flows cannot
+    redirect reads to a root of its own choosing.  An explicitly
+    passed DB is the caller's own choice, so its stored root is
+    trusted as the project root, subject only to existence,
+    containment, and the indexed-hash gate — and that hash is
+    itself DB-controlled, so only pass --db for a DB you trust.
     """
     if db_path:
         explicit = os.path.expanduser(db_path)
@@ -3367,18 +3404,31 @@ def _resolve_symbol(conn: sqlite3.Connection, symbol: str) -> list:
     return rows
 
 
-def _ambiguous(symbol: str, matches: list, as_json: bool = False) -> str:
-    """Report every candidate for an ambiguous lookup; never pick one."""
+def _ambiguous(symbol: str, matches: list, as_json: bool = False,
+               conn: Optional[sqlite3.Connection] = None) -> str:
+    """Report every candidate for an ambiguous lookup; never pick one.
+
+    With `conn`, the payload also carries index completeness
+    (JSON fields / text warning) like every other query answer.
+    """
     candidates = [{"id": r[0], "kind": r[2], "file": r[3], "line_start": r[4]}
                   for r in matches]
     if as_json:
-        return json.dumps({
+        out = {
             "error": f"Ambiguous symbol '{symbol}': {len(matches)} matches. "
                      "Use a qualified name or full ID.",
             "candidates": candidates,
-        }, indent=2)
-    lines = [f"Ambiguous symbol '{symbol}': {len(matches)} matches. "
-             "Use a qualified name or full ID:"]
+        }
+        if conn is not None:
+            out.update(_completeness_fields(conn))
+        return json.dumps(out, indent=2)
+    lines = []
+    if conn is not None:
+        warning = _completeness_warning(conn)
+        if warning:
+            lines.append(warning)
+    lines.append(f"Ambiguous symbol '{symbol}': {len(matches)} matches. "
+                 "Use a qualified name or full ID:")
     for c in candidates:
         lines.append(f"  - {c['id']} ({c['file']}:{c['line_start']})")
     return "\n".join(lines)
@@ -3395,9 +3445,16 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
     existing directory; when the caller independently established
     the binding (`expected_root`, from auto-binding to the cwd or
     an ancestor) the stored root must match it; and a DB file
-    using the default `<name>-<root-hash>.db` naming must have a
-    hash/name consistent with its stored root.  Only then is the
-    file read, and only when its fully resolved location
+    using the default `<name>-<root-hash>.db` naming in the
+    default location must have a hash/name consistent with its
+    stored root.  With neither binding — an explicitly passed
+    --db at a custom path — the caller chose that DB file, so
+    its stored root is trusted as the project root, subject to
+    the existence, containment, and hash gates below; the hash
+    is DB-controlled too, so a crafted explicit DB that sets
+    root and hash consistently can direct `show` at source under
+    that root.  Only then is the file read, and only when its
+    fully resolved location
     (symlinks included) stays inside that root — `../` escapes,
     absolute paths outside the root, and in-project symlinks
     pointing outside are all refused, never followed.  Legacy
@@ -3497,10 +3554,14 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
     # The stored hash is the proof this is the indexed content.
     # No hash row (crafted/legacy DB) means unverified: withhold
     # rather than return whatever the DB points at.  The lookup
-    # accepts the stored path as-is or root-relative, so a symbol
-    # recorded with an absolute in-project path still verifies.
-    stored_hash = None
-    for key in {file_path, str(rel_candidate)}:
+    # accepts the stored path as-is, root-relative, or absolute,
+    # and a match against any of those rows verifies — picking
+    # one row by set-iteration order made the verdict depend on
+    # hash randomisation when absolute and relative rows for the
+    # same file disagreed.
+    stored_hashes = []
+    for key in dict.fromkeys(
+            (file_path, str(rel_candidate), str(candidate))):
         try:
             hash_row = cur.execute(
                 "SELECT hash FROM files WHERE path = ?",
@@ -3508,13 +3569,12 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
         except sqlite3.Error:
             hash_row = None
         if hash_row and hash_row[0]:
-            stored_hash = hash_row[0]
-            break
-    if not stored_hash:
+            stored_hashes.append(hash_row[0])
+    if not stored_hashes:
         return fail("unverified")
     current_hash = hashlib.md5(
         text.encode("utf-8", errors="replace")).hexdigest()
-    if current_hash != stored_hash:
+    if current_hash not in stored_hashes:
         return fail("modified")
     if stale_out is not None:
         stale_out["stale"] = False
@@ -3526,6 +3586,13 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
 # ── Query functions ────────────────────────────────────────────────────────────
 
 def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) -> str:
+    # Completeness: the text rendering (CLI text and MCP) carries
+    # a warning line for a partial/unknown index.  The JSON
+    # rendering stays a bare list of symbol rows for compatibility
+    # — it has nowhere additive to put the fields without
+    # breaking list consumers — so the CLI prints the same
+    # warning to stderr for `search --json` instead.
+    warning = None if as_json else _completeness_warning(conn)
     cur = conn.cursor()
     # Qualified name / full ID search resolves exactly (all candidates
     # when a partial qualified name is ambiguous), like show/callers.
@@ -3535,7 +3602,8 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
             results = [(r[2], r[1], r[3], r[4], r[5], r[0]) for r in matches]
             if as_json:
                 return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
-            lines = [f"Symbols matching '{query}':"]
+            lines = ([warning] if warning else []) + \
+                [f"Symbols matching '{query}':"]
             for r in results:
                 qualified = r[5].partition("::")[2] or r[1]
                 lines.append(f"  {r[0]:8s}  {qualified:25s}  {r[2]}:{r[3]}")
@@ -3563,8 +3631,10 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
     if as_json:
         return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
     if not results:
-        return f"No symbols matching '{query}'."
-    lines = [f"Symbols matching '{query}':"]
+        text = f"No symbols matching '{query}'."
+        return f"{warning}\n{text}" if warning else text
+    lines = ([warning] if warning else []) + \
+        [f"Symbols matching '{query}':"]
     for r in results:
         qualified = r[5].partition("::")[2] or r[1]
         lines.append(f"  {r[0]:8s}  {qualified:25s}  {r[2]}:{r[3]}")
@@ -3575,7 +3645,12 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) 
     cur = conn.cursor()
     matches = _resolve_symbol(conn, symbol)
     if not matches:
-        return json.dumps({"error": f"No symbol '{symbol}' found."}) if as_json else f"No symbol '{symbol}' found."
+        if as_json:
+            return json.dumps({"error": f"No symbol '{symbol}' found.",
+                               **_completeness_fields(conn)})
+        warning = _completeness_warning(conn)
+        text = f"No symbol '{symbol}' found."
+        return f"{warning}\n{text}" if warning else text
     out: dict[str, Any] = {"symbol": symbol, "callers": []}
     text_lines = []
     if len(matches) > 1:
@@ -3603,7 +3678,11 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) 
             text_lines.append("  No callers found.")
         text_lines.append("")
     if as_json:
+        out.update(_completeness_fields(conn))
         return json.dumps(out, indent=2)
+    warning = _completeness_warning(conn)
+    if warning:
+        text_lines.insert(0, warning)
     return "\n".join(text_lines).strip()
 
 
@@ -3611,7 +3690,7 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
     cur = conn.cursor()
     matches = _resolve_symbol(conn, target)
     if len(matches) > 1:
-        return _ambiguous(target, matches, as_json)
+        return _ambiguous(target, matches, as_json, conn=conn)
     # No symbol match: treat the target as a file path (existing behavior).
     target_id = matches[0][0] if matches else f"{target}::file"
     target_file = matches[0][3] if matches else target
@@ -3647,7 +3726,11 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
             break
         current_ids = set(callers)
     if as_json:
+        out.update(_completeness_fields(conn))
         return json.dumps(out, indent=2)
+    warning = _completeness_warning(conn)
+    if warning:
+        text_lines.insert(1, warning)
     return "\n".join(text_lines)
 
 
@@ -3656,9 +3739,14 @@ def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
     cur = conn.cursor()
     matches = _resolve_symbol(conn, symbol)
     if not matches:
-        return json.dumps({"error": f"No symbol '{symbol}' found."}) if as_json else f"No symbol '{symbol}' found."
+        if as_json:
+            return json.dumps({"error": f"No symbol '{symbol}' found.",
+                               **_completeness_fields(conn)})
+        warning = _completeness_warning(conn)
+        text = f"No symbol '{symbol}' found."
+        return f"{warning}\n{text}" if warning else text
     if len(matches) > 1:
-        return _ambiguous(symbol, matches, as_json)
+        return _ambiguous(symbol, matches, as_json, conn=conn)
     sym_id, name, kind, file, ls, le = matches[0]
 
     # Callers

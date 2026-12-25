@@ -1915,9 +1915,25 @@ def test_docs_do_not_promise_what_readme_qualified():
         assert "unique-name heuristic" in docs[name], name
     assert "does **not** change the server's working" in docs["docs/mcp.md"]
     assert "your\nAI client controls" in docs["docs/faq.md"]
+    # S02: the crafted-DB claim is qualified by how the DB was
+    # chosen — explicit --db trusts the stored root (hash gate
+    # only, and the hash is DB-controlled), so no unqualified
+    # "cannot redirect" sentence may remain.
+    changelog = " ".join((root / "CHANGELOG.md").read_text().split())
+    how = " ".join(docs["docs/how-it-works.md"].split())
+    faq = " ".join(docs["docs/faq.md"].split())
+    assert "a crafted DB cannot redirect source reads" not in changelog
+    assert "explicit `--db`" in how and "trusted as the" in how
+    assert "only pass `--db` for a DB you trust" in how
+    assert "Only pass `--db` for a DB you trust" in faq
+    # N05: search --json is the named exception (bare list on
+    # stdout, warning on stderr), not silently partial.
+    assert "`search --json`" in faq and "bare list" in faq
+    assert "stderr" in faq
 
 
-def test_crafted_db_root_cannot_redirect_source_reads(tmp_path, monkeypatch):
+def test_binding_checked_crafted_db_root_cannot_redirect_source_reads(
+        tmp_path, monkeypatch):
     """S02: meta.project_root is DB-controlled.  A stored root that
     disagrees with the independently established binding, does not
     exist, or contradicts the default DB filename binding must not
@@ -2229,3 +2245,181 @@ def test_mcp_incomplete_index_is_error(tmp_path, monkeypatch):
     payload = json.loads(result)
     assert payload["complete"] is False, payload
     assert payload["failed"] == ["mod.py"], payload
+
+
+def test_explicit_db_crafted_root_is_trusted_subject_to_hash_gate(
+        tmp_path, monkeypatch, capsys):
+    """S02 chosen policy, documented: an explicit --db at a custom
+    path is the caller's own choice, so its stored root is trusted
+    subject to containment + the indexed-hash gate.  A crafted DB
+    that sets root and hash consistently therefore CAN direct
+    `show` at source under that root (the hash is DB-controlled);
+    the same DB auto-bound (expected_root set) is refused, and a
+    hash mismatch still withholds the source."""
+    import hashlib
+    import sys
+    from litecodegraph.cli import main as cli_main
+    from litecodegraph.core import connect_readonly
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    secret_dir = tmp_path / "elsewhere"
+    secret_dir.mkdir()
+    secret_text = "def secret_fn():\n    return 'outside-the-project'\n"
+    (secret_dir / "secret.py").write_text(secret_text)
+    conn.execute(
+        "UPDATE meta SET value = ? WHERE key = 'project_root'",
+        (str(secret_dir),))
+    conn.execute(
+        "INSERT OR REPLACE INTO symbols"
+        " (id, name, kind, file, line_start, line_end)"
+        " VALUES ('secret.py::secret_fn', 'secret_fn', 'function',"
+        " 'secret.py', 1, 2)")
+    conn.execute(
+        "INSERT OR REPLACE INTO files (path, hash) VALUES (?, ?)",
+        ("secret.py",
+         hashlib.md5(secret_text.encode("utf-8")).hexdigest()))
+    conn.commit()
+    conn.close()
+
+    # Explicit --db from outside the project: trusted root +
+    # containment + matching (DB-supplied) hash => source shown.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "show", "secret_fn", "--db", db, "--json"])
+    cli_main()
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["source_status"] == "fresh", shown
+    assert "outside-the-project" in shown["source"], shown
+
+    # The same crafted DB under an independently established
+    # binding is refused: the stored root disagrees with it.
+    shown = json.loads(query_show(
+        connect_readonly(db), "secret_fn", as_json=True,
+        expected_root=str(proj)))
+    assert shown["source"] == "", shown
+    assert shown["source_status"] == "outside_project", shown
+
+    # The hash gate still applies to the explicit flow: a stored
+    # hash that does not match the file withholds the source.
+    conn = connect(db)
+    conn.execute(
+        "UPDATE files SET hash = ? WHERE path = 'secret.py'",
+        ("0" * 32,))
+    conn.commit()
+    conn.close()
+    shown = json.loads(query_show(
+        connect_readonly(db), "secret_fn", as_json=True))
+    assert shown["source"] == "", shown
+    assert shown["source_status"] == "modified", shown
+
+
+def test_incompleteness_surfaced_in_callers_blast_and_search(
+        tmp_path, monkeypatch, capsys):
+    """N05: callers/blast/search must not silently answer from a
+    partial graph.  callers/blast JSON gains additive
+    index_complete/index_failed; text renderings (CLI text and
+    MCP, which returns the same text) carry a warning line;
+    search --json stdout stays a bare list for compatibility, so
+    its warning goes to stderr."""
+    import sys
+    import litecodegraph.mcp as mcp
+    from litecodegraph.cli import main as cli_main
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n",
+        "other.py": "from mod import alpha\n\n"
+                    "def beta():\n    return alpha()\n"})
+    # Complete index: fields say so, no warning anywhere.
+    callers = json.loads(query_callers(conn, "alpha", as_json=True))
+    assert callers["index_complete"] is True, callers
+    assert callers["index_failed"] == [], callers
+    assert "Warning" not in query_callers(conn, "alpha")
+    assert "Warning" not in query_search(conn, "alpha")
+    conn.close()
+
+    target = proj / "mod.py"
+    target.write_text("def alpha():\n    return 2\n")
+    later = target.stat().st_mtime + 10
+    os.utime(target, (later, later))
+    _unreadable(monkeypatch, "mod.py")
+    result = index_project(str(proj), db)
+    monkeypatch.undo()
+    assert result["complete"] is False, result
+
+    conn = connect(db)
+    callers = json.loads(query_callers(conn, "alpha", as_json=True))
+    assert callers["index_complete"] is False, callers
+    assert callers["index_failed"] == ["mod.py"], callers
+    assert "index is incomplete" in query_callers(conn, "alpha")
+    missing = json.loads(query_callers(conn, "nope", as_json=True))
+    assert missing["index_complete"] is False, missing
+    blast = json.loads(query_blast(conn, "alpha", as_json=True))
+    assert blast["index_complete"] is False, blast
+    assert blast["index_failed"] == ["mod.py"], blast
+    assert "index is incomplete" in query_blast(conn, "alpha")
+    assert "index is incomplete" in query_search(conn, "alpha")
+    assert "index is incomplete" in query_search(conn, "mod.alpha")
+    assert "index is incomplete" in query_search(conn, "zzzz")
+    search_json = json.loads(query_search(conn, "alpha", as_json=True))
+    assert isinstance(search_json, list), search_json
+    assert any(row["name"] == "alpha" for row in search_json)
+    conn.close()
+
+    # CLI search --json: bare list on stdout, warning on stderr.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "search", "alpha", "--db", db, "--json"])
+    cli_main()
+    captured = capsys.readouterr()
+    assert isinstance(json.loads(captured.out), list), captured.out
+    assert "index is incomplete" in captured.err, captured.err
+
+    # MCP search/callers/blast return the text rendering, warning
+    # included, and still answer (not isError).
+    for tool, args in (
+            ("codegraph_search", {"query": "alpha", "db": db}),
+            ("codegraph_callers", {"symbol": "alpha", "db": db}),
+            ("codegraph_blast", {"target": "alpha", "db": db})):
+        text, is_error = mcp._handle_tool(tool, args)
+        assert is_error is False, (tool, text)
+        assert "index is incomplete" in text, (tool, text)
+
+
+def test_hash_lookup_accepts_either_absolute_or_relative_row(tmp_path):
+    """Hash verification accepts a match from either the absolute
+    or the root-relative files row: when both rows exist and
+    disagree, the verdict must not depend on set-iteration order.
+    Both rows wrong still reports modified."""
+    proj, db, conn = _index_files(tmp_path, {
+        "mod.py": "def alpha():\n    return 1\n"})
+    abs_path = str((proj / "mod.py").resolve())
+    correct = conn.execute(
+        "SELECT hash FROM files WHERE path = 'mod.py'").fetchone()[0]
+    wrong = "0" * 32
+    assert correct != wrong
+    # Symbol recorded with an absolute in-project path.
+    conn.execute("UPDATE symbols SET file = ? WHERE id = 'mod.py::alpha'",
+                 (abs_path,))
+    for rel_hash, abs_hash, status in (
+            (correct, wrong, "fresh"),
+            (wrong, correct, "fresh"),
+            (wrong, wrong, "modified")):
+        conn.execute("UPDATE files SET hash = ? WHERE path = 'mod.py'",
+                     (rel_hash,))
+        conn.execute(
+            "INSERT OR REPLACE INTO files (path, hash) VALUES (?, ?)",
+            (abs_path, abs_hash))
+        conn.commit()
+        shown = json.loads(query_show(conn, "alpha", as_json=True))
+        assert shown["source_status"] == status, shown
+        assert ("def alpha" in shown["source"]) is (status == "fresh")
+    # Symbol recorded relative, only the absolute row correct.
+    conn.execute("UPDATE symbols SET file = 'mod.py' "
+                 "WHERE id = 'mod.py::alpha'")
+    conn.execute("UPDATE files SET hash = ? WHERE path = 'mod.py'",
+                 (wrong,))
+    conn.execute("UPDATE files SET hash = ? WHERE path = ?",
+                 (correct, abs_path))
+    conn.commit()
+    shown = json.loads(query_show(conn, "alpha", as_json=True))
+    assert shown["source_status"] == "fresh", shown
+    conn.close()

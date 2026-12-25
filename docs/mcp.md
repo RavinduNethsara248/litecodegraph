@@ -33,8 +33,12 @@ project, pass `db` explicitly on every query (the `db` path in
 the `codegraph_index` result), or launch the server from inside
 the project. An incomplete index (some files or `go.mod`
 unreadable) returns `isError: true` with `failed`/`complete` in
-the payload, and the incompleteness is persisted so
-`codegraph_stats` surfaces it later.
+the payload, and the incompleteness is persisted so later
+queries surface it: `codegraph_stats` reports it, and
+`codegraph_search`/`codegraph_callers`/`codegraph_blast`
+prepend a warning line when the index is incomplete (or its
+completeness is unknown, for a DB that predates tracking)
+instead of silently answering from a partial graph.
 
 A typical agent flow: `codegraph_index` once, then
 `codegraph_search` to find a symbol, `codegraph_callers` /
