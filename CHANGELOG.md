@@ -16,6 +16,27 @@ All notable changes to litecodegraph.
   it can be redone deliberately if wanted. No behavior change.
 
 ### Fixed
+- **Python/Rust remainder + blast** (Phase 3 PR C): Python wildcard
+  imports now resolve — `from mod import *` calls and class bases
+  edge to the names `mod` actually exports (its literal `__all__`,
+  or public top-level names without one, following package
+  `__init__` re-exports); names it does not export, a non-literal
+  `__all__`, and external targets are explicitly unresolved
+  (placeholder edges are resolved or dropped at index time, never
+  stored; `_WILDCARD_IMPORTS` is read by that pass, not write-only).
+  Class bases come from the AST superclass list, so
+  `class Repo(Generic[T], metaclass=Meta)` extends `Generic` only —
+  no fabricated `extends metaclass` / `extends Meta` / `extends T`.
+  Rust `use` trees are walked recursively, so
+  `use crate::helper::{square, cube as cb}` edges `square()` and
+  `cb()` to `helper.rs::square` / `helper.rs::cube`; the dead
+  unreachable `struct_item`/`use_declaration` branches are deleted,
+  wildcard `use` and external macros/crates are unresolved (no
+  phantom edge), and local/imported macro invocations edge to the
+  macro. Blast radius keeps a visited set (each caller reported
+  once, at its shortest hop; cycles no longer repeat nodes) and
+  chunks its `IN (...)` placeholders. README downgrades Python
+  from "Full" to "Partial" with the remaining limitations named.
 - **JS/TS + Go resolver honesty** (Phase 3 PR B): `.tsx` files are
   parsed with the TSX grammar (selected by extension), so JSX no
   longer eats symbols. `import {original as alias}` calls now edge

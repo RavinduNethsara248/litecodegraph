@@ -1029,3 +1029,189 @@ def test_go_external_imports_create_no_phantom_edges(tmp_path):
     assert ("main.go::main", "utils/utils.go::Compute") in edges, edges
     assert not any(t.startswith(("fmt::", "example.com/", "demo/utils::"))
                    for _, t in edges), edges
+
+
+# ── Python/Rust remainder + blast (Phase 3 PR C) ─────────────────────────────
+
+def _index_files(tmp_path, files):
+    proj = tmp_path / "proj"; proj.mkdir()
+    for name, text in files.items():
+        path = proj / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    db = str(tmp_path / "t.db")
+    index_project(str(proj), db, force=True)
+    return proj, db, connect(db)
+
+
+def test_python_wildcard_import_honors_all(tmp_path):
+    """from lib import * resolves names in __all__ (calls, method
+    calls, class bases) and nothing else: a public name excluded
+    from __all__, a private name, and a builtin get no edge, and no
+    __wildcard__ placeholder is ever stored."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": (
+            "__all__ = ['helper', 'Widget']\n"
+            "def helper():\n    return 1\n"
+            "def secret():\n    return 2\n"
+            "def _priv():\n    return 3\n"
+            "class Widget:\n"
+            "    def run(self):\n        return 4\n"
+            "class Hidden:\n    pass\n"),
+        "app.py": (
+            "from lib import *\n"
+            "def use():\n"
+            "    helper(); secret(); _priv(); print(1)\n"
+            "    return Widget().run()\n"
+            "class Mine(Widget):\n    pass\n"
+            "class Other(Hidden):\n    pass\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    extends = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='extends'")}
+    all_targets = [r[0] for r in conn.execute("SELECT to_id FROM edges")]
+    conn.close()
+    assert ("app.py::use", "lib.py::helper") in edges, edges
+    assert ("app.py::use", "lib.py::Widget.run") in edges, edges
+    assert ("app.py::Mine", "lib.py::Widget") in extends, extends
+    assert not any(t in ("lib.py::secret", "lib.py::_priv",
+                         "lib.py::Hidden") for t in all_targets), \
+        all_targets
+    assert not any(t.startswith("__wildcard__") for t in all_targets)
+
+
+def test_python_wildcard_import_public_exports_without_all(tmp_path):
+    """Without __all__, wildcard binds public top-level names only;
+    underscore names stay unbound.  A package wildcard follows the
+    __init__ re-export to the defining module."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": ("def helper():\n    return 1\n"
+                   "def _priv():\n    return 2\n"),
+        "pkg/__init__.py": "from .core import exported\n",
+        "pkg/core.py": "def exported():\n    return 3\n",
+        "app.py": ("from lib import *\n"
+                   "from pkg import *\n"
+                   "def use():\n    helper(); _priv(); exported()\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert ("app.py::use", "lib.py::helper") in edges, edges
+    assert ("app.py::use", "pkg/core.py::exported") in edges, edges
+    assert not any(t == "lib.py::_priv" for _, t in edges), edges
+
+
+def test_python_wildcard_dynamic_all_is_unresolved(tmp_path):
+    """A non-literal __all__ cannot be determined statically: the
+    call is explicitly unresolved, not guessed from public names."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": "__all__ = make_all()\ndef helper():\n    return 1\n",
+        "app.py": "from lib import *\ndef use():\n    helper()\n",
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not any(f == "app.py::use" for f, _ in edges), edges
+
+
+def test_python_class_bases_from_ast_superclasses(tmp_path):
+    """Bases come from the AST superclass list: Generic[T] contributes
+    Generic only (never T), metaclass=Meta contributes nothing (never
+    metaclass/Meta), and an attribute base resolves through its
+    module import."""
+    _, _, conn = _index_files(tmp_path, {
+        "mod.py": "class Base:\n    pass\n",
+        "app.py": (
+            "from typing import Generic, TypeVar\n"
+            "import mod\n"
+            "T = TypeVar('T')\n"
+            "class Meta(type):\n    pass\n"
+            "class Repo(Generic[T], mod.Base, metaclass=Meta):\n"
+            "    pass\n"
+            "class Plain(Generic[T]):\n    pass\n"
+            "class OnlyMeta(metaclass=Meta):\n    pass\n"),
+    })
+    extends = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='extends'")}
+    conn.close()
+    assert ("app.py::Repo", "typing.py::Generic") in extends, extends
+    assert ("app.py::Repo", "mod.py::Base") in extends, extends
+    assert ("app.py::Plain", "typing.py::Generic") in extends, extends
+    assert not any(t.rpartition("::")[2] in ("T", "Meta", "metaclass",
+                                             "type")
+                   for _, t in extends), extends
+    assert not any(f == "app.py::OnlyMeta" for f, _ in extends), extends
+
+
+def test_rust_nested_use_tree_produces_edges(tmp_path):
+    """use crate::helper::{square, cube as cb} edges square() to
+    helper.rs::square and cb() to the original helper.rs::cube;
+    external std imports and println! produce no phantom edge, while
+    a locally defined macro invocation does edge to the macro."""
+    _, _, conn = _index_files(tmp_path, {
+        "helper.rs": ("pub fn square(n: i32) -> i32 { n * n }\n"
+                      "pub fn cube(n: i32) -> i32 { n * n * n }\n"),
+        "main.rs": (
+            "use crate::helper::{square, cube as cb};\n"
+            "use std::collections::HashMap;\n"
+            "macro_rules! local_mac { () => {} }\n"
+            "fn main() {\n"
+            "    square(1); cb(2); println!(\"x\"); local_mac!();\n"
+            "    crate::helper::square(3);\n"
+            "    let _m = HashMap::new();\n"
+            "}\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert ("main.rs::main", "helper.rs::square") in edges, edges
+    assert ("main.rs::main", "helper.rs::cube") in edges, edges
+    assert ("main.rs::main", "main.rs::local_mac") in edges, edges
+    assert not any(t.startswith(("std", "helper.rs::cb"))
+                   or "println" in t or "HashMap" in t
+                   for _, t in edges), edges
+
+
+def test_rust_wildcard_use_is_unresolved(tmp_path):
+    """use helper::* binds names one file cannot enumerate: square()
+    through it gets no fabricated edge."""
+    _, _, conn = _index_files(tmp_path, {
+        "helper.rs": "pub fn square(n: i32) -> i32 { n * n }\n",
+        "main.rs": "use helper::*;\nfn main() { square(1); }\n",
+    })
+    edges, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not any(f == "main.rs::main" for f, _ in edges), edges
+
+
+def test_blast_cycle_reports_each_node_once(tmp_path):
+    """a<->b cycle (plus a self-call and a 2-hop caller): each node
+    appears at its shortest hop only, never repeated across hops."""
+    _, _, conn = _index_files(tmp_path, {
+        "m.py": ("def a():\n    a(); b()\n"
+                 "def b():\n    a()\n"
+                 "def c():\n    b()\n"),
+    })
+    blast = json.loads(query_blast(conn, "a", hops=5, as_json=True))
+    conn.close()
+    assert blast["hops"]["1"] == ["b"], blast
+    assert blast["hops"]["2"] == ["c"], blast
+    seen = [n for hop in blast["hops"].values() for n in hop]
+    assert len(seen) == len(set(seen)) and "a" not in seen, blast
+
+
+def test_blast_wide_fanin_chunks_placeholders(tmp_path):
+    """1200 direct callers: the IN list is chunked, so blast neither
+    hits SQLite's bound-variable cap nor drops callers."""
+    db = str(tmp_path / "t.db")
+    conn = connect(db)
+    conn.execute(
+        "INSERT INTO symbols VALUES "
+        "('m.py::target', 'target', 'function', 'm.py', 1, 1)")
+    conn.executemany(
+        "INSERT INTO symbols VALUES (?, ?, 'function', 'm.py', 1, 1)",
+        [(f"m.py::c{i}", f"c{i}") for i in range(1200)])
+    conn.executemany(
+        "INSERT INTO edges VALUES (?, 'm.py::target', 'calls')",
+        [(f"m.py::c{i}",) for i in range(1200)])
+    conn.commit()
+    blast = json.loads(query_blast(conn, "target", hops=1, as_json=True))
+    conn.close()
+    assert len(blast["hops"]["1"]) == 1200, blast["hops"].keys()

@@ -46,10 +46,10 @@ no probabilistic ranking.
 
 | Language | Status | Notes |
 |---|---|---|
-| Python | ✅ Full | functions, classes, methods, imports, attribute calls, class hierarchy |
+| Python | ◐ Partial | functions, classes, methods, imports (incl. aliases and `import *`, honoring a literal `__all__` or public exports), attribute calls, AST class bases (keyword arguments and subscript type arguments are not bases); dynamic dispatch and `from . import submodule` module-vs-symbol ambiguity are unresolved |
 | JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports (incl. aliases), TSX; bare/external imports are unresolved (no fabricated edge); no `require`, namespace-import, re-export, or heritage edges yet |
 | Go | ◐ Partial | functions, methods, imports (incl. aliases); cross-package calls within the module resolve to real symbols, external/unresolved imports produce no edge |
-| Rust | ◐ Partial | functions, structs, simple `use` imports, cross-module calls; nested `use` trees and macro invocations are not resolved yet |
+| Rust | ◐ Partial | functions, structs, traits/impls, `use` imports incl. nested/aliased trees (`use crate::helper::{square, cube as cb}`), cross-module calls, local/imported macro invocations; wildcard `use` and external crates/macros are unresolved, and module files follow the `<path>.rs` convention (`mod.rs` layout not resolved) |
 
 ## Install
 
@@ -105,7 +105,11 @@ receiver type cannot be determined (e.g. `obj.run()` where two classes define
 `ClassName.method()`, and `ClassName().method()` resolve to the named class,
 and an explicit container without the method gets no edge rather than a
 guessed one. Python `import mod` / `from mod import A as B` calls resolve to
-the original symbol (`mod.py::A.run`). Databases created before qualified IDs
+the original symbol (`mod.py::A.run`), and `from mod import *` calls resolve
+to the names `mod` actually exports (its literal `__all__`, or public
+top-level names when it has none) — names it does not export get no edge.
+Blast radius reports each caller once, at its shortest hop, so call cycles
+do not repeat nodes across hops. Databases created before qualified IDs
 are detected (no `id_version` marker) and force-reindexed once automatically
 on the next `index`/`watch` run.
 
