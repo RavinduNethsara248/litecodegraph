@@ -1,6 +1,34 @@
 # Changelog
 
-All notable changes to litecodegraph.
+All notable changes to litecodegraph. Format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## Unreleased
+
+## 0.5.1 — 2026-12-25
+
+### Fixed
+- **Example quickstart works again**: `examples/demo/quickstart.py` imported a
+  removed `init_db`, used a stale `index_project` signature, and hardcoded a
+  path from the author's machine. Rewritten self-contained against the current
+  API and run in CI so it cannot rot silently. `mcp_config.json` now uses the
+  standard `mcpServers` shape and points at `docs/mcp.md`.
+- **Author email corrected** in package metadata.
+- **MCP `codegraph_stats` description** said "per-language counts"; it returns
+  per-kind edge counts plus project root / indexed-at. Description fixed.
+- **CLI errors are errors, not tracebacks**: bad import-map, unwritable
+  `--out`, and database errors now print `error: ...` with a next step and
+  exit 1. No command prints help to stderr and exits 2.
+
+### Added
+- **`codegraph --version`**, help examples, and `--db`/`--json` help text on
+  subcommands where applicable.
+- **PyPI metadata**: classifiers, project URLs, and keywords — and this
+  release carries the new README (hero, demo, honest Partial table) to PyPI,
+  replacing the stale README on the 0.5.0 page.
+- **Repo hygiene**: Dependabot (pip + Actions, weekly, grouped), CI Python
+  matrix 3.9/3.11/3.13 behind the required `test` check, `.editorconfig`,
+  `.gitattributes`, release-notes categories, issue-template contact links.
 
 ## 0.5.0 — 2026-12-25
 
