@@ -4419,3 +4419,401 @@ def test_rust_mut_self_reassignment_invalidates_receiver(tmp_path):
             "lib.rs") in unresolved, unresolved
     assert ("lib.rs::Worker::closure_ok", "lib.rs::Worker::run",
             "calls", "lib.rs") in edges, edges
+
+
+def test_js_imported_class_static_instance_kind_checked(tmp_path):
+    """Static/instance kind is checked cross-file for imported
+    and namespace classes — named, aliased, default, .ts, and
+    export-const class expressions: instance-via-class and
+    static-via-instance are missing_symbol, never edges, while
+    the right-kind calls resolve."""
+    proj, db, conn = _index_files(tmp_path, {
+        "w.js": (
+            "export class Widget {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n}\n"
+            "export const Gadget = class {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n};\n"),
+        "d.js": (
+            "export default class DefaultW {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n}\n"),
+        "t.ts": (
+            "export class TsW {\n"
+            "  public send(): number { return 1; }\n"
+            "  public static stat(): number { return 2; }\n}\n"),
+        "app.js": (
+            "import {Widget, Gadget} from './w.js';\n"
+            "import {Widget as W} from './w.js';\n"
+            "import DefaultW from './d.js';\n"
+            "import {TsW} from './t.ts';\n"
+            "import * as utils from './w.js';\n"
+            "function f() {\n"
+            "  Widget.send(); Widget.stat();\n"
+            "  const x = new Widget(); x.send(); x.stat();\n"
+            "  new Widget().send(); new Widget().stat();\n"
+            "  W.send(); W.stat();\n"
+            "  const y = new W(); y.send(); y.stat();\n"
+            "  DefaultW.send(); DefaultW.stat();\n"
+            "  const z = new DefaultW(); z.send(); z.stat();\n"
+            "  TsW.send(); TsW.stat();\n"
+            "  const q = new TsW(); q.send(); q.stat();\n"
+            "  Gadget.send(); Gadget.stat();\n"
+            "  const g = new Gadget(); g.send(); g.stat();\n"
+            "  utils.Widget.send(); utils.Widget.stat();\n"
+            "  const u = new utils.Widget();\n"
+            "  u.send(); u.stat();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    # No member-kind placeholder is ever stored.
+    assert not any(t.startswith("__js_member__")
+                   for _f, t, _k, _o in edges), edges
+    assert not any(raw.startswith("__js_member__")
+                   for _f, raw, _k, _r, _o in unresolved), \
+        unresolved
+    conn.close()
+    # Wrong-kind members: missing_symbol with the raw spelling.
+    for raw in ("Widget.send", "x.stat", "new Widget().stat",
+                "W.send", "y.stat", "DefaultW.send", "z.stat",
+                "TsW.send", "q.stat", "Gadget.send", "g.stat",
+                "utils.Widget.send", "u.stat"):
+        assert ("app.js::f", raw, "calls", "missing_symbol",
+                "app.js") in unresolved, unresolved
+    # Right-kind controls resolve to the real members.
+    for target in ("w.js::Widget.send", "w.js::Widget.stat",
+                   "w.js::Gadget.send", "w.js::Gadget.stat",
+                   "d.js::DefaultW.send", "d.js::DefaultW.stat",
+                   "t.ts::TsW.send", "t.ts::TsW.stat"):
+        assert ("app.js::f", target, "calls", "app.js") \
+            in edges, edges
+    # A kind change in the target file re-resolves the
+    # unchanged caller incrementally: send becomes static and
+    # stat becomes instance, so the verdicts flip.
+    (proj / "w.js").write_text(
+        "export class Widget {\n"
+        "  static send() { return 1; }\n"
+        "  stat() { return 2; }\n}\n"
+        "export const Gadget = class {\n"
+        "  send() { return 1; }\n"
+        "  static stat() { return 2; }\n};\n")
+    index_project(str(proj), db)  # incremental, app.js untouched
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::f", "Widget.send", "calls",
+            "missing_symbol", "app.js") not in unresolved, \
+        unresolved
+    assert ("app.js::f", "x.stat", "calls", "missing_symbol",
+            "app.js") not in unresolved, unresolved
+    for raw in ("x.send", "Widget.stat", "utils.Widget.stat",
+                "u.send"):
+        assert ("app.js::f", raw, "calls", "missing_symbol",
+                "app.js") in unresolved, unresolved
+    assert ("app.js::f", "w.js::Widget.send", "calls",
+            "app.js") in edges, edges
+    assert ("app.js::f", "w.js::Widget.stat", "calls",
+            "app.js") in edges, edges
+
+
+def test_rust_generic_type_parameters_shadow_scoped_heads(
+        tmp_path):
+    """Generic type parameters shadow scoped-path heads in the
+    type namespace — fn/impl/trait generics, including a
+    parameter named like a module — so Worker::run() /
+    utils::compute() through the parameter is
+    unknown_receiver, never an edge to the shadowed
+    type/module.  Unshadowed, value-namespace, and
+    nested-item controls keep resolving."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.rs": (
+            "struct Worker;\n"
+            "impl Worker { fn run(&self) {} }\n"
+            "struct Other;\n"
+            "impl Other { fn run(&self) {} }\n"
+            "mod utils { pub fn compute() {} }\n"
+            "fn fn_generic<Worker>() { Worker::run(); }\n"
+            "fn fn_generic_mod<utils>() { utils::compute(); }\n"
+            "fn fn_generic_unknown<T>() { T::run(); }\n"
+            "fn fn_generic_bound<Worker: Clone>() {\n"
+            "    Worker::run();\n}\n"
+            "fn fn_generic_param<Worker>(x: Worker) {\n"
+            "    x.run();\n}\n"
+            "fn fn_generic_closure<Worker>() {\n"
+            "    let f = || Worker::run();\n}\n"
+            "fn fn_generic_nested<Worker>() {\n"
+            "    fn inner() { Worker::run(); }\n}\n"
+            "fn const_generic<const Worker: usize>() {\n"
+            "    Worker::run();\n}\n"
+            "fn value_name<run>() { Worker::run(); }\n"
+            "impl<Worker> Other {\n"
+            "    fn impl_generic(&self) { Worker::run(); }\n"
+            "    fn impl_generic_method<U>(&self) {\n"
+            "        U::run(); Worker::run();\n    }\n"
+            "    fn impl_generic_self(&self) {\n"
+            "        self.run(); Self::run();\n    }\n}\n"
+            "impl<Worker> Worker {\n"
+            "    fn generic_self(&self) {\n"
+            "        self.run(); Self::run(); Worker::run();\n"
+            "    }\n}\n"
+            "trait Tr<Worker> {\n"
+            "    fn trait_generic(&self) { Worker::run(); }\n"
+            "    fn trait_generic_method<U>(&self) {\n"
+            "        U::run();\n    }\n}\n"
+            "fn legit() { Worker::run(); utils::compute(); }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for frm, raw in (
+            ("lib.rs::fn_generic", "Worker::run"),
+            ("lib.rs::fn_generic_mod", "utils::compute"),
+            ("lib.rs::fn_generic_unknown", "T::run"),
+            ("lib.rs::fn_generic_bound", "Worker::run"),
+            ("lib.rs::fn_generic_param", "x.run"),
+            ("lib.rs::fn_generic_closure", "Worker::run"),
+            ("lib.rs::Other::impl_generic", "Worker::run"),
+            ("lib.rs::Other::impl_generic_method", "U::run"),
+            ("lib.rs::Other::impl_generic_method",
+             "Worker::run"),
+            ("lib.rs::Worker::generic_self", "self.run"),
+            ("lib.rs::Worker::generic_self", "Self::run"),
+            ("lib.rs::Worker::generic_self", "Worker::run"),
+            ("lib.rs::Tr::trait_generic", "Worker::run"),
+            ("lib.rs::Tr::trait_generic_method", "U::run")):
+        assert (frm, raw, "calls", "unknown_receiver",
+                "lib.rs") in unresolved, unresolved
+    for frm in ("lib.rs::fn_generic", "lib.rs::fn_generic_mod",
+                "lib.rs::fn_generic_unknown",
+                "lib.rs::fn_generic_bound",
+                "lib.rs::fn_generic_param",
+                "lib.rs::fn_generic_closure",
+                "lib.rs::Other::impl_generic",
+                "lib.rs::Other::impl_generic_method",
+                "lib.rs::Worker::generic_self",
+                "lib.rs::Tr::trait_generic",
+                "lib.rs::Tr::trait_generic_method"):
+        assert not any(f == frm for f, _t, _k, _o in edges), \
+            edges
+    # Controls: nested fn cannot use the outer generic (the
+    # outer Worker resolves), a const parameter is value
+    # namespace, a generic named like the method does not
+    # shadow the type, Self/self stay valid when only the
+    # method is generic, and unshadowed heads resolve.
+    for frm, target in (
+            ("lib.rs::fn_generic_nested::inner",
+             "lib.rs::Worker::run"),
+            ("lib.rs::const_generic", "lib.rs::Worker::run"),
+            ("lib.rs::value_name", "lib.rs::Worker::run"),
+            ("lib.rs::Other::impl_generic_self",
+             "lib.rs::Other::run"),
+            ("lib.rs::legit", "lib.rs::Worker::run"),
+            ("lib.rs::legit", "lib.rs::compute")):
+        assert (frm, target, "calls", "lib.rs") in edges, edges
+
+
+def test_js_module_level_tdz_immediate_use(tmp_path):
+    """Module-level TDZ: an immediate use before a class/const
+    declaration initializes (including in a static block or
+    static field referencing a later class, and a constructor
+    evidence claim before the class) does not resolve, while
+    deferred bodies and hoisted function declarations do."""
+    _, _, conn = _index_files(tmp_path, {
+        "app.js": (
+            "Widget.stat();\n"
+            "Widget();\n"
+            "new Widget().send();\n"
+            "const x = new Widget();\n"
+            "x.send();\n"
+            "y.send();\n"
+            "const y = new Widget();\n"
+            "later();\n"
+            "function deferred() {\n"
+            "  Widget.stat();\n"
+            "  const z = new Widget(); z.send();\n}\n"
+            "const arrow = () => Widget.stat();\n"
+            "hoisted();\n"
+            "function hoisted() { return 1; }\n"
+            "class Widget {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n"
+            "  static { Widget.stat(); }\n}\n"
+            "const a = new Widget(); a.send(); Widget.stat();\n"
+            "class A {\n"
+            "  static { Later.stat(); Widget.stat(); }\n"
+            "  static field = Later.stat();\n"
+            "  instanceField = Later.stat();\n"
+            "  method() { Later.stat(); }\n}\n"
+            "class Later { static stat() { return 3; } }\n"
+            "Later.stat();\n"
+            "const later = () => Widget.stat();\n"),
+        "const_class.js": (
+            "Gadget.stat();\n"
+            "const g = new Gadget();\n"
+            "g.send();\n"
+            "function deferred() { Gadget.stat(); }\n"
+            "const Gadget = class {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n};\n"
+            "Gadget.stat();\n"
+            "const h = new Gadget(); h.send();\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Immediate TDZ uses: recorded, no edge through the later
+    # binding.  Bare constructor/const calls are
+    # missing_symbol; member receivers are unknown_receiver.
+    for frm, raw, reason, owner in (
+            ("app.js::@module", "Widget.stat",
+             "unknown_receiver", "app.js"),
+            ("app.js::@module", "Widget", "missing_symbol",
+             "app.js"),
+            ("app.js::@module", "new Widget().send",
+             "unknown_receiver", "app.js"),
+            ("app.js::@module", "x.send", "unknown_receiver",
+             "app.js"),
+            ("app.js::@module", "y.send", "unknown_receiver",
+             "app.js"),
+            ("app.js::@module", "later", "missing_symbol",
+             "app.js"),
+            ("app.js::A", "Later.stat", "unknown_receiver",
+             "app.js"),
+            ("const_class.js::@module", "Gadget.stat",
+             "unknown_receiver", "const_class.js"),
+            ("const_class.js::@module", "g.send",
+             "unknown_receiver", "const_class.js")):
+        assert (frm, raw, "calls", reason, owner) \
+            in unresolved, unresolved
+    # Deferred and hoisted controls resolve, as do uses after
+    # the declaration and a class's own static block.
+    for frm, target, owner in (
+            ("app.js::deferred", "app.js::Widget.stat",
+             "app.js"),
+            ("app.js::deferred", "app.js::Widget.send",
+             "app.js"),
+            ("app.js::arrow", "app.js::Widget.stat", "app.js"),
+            ("app.js::@module", "app.js::hoisted", "app.js"),
+            ("app.js::Widget", "app.js::Widget.stat",
+             "app.js"),
+            ("app.js::@module", "app.js::Widget.send",
+             "app.js"),
+            ("app.js::@module", "app.js::Widget.stat",
+             "app.js"),
+            ("app.js::A", "app.js::Widget.stat", "app.js"),
+            ("app.js::A", "app.js::Later.stat", "app.js"),
+            ("app.js::A.method", "app.js::Later.stat",
+             "app.js"),
+            ("app.js::@module", "app.js::Later.stat",
+             "app.js"),
+            ("const_class.js::deferred",
+             "const_class.js::Gadget.stat", "const_class.js"),
+            ("const_class.js::@module",
+             "const_class.js::Gadget.stat", "const_class.js"),
+            ("const_class.js::@module",
+             "const_class.js::Gadget.send", "const_class.js")):
+        assert (frm, target, "calls", owner) in edges, edges
+
+
+def test_python_walrus_in_immediate_nested_headers(tmp_path):
+    """A walrus in an immediately-evaluated nested header —
+    def/lambda defaults, parameter/return annotations, class
+    bases, metaclass kwargs — rebinds the enclosing receiver
+    name and invalidates its evidence.  Walrus in a nested
+    body, a lazy generator element, a class body, or a method
+    default (class namespace) does not."""
+    _, _, conn = _index_files(tmp_path, {
+        "app.py": (
+            "class Client:\n"
+            "    def send(self):\n        return 1\n"
+            "class Other:\n"
+            "    def send(self):\n        return 2\n"
+            "def make():\n    return Other()\n"
+            "def def_default():\n"
+            "    x = Client()\n"
+            "    def g(a=(x := make())):\n        pass\n"
+            "    x.send()\n"
+            "def lambda_default():\n"
+            "    x = Client()\n"
+            "    g = lambda a=(x := make()): a\n"
+            "    x.send()\n"
+            "def param_annotation():\n"
+            "    x = Client()\n"
+            "    def g(a: (x := make())):\n        pass\n"
+            "    x.send()\n"
+            "def return_annotation():\n"
+            "    x = Client()\n"
+            "    def g() -> (x := make()):\n        pass\n"
+            "    x.send()\n"
+            "def class_base():\n"
+            "    x = Client()\n"
+            "    class C((x := Other)):\n        pass\n"
+            "    x.send()\n"
+            "def metaclass_kwarg():\n"
+            "    x = Client()\n"
+            "    class C(metaclass=(x := type)):\n"
+            "        pass\n"
+            "    x.send()\n"
+            "def nested_lambda_default():\n"
+            "    x = Client()\n"
+            "    def g(a=(lambda b=(x := make()): b)):\n"
+            "        pass\n"
+            "    x.send()\n"
+            "def comprehension_default():\n"
+            "    x = Client()\n"
+            "    def g(a=[(x := i) for i in (1,)]):\n"
+            "        pass\n"
+            "    x.send()\n"
+            "def legit():\n"
+            "    x = Client()\n"
+            "    def g(a=1):\n        pass\n"
+            "    x.send()\n"
+            "def body_walrus():\n"
+            "    x = Client()\n"
+            "    def g():\n"
+            "        y = (x := make())\n"
+            "    x.send()\n"
+            "def lambda_body_walrus():\n"
+            "    x = Client()\n"
+            "    def g(a=lambda: (x := make())):\n"
+            "        pass\n"
+            "    x.send()\n"
+            "def genexp_default():\n"
+            "    x = Client()\n"
+            "    def g(a=((x := i) for i in (1,))):\n"
+            "        pass\n"
+            "    x.send()\n"
+            "def class_body_walrus():\n"
+            "    x = Client()\n"
+            "    class C:\n"
+            "        y = (x := make())\n"
+            "    x.send()\n"
+            "def method_default_class_ns():\n"
+            "    x = Client()\n"
+            "    class C:\n"
+            "        def m(self, a=(x := make())):\n"
+            "            pass\n"
+            "    x.send()\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for frm in ("app.py::def_default", "app.py::lambda_default",
+                "app.py::param_annotation",
+                "app.py::return_annotation",
+                "app.py::class_base", "app.py::metaclass_kwarg",
+                "app.py::nested_lambda_default",
+                "app.py::comprehension_default"):
+        assert (frm, "x.send", "calls", "unknown_receiver",
+                "app.py") in unresolved, unresolved
+        assert (frm, "app.py::Client.send", "calls",
+                "app.py") not in edges, edges
+    for frm in ("app.py::legit", "app.py::body_walrus",
+                "app.py::lambda_body_walrus",
+                "app.py::genexp_default",
+                "app.py::class_body_walrus",
+                "app.py::method_default_class_ns"):
+        assert (frm, "app.py::Client.send", "calls",
+                "app.py") in edges, edges

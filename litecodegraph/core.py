@@ -658,6 +658,16 @@ _REEXPORTS: dict[str, dict[str, tuple]] = {}
 # never stored as edges.
 # Shape: {rel_path: [target_module_path, ...]}
 _WILDCARD_IMPORTS: dict[str, list[str]] = {}
+# Per-file JS/TS class member kinds, populated during extraction
+# and consulted by resolve_js_member_edges(): a call through an
+# imported/namespace class (`Widget.send()`, `x.stat()` where x
+# is a Widget) cannot be kind-checked from the importing file
+# alone, so extraction emits a `__js_member__::` placeholder
+# carrying the required kind and the resolution pass demotes a
+# wrong-kind member to unresolved missing_symbol — placeholders
+# are never stored as edges.
+# Shape: {rel_path: (static qualified names, instance qualified)}
+_JS_MEMBER_KINDS: dict[str, tuple] = {}
 
 # Optional import-prefix -> filesystem-root remap, loaded from a config file.
 # Shape: {prefix: root} e.g. {"myorg": "crates/myorg"}.  Set by index_project().
@@ -1541,6 +1551,67 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             names -= exempt
         return names
 
+    def header_walrus_names(node: Any) -> set:
+        """Walrus names bound when a def/lambda/class header runs.
+
+        Defaults, annotations (parameter and return), class
+        bases, and metaclass/other class keyword arguments are
+        evaluated in the enclosing scope at definition time, so
+        a walrus there rebinds the enclosing receiver name
+        (`def g(a=(x := make()))` invalidates `x = Client()`
+        evidence for a later `x.send()`), exactly like a plain
+        walrus statement.  A nested lambda's defaults are
+        evaluated when the lambda is created (also immediate),
+        but its body is not; a generator expression's element
+        is lazy (only its outermost iterable evaluates now),
+        while list/set/dict comprehensions evaluate fully and
+        their walrus binds the enclosing scope (PEP 572).
+        """
+        names: set = set()
+
+        def scan(n: Any) -> None:
+            if n.type == "named_expression":
+                name_node = n.child_by_field_name("name")
+                if name_node is not None:
+                    names.add(node_text(src, name_node))
+                value = n.child_by_field_name("value")
+                if value is not None:
+                    scan(value)
+                return
+            if n.type == "lambda":
+                params = next((c for c in n.children if c.type ==
+                               "lambda_parameters"), None)
+                if params is not None:
+                    scan(params)
+                return
+            if n.type == "generator_expression":
+                clause = next((c for c in n.children if c.type ==
+                               "for_in_clause"), None)
+                if clause is not None:
+                    right = clause.child_by_field_name("right")
+                    if right is not None:
+                        scan(right)
+                return
+            if n.type in ("function_definition",
+                          "class_definition"):
+                for child in n.children:
+                    if child.type != "block":
+                        scan(child)
+                return
+            for child in n.children:
+                scan(child)
+
+        if node.type == "lambda":
+            params = next((c for c in node.children if c.type ==
+                           "lambda_parameters"), None)
+            if params is not None:
+                scan(params)
+        else:
+            for child in node.children:
+                if child.type != "block":
+                    scan(child)
+        return names
+
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
                    deferred: bool = False,
@@ -1572,6 +1643,12 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         # they do not see the new scope's parameters or receiver.
         outer_types = dict(local_types)
         outer_bound = set(local_bound)
+        # The enclosing scope's own dicts: header walrus
+        # bindings (see header_walrus_names) rebind there, not
+        # in the snapshot copy header children are visited
+        # with, so they are merged back after traversal.
+        enclosing_types_ref = local_types
+        enclosing_bound_ref = local_bound
         if node.type in ("function_definition", "lambda"):
             # Straightforward local assignment to a known
             # constructor is receiver evidence (x = Client();
@@ -2023,6 +2100,19 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 # Walrus bindings merge out of a comprehension;
                 # its targets do not.
                 local_bound |= scoped_bound - scoped_declared
+        if node.type in ("function_definition", "lambda",
+                         "class_definition"):
+            # Immediately-evaluated header walrus (defaults,
+            # annotations, bases, metaclass kwargs) rebinds in
+            # the enclosing scope: invalidate its receiver
+            # evidence there.  Header children were visited
+            # with a snapshot copy, so without this merge the
+            # invalidation was discarded and a later x.send()
+            # kept the stale known-receiver edge.
+            for nm in header_walrus_names(node):
+                enclosing_types_ref.pop(nm, None)
+                if scoped:
+                    enclosing_bound_ref.add(nm)
         # Rebinding forms that take effect after their RHS:
         # assignment (incl. tuple/list/starred unpacking),
         # augmented assignment, walrus, del.
@@ -2357,6 +2447,21 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     child_hint)
 
     collect(tree.root_node)
+    _JS_MEMBER_KINDS[rel_path] = (set(static_members),
+                                  set(instance_members))
+
+    def member_candidate(target_file: str, qualified: str,
+                         required: str, raw: str) -> str:
+        # Cross-file member call: the static/instance kind of
+        # the target member lives in the target file, so emit a
+        # placeholder for resolve_js_member_edges() instead of a
+        # plain candidate ID that existence validation would
+        # promote to an edge even for a wrong-kind member
+        # (`Widget.send()` naming an instance method).
+        return "__js_member__::" + json.dumps(
+            {"target": f"{target_file}::{qualified}",
+             "kind": required, "raw": raw},
+            separators=(",", ":"))
 
     def resolve_bare(callee: str, container: tuple = ()) -> Optional[str]:
         """Bare callee -> qualified ID, or None when ambiguous.
@@ -2414,6 +2519,43 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 names.extend(pattern_names(c))
             return names
         return []
+
+    # Module-level lexical bindings (let/const/class/enum, incl.
+    # exported forms) are in the temporal dead zone until their
+    # declaration finishes evaluating: an immediate module-level
+    # use before that point (`Widget.stat(); class Widget {...}`,
+    # `const x = new Widget()` before the class, a static block
+    # or static field referencing a later class) throws at
+    # runtime and must not resolve through the later binding.
+    # Function declarations hoist initialized and imports are
+    # initialized before module evaluation, so neither is TDZ;
+    # `var` hoists as undefined (evidence is already sequential).
+    # Deferred references (function/method/arrow bodies, instance
+    # field initializers) see the final binding and still resolve.
+    # Shape: name -> byte offset where the binding initializes.
+    module_tdz: dict[str, int] = {}
+    for stmt in tree.root_node.children:
+        decl = stmt
+        if decl.type == "export_statement":
+            decl = next((c for c in decl.children if c.type in (
+                "lexical_declaration", "class_declaration",
+                "abstract_class_declaration", "enum_declaration")),
+                None)
+            if decl is None:
+                continue
+        if decl.type == "lexical_declaration":
+            for d in decl.children:
+                if d.type == "variable_declarator":
+                    for nm in pattern_names(
+                            d.child_by_field_name("name")):
+                        module_tdz.setdefault(nm, d.end_byte)
+        elif decl.type in ("class_declaration",
+                           "abstract_class_declaration",
+                           "enum_declaration"):
+            name_node = decl.child_by_field_name("name")
+            if name_node is not None:
+                module_tdz.setdefault(
+                    node_text(src, name_node), decl.end_byte)
 
     def declared_names(stmts: list) -> set:
         # Block-scoped names declared directly in a statement
@@ -2590,7 +2732,8 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                    ancestors: tuple = (),
                    this_binding: Optional[tuple] = None,
                    class_info: Optional[dict] = None,
-                   inner_names: Optional[dict] = None) -> None:
+                   inner_names: Optional[dict] = None,
+                   deferred: bool = False) -> None:
         nonlocal src
         if local_types is None:
             local_types = {}
@@ -2598,6 +2741,20 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             local_bound = set()
         if inner_names is None:
             inner_names = {}
+
+        def in_tdz(name: str, pos: int) -> bool:
+            # Immediate use of a module-level lexical binding
+            # before its declaration initializes (see
+            # module_tdz).  A class's inner name is exempt: it
+            # is initialized before static blocks/fields run,
+            # so `class Widget { static { Widget.stat(); } }`
+            # is legitimate even though the outer binding's
+            # declaration has not finished.  Heritage and
+            # computed names do not get the inner name, so they
+            # stay TDZ-checked.
+            return (not deferred and name in module_tdz
+                    and pos < module_tdz[name]
+                    and name not in inner_names)
         # Enclosing `this` for parts evaluated there (class
         # heritage, computed property names).
         outer_this = this_binding
@@ -2746,7 +2903,14 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             callee_id = None
             if func_node and func_node.type == "identifier":
                 callee = node_text(src, func_node)
-                if callee in inner_names:
+                if in_tdz(callee, node.start_byte):
+                    # Immediate call of a class/const binding
+                    # before its declaration: TDZ, recorded
+                    # missing_symbol like a not-yet-bound name,
+                    # never an edge to the later definition.
+                    callee_id = _unresolved_target(
+                        callee, "missing_symbol")
+                elif callee in inner_names:
                     # Class-expression inner name (or class
                     # declaration name inside its body): the
                     # constructor of that class generation,
@@ -2795,6 +2959,37 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         # module level: unknown receiver.
                         callee_id = _unresolved_target(
                             f"this.{callee}", "unknown_receiver")
+                elif callee and obj_node is not None \
+                        and obj_node.type in ("identifier",
+                                              "member_expression") \
+                        and in_tdz(obj.split(".")[0],
+                                   node.start_byte):
+                    # Immediate member call through a binding
+                    # still in its TDZ (`Widget.stat()` before
+                    # `class Widget`, `x.send()` before
+                    # `const x = new Widget()`, a static block
+                    # referencing a later class): the receiver
+                    # is not established, recorded
+                    # unknown_receiver, never an edge.
+                    callee_id = _unresolved_target(
+                        f"{obj}.{callee}", "unknown_receiver")
+                elif callee and obj_node is not None \
+                        and obj_node.type == "new_expression" \
+                        and in_tdz(
+                            node_text(
+                                src,
+                                obj_node.child_by_field_name(
+                                    "constructor") or obj_node
+                            ).split(".")[0],
+                            node.start_byte):
+                    # new Widget().send() before the class
+                    # declaration initializes: TDZ.
+                    ctor = obj_node.child_by_field_name(
+                        "constructor")
+                    ctor_name = node_text(src, ctor) if ctor else ""
+                    callee_id = _unresolved_target(
+                        f"new {ctor_name}().{callee}",
+                        "unknown_receiver")
                 elif callee and obj in local_types:
                     # const x = new A(); x.run() — known receiver.
                     ctor_name = local_types[obj]
@@ -2817,14 +3012,17 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                                 "missing_symbol")
                     elif ctor_head in namespace_imports:
                         rest = ctor_name.split(".")[1:]
-                        callee_id = (
-                            f"{namespace_imports[ctor_head]}::"
-                            + ".".join(rest + [callee]))
+                        callee_id = member_candidate(
+                            namespace_imports[ctor_head],
+                            ".".join(rest + [callee]), "instance",
+                            f"{obj}.{callee}")
                     elif f"{ctor_name}.{callee}" in instance_members:
                         callee_id = f"{rel_path}::{ctor_name}.{callee}"
                     elif ctor_name in imported_names:
                         target_file, original = imported_names[ctor_name]
-                        callee_id = f"{target_file}::{original}.{callee}"
+                        callee_id = member_candidate(
+                            target_file, f"{original}.{callee}",
+                            "instance", f"{obj}.{callee}")
                     elif ctor_head in external_names:
                         callee_id = _unresolved_target(
                             f"{obj}.{callee}", "external")
@@ -2871,9 +3069,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     elif ctor_head in namespace_imports and \
                             ctor_head not in local_bound:
                         rest = ctor_name.split(".")[1:]
-                        callee_id = (
-                            f"{namespace_imports[ctor_head]}::"
-                            + ".".join(rest + [callee]))
+                        callee_id = member_candidate(
+                            namespace_imports[ctor_head],
+                            ".".join(rest + [callee]), "instance",
+                            f"new {ctor_name}().{callee}")
                     elif ctor_name.split(".")[0] in local_bound:
                         # Constructor head is locally bound
                         # (parameter/declaration shadowing the
@@ -2891,7 +3090,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         callee_id = f"{rel_path}::{ctor_name}.{callee}"
                     elif ctor_name in imported_names:
                         target_file, original = imported_names[ctor_name]
-                        callee_id = f"{target_file}::{original}.{callee}"
+                        callee_id = member_candidate(
+                            target_file, f"{original}.{callee}",
+                            "instance",
+                            f"new {ctor_name}().{callee}")
                     elif ctor_name.split(".")[0] in external_names:
                         callee_id = _unresolved_target(
                             f"new {ctor_name}().{callee}",
@@ -2956,21 +3158,35 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 elif callee and obj.split(".")[0] in \
                         namespace_imports:
                     # Namespace import object: utils.compute()
-                    # and utils.Client.send() resolve into the
+                    # and utils.Client.stat() resolve into the
                     # imported file; the namespace name shadows
-                    # any same-named local container.
+                    # any same-named local container.  With a
+                    # class segment (utils.Widget.send()) the
+                    # member must be static, kind-checked in
+                    # the target file like a named import.
                     head = obj.split(".")[0]
                     rest = obj.split(".")[1:]
-                    callee_id = (
-                        f"{namespace_imports[head]}::"
-                        + ".".join(rest + [callee]))
+                    if rest:
+                        callee_id = member_candidate(
+                            namespace_imports[head],
+                            ".".join(rest + [callee]), "static",
+                            f"{obj}.{callee}")
+                    else:
+                        callee_id = (
+                            f"{namespace_imports[head]}::{callee}")
                 elif callee and f"{obj}.{callee}" in static_members:
                     # ClassName.method() names a static member
                     # of the container explicitly.
                     callee_id = f"{rel_path}::{obj}.{callee}"
                 elif callee and obj in imported_names:
+                    # Imported class name: Widget.stat() names
+                    # a static member; Widget.send() naming an
+                    # instance method is missing_symbol, checked
+                    # against the target file's member kinds.
                     target_file, original = imported_names[obj]
-                    callee_id = f"{target_file}::{original}.{callee}"
+                    callee_id = member_candidate(
+                        target_file, f"{original}.{callee}",
+                        "static", f"{obj}.{callee}")
                 elif callee and obj.split(".")[0] in external_names:
                     # External object (e.g. React.createElement):
                     # recorded unresolved, never a phantom edge.
@@ -3047,13 +3263,65 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 return outer_this, None, inner_names
             return this_binding, None, inner_names
 
+        def child_deferred(child):
+            # Deferred = evaluates after module evaluation, so
+            # module-level TDZ no longer applies: callable
+            # bodies/defaults and method bodies, and instance
+            # field initializers (construction time).  Static
+            # blocks/fields, heritage, computed names, and
+            # decorators evaluate with the class definition and
+            # inherit the enclosing immediacy.  A directly
+            # invoked function/arrow (IIFE) in an immediate
+            # context executes now, not later.
+            if node.type in ("function_declaration",
+                             "function_expression",
+                             "arrow_function",
+                             "generator_function_declaration",
+                             "generator_function"):
+                if deferred or node.type in (
+                        "generator_function_declaration",
+                        "generator_function"):
+                    return True
+                parent = ancestors[-1] if ancestors else None
+                callee_node = node
+                if parent is not None and parent.type == \
+                        "parenthesized_expression" \
+                        and len(ancestors) >= 2:
+                    callee_node = parent
+                    parent = ancestors[-2]
+                if parent is not None and parent.type in (
+                        "call_expression", "new_expression"):
+                    func = parent.child_by_field_name(
+                        "function" if parent.type ==
+                        "call_expression" else "constructor")
+                    if func is not None and \
+                            func.id == callee_node.id:
+                        return False
+                return True
+            if node.type == "method_definition":
+                if child.type in ("computed_property_name",
+                                  "decorator"):
+                    return deferred
+                return True
+            if node.type in ("field_definition",
+                             "public_field_definition"):
+                if child.type in ("computed_property_name",
+                                  "decorator"):
+                    return deferred
+                if any(c.type == "static"
+                       for c in node.children):
+                    return deferred
+                return True
+            return deferred
+
         if scoped_declared is None:
             for child in node.children:
                 c_this, c_info, c_names = child_state(child)
                 find_calls(child, container, enclosing,
                            local_types, local_bound,
                            ancestors + (node,),
-                           c_this, c_info, c_names)
+                           c_this, c_info, c_names,
+                           child_deferred(child))
         else:
             # Block-scoped declarations shadow for the whole
             # scope: function declarations hoist and
@@ -3074,7 +3342,8 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 find_calls(child, container, enclosing,
                            inner, inner_bound,
                            ancestors + (node,),
-                           c_this, c_info, c_names)
+                           c_this, c_info, c_names,
+                           child_deferred(child))
             _merge_scoped_types(local_types, inner,
                                 scoped_declared)
             _merge_scoped_bound(local_bound, inner_bound,
@@ -3093,15 +3362,33 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     if ctor is not None:
                         ctor_name = node_text(src, ctor)
                 if ctor_name and ctor_name.split(".")[0] \
-                        not in local_bound:
+                        not in local_bound and not in_tdz(
+                            ctor_name.split(".")[0],
+                            node.start_byte):
                     local_types[var] = ctor_name
                 else:
                     # Any other (re)binding — plain, augmented,
                     # or a bare declaration — invalidates it,
                     # as does `new Client()` where Client is
-                    # locally bound and does not name the class.
+                    # locally bound and does not name the
+                    # class, or is still in its module-level
+                    # TDZ (`const x = new Widget()` before
+                    # `class Widget` establishes no evidence,
+                    # so a later `x.send()` stays unknown).
                     local_types.pop(var, None)
-                local_bound.add(var)
+                if node.type == "variable_declarator" and \
+                        val_node is not None and \
+                        val_node.type == "class" and \
+                        container == (var,):
+                    # A top-level class-expression binding is
+                    # the class container itself once the
+                    # declarator finishes (`const Gadget =
+                    # class {...}; Gadget.stat()`), like a
+                    # class declaration: not a shadowing local
+                    # binding.  Reassignment re-binds it below.
+                    local_bound.discard(var)
+                else:
+                    local_bound.add(var)
                 inner_names.pop(var, None)
             elif name_node is not None:
                 # Destructuring declaration/assignment rebinds
@@ -4244,7 +4531,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     def resolve_scoped(segments: list, callee: str,
                        self_type: Optional[str] = None,
                        self_trait: Optional[str] = None,
-                       trait_item: Optional[str] = None) -> list:
+                       trait_item: Optional[str] = None,
+                       self_generic: bool = False) -> list:
         """path::callee -> candidate IDs ([] when unresolved).
 
         Self::/Type:: resolve against local definitions; an imported
@@ -4274,6 +4562,11 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             return [_unresolved_target(
                 "::".join(segments + [callee]), "external")]
         path = "::".join(segments)
+        if path == "Self" and self_generic:
+            # impl<Worker> Worker: Self is the generic
+            # parameter, not the outer struct.
+            return [_unresolved_target(
+                f"Self::{callee}", "unknown_receiver")]
         if path == "Self":
             # Trait-aware Self::: inherent + own-trait candidates
             # only; another trait's method is never guessed.
@@ -4847,6 +5140,16 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             return [_unresolved_target(raw, "ambiguous_symbol")]
         seen = seen | {id(binding)}
         kind = binding[0]
+        if kind == "generic":
+            # A generic type parameter shadows any outer
+            # type/module of the same name in the type
+            # namespace (`fn f<Worker>() { Worker::run() }`,
+            # `fn g<utils>() { utils::compute() }`): the
+            # receiver type is the parameter, whose methods
+            # are not established here, so unknown_receiver —
+            # never an edge to the shadowed type/module and
+            # never a guessed module file for `T::run()`.
+            return [_unresolved_target(raw, "unknown_receiver")]
         if kind == "local_type":
             if len(segments) > 1:
                 return [_unresolved_target(
@@ -4954,6 +5257,24 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             return candidates
         return None
 
+    def generic_param_names(node: Any) -> list:
+        # Type parameter names declared by an item: lifetimes
+        # and const parameters bind in other namespaces (a
+        # `const Worker: usize` parameter does not shadow the
+        # type `Worker`, like a const item), so only
+        # type_parameter names shadow scoped-path heads.
+        names = []
+        for child in node.children:
+            if child.type != "type_parameters":
+                continue
+            for param in child.children:
+                if param.type == "type_parameter":
+                    for sub in param.children:
+                        if sub.type == "type_identifier":
+                            names.append(node_text(src, sub))
+                            break
+        return names
+
     def find_calls(node: Any, enclosing: Optional[str] = None,
                    container: Optional[str] = None,
                    self_type: Optional[str] = None,
@@ -4983,6 +5304,47 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             value_use_bindings = {}
         if self_state is None:
             self_state = {"valid": False, "explicit": False}
+        if node.type in ("function_item",
+                         "function_signature_item", "impl_item",
+                         "trait_item", "struct_item", "enum_item",
+                         "union_item", "type_item",
+                         "associated_type", "const_item",
+                         "static_item", "mod_item",
+                         "macro_definition"):
+            # Generic type parameters shadow scoped-path heads
+            # in the type namespace for the item's scope:
+            # fn/impl/trait generics (and struct/enum/alias
+            # generics in const-generic defaults/discriminants)
+            # bind as ("generic", origin).  They do not cross
+            # into a nested item — a nested fn/const/impl/trait
+            # cannot use an enclosing function's or impl's
+            # parameters — except that a direct impl/trait
+            # member (method, associated const/type) keeps the
+            # impl/trait parameters.  Closures and blocks are
+            # not items and inherit them.
+            direct_member = len(ancestors) >= 2 and \
+                ancestors[-1].type == "declaration_list" and \
+                ancestors[-2].type in ("impl_item", "trait_item")
+            if direct_member and node.type in (
+                    "function_item", "function_signature_item",
+                    "const_item", "type_item",
+                    "associated_type"):
+                type_bindings = {
+                    k: v for k, v in type_bindings.items()
+                    if v[0] != "generic" or v[1] in (
+                        "impl", "trait")}
+            else:
+                type_bindings = {
+                    k: v for k, v in type_bindings.items()
+                    if v[0] != "generic"}
+            origin = {"impl_item": "impl",
+                      "trait_item": "trait"}.get(
+                          node.type, "fn" if node.type in (
+                              "function_item",
+                              "function_signature_item")
+                          else "item")
+            for nm in generic_param_names(node):
+                type_bindings[nm] = ("generic", origin)
         if node.type in ("function_item", "const_item",
                          "static_item", "type_item",
                          "struct_item", "enum_item",
@@ -5039,9 +5401,17 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             c.type == "self"
                             for c in sub.children):
                         has_self = True
+            # `impl<Worker> Worker`: Self is the generic
+            # parameter, not the outer Worker struct, so
+            # self.run()/Self::run() establish nothing.
+            self_generic = bool(
+                direct_method and self_type and
+                type_bindings.get(self_type) ==
+                ("generic", "impl"))
             self_state = {
                 "valid": bool(direct_method and has_self),
-                "explicit": bool(direct_method)}
+                "explicit": bool(direct_method),
+                "generic": self_generic}
             params = node.child_by_field_name("parameters")
             if params is not None:
                 for sub in params.children:
@@ -5059,6 +5429,12 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                 for cc in type_node.children:
                                     if cc.type == "type_identifier":
                                         known = node_text(src, cc)
+                        if known and type_bindings.get(
+                                known, (None,))[0] == "generic":
+                            # `fn f<Worker>(x: Worker)`: x's
+                            # type is the parameter, not the
+                            # outer Worker struct.
+                            known = None
                         if known:
                             local_types[var] = known
                         else:
@@ -5210,7 +5586,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         callee_ids = [_unresolved_target(
                             f"{obj}.{callee}", "unknown_receiver")]
                 elif callee and obj == "self" and \
-                        self_state["valid"] and (
+                        self_state["valid"] and not \
+                        self_state.get("generic") and (
                             self_type or trait_item):
                     callee_ids = self_candidates(
                         callee, f"self.{callee}",
@@ -5285,7 +5662,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     else:
                         callee_ids = resolve_scoped(
                             segments, callee,
-                            self_type, self_trait, trait_item)
+                            self_type, self_trait, trait_item,
+                            bool(self_state.get("generic")))
         elif node.type == "macro_invocation":
             # name!(...) / path::name!(...): candidate edges to the
             # macro when it is defined locally, imported, or in a
@@ -5334,7 +5712,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     else:
                         callee_ids = resolve_scoped(
                             segments, callee,
-                            self_type, self_trait, trait_item)
+                            self_type, self_trait, trait_item,
+                            bool(self_state.get("generic")))
         if callee_ids:
             caller_id = f"{rel_path}::{enclosing}" if enclosing \
                 else f"{rel_path}::{MODULE_SENTINEL}"
@@ -6266,6 +6645,91 @@ def resolve_rust_edges(edges: list, symbols_set: set,
         kept.append((frm, to, kind) + rest)
     return kept, dropped
 
+def resolve_js_member_edges(edges: list, symbols_set: set,
+                            project_dir: str) -> tuple:
+    """Resolve `__js_member__::` placeholder edges by member kind.
+
+    extract_js_ts emits a placeholder for a member call through
+    an imported or namespace class, carrying the candidate
+    target ID, the required kind (static for `Widget.stat()` /
+    `utils.Widget.stat()`, instance for `x.send()` /
+    `new Widget().send()`), and the raw spelling.  The target
+    file's static/instance member sets are read from disk (like
+    Python wildcard exports, so an unchanged target on an
+    incremental run is still kind-checked against its current
+    contents): a member that exists only in the other kind is
+    demoted to unresolved missing_symbol with the raw spelling
+    (never the candidate ID, which stored-edge promotion would
+    turn back into an edge), and every other candidate passes
+    through for ordinary existence validation — an absent
+    member/module keeps its missing_symbol/missing_module
+    classification there.  Returns (edges, demoted).
+    """
+    cache: dict[str, tuple] = {}
+
+    def member_kinds(target_file: str) -> tuple:
+        if target_file in cache:
+            return cache[target_file]
+        kinds: tuple = (set(), set())
+        full = os.path.join(project_dir,
+                            target_file.replace("/", os.sep))
+        if _within_root(Path(project_dir).expanduser().resolve(),
+                        Path(full)) and os.path.isfile(full):
+            try:
+                with open(full, encoding="utf-8",
+                          errors="replace") as fh:
+                    code = fh.read()
+            except OSError:
+                code = None
+            if code is not None:
+                lang = detect_language(target_file) or \
+                    "javascript"
+                extract_js_ts(code, target_file, lang)
+                kinds = _JS_MEMBER_KINDS.get(
+                    target_file, (set(), set()))
+        cache[target_file] = kinds
+        return kinds
+
+    out: list = []
+    demoted = 0
+    for edge in edges:
+        frm, to, kind = edge[0], edge[1], edge[2]
+        if not to.startswith("__js_member__::"):
+            out.append(edge)
+            continue
+        try:
+            spec = json.loads(to[len("__js_member__::"):])
+        except ValueError:
+            spec = {}
+        target = spec.get("target") if isinstance(
+            spec, dict) else None
+        if not isinstance(target, str):
+            out.append((frm, _unresolved_target(
+                str(to), "missing_symbol"), kind)
+                + tuple(edge[3:]))
+            demoted += 1
+            continue
+        required = spec.get("kind")
+        raw = spec.get("raw") or target
+        target_file, _, qualified = target.partition("::")
+        if target in symbols_set and required in (
+                "static", "instance"):
+            static, instance = member_kinds(target_file)
+            required_set = static if required == "static" \
+                else instance
+            other_set = instance if required == "static" \
+                else static
+            if qualified not in required_set and \
+                    qualified in other_set:
+                out.append((frm, _unresolved_target(
+                    raw, "missing_symbol"), kind)
+                    + tuple(edge[3:]))
+                demoted += 1
+                continue
+        out.append((frm, target, kind) + tuple(edge[3:]))
+    return out, demoted
+
+
 def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
     """Files whose change can change this file's stored edges.
 
@@ -6410,6 +6874,23 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
         _symbols, edges = extract_js_ts(code, rel_path, lang)
         for _frm, to, _kind in edges:
             if to.startswith(UNRESOLVED_PREFIX):
+                continue
+            if to.startswith("__js_member__::"):
+                # Member-kind resolution reads the target file,
+                # so a kind change there re-resolves this file
+                # even for an import_map (non-relative) import
+                # the specifier scan below cannot see.
+                try:
+                    spec = json.loads(
+                        to[len("__js_member__::"):])
+                except ValueError:
+                    spec = {}
+                target = spec.get("target") if isinstance(
+                    spec, dict) else None
+                if isinstance(target, str):
+                    target_file = target.partition("::")[0]
+                    if target_file != rel_posix:
+                        deps.add(target_file)
                 continue
             target_file = to.partition("::")[0]
             if target_file != rel_posix:
@@ -6814,6 +7295,11 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # existing candidates dedupe to the prioritised one).
     all_edges, rust_edges_dropped = resolve_rust_edges(
         all_edges, symbols_set, project_dir)
+    # JS cross-file member placeholders -> candidate IDs, with
+    # wrong-kind members (instance via class, static via
+    # instance) demoted to unresolved missing_symbol.
+    all_edges, js_members_demoted = resolve_js_member_edges(
+        all_edges, symbols_set, project_dir)
 
     # Batch inserts.  Upserts, never INSERT OR REPLACE: REPLACE
     # deletes the conflicting parent row first, which with FK
@@ -6905,6 +7391,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         "wildcard_edges_resolved": wildcard_edges_resolved,
         "go_edges_resolved": go_edges_resolved,
         "rust_edges_dropped": rust_edges_dropped,
+        "js_members_demoted": js_members_demoted,
         "invalidated": len(invalidated),
         "failed": failed_sorted,
         "complete": not failed_sorted,

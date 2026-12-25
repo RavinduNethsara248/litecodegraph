@@ -69,7 +69,12 @@ unknown-receiver calls. Known-receiver evidence
 `x`: plain and augmented reassignment, parameters in all
 forms, `for`/comprehension targets, unpacking, walrus,
 `with`/`except` targets, `del`, imports, `match` captures,
-nested `def`/`class` names, and `type x = ...` aliases
+nested `def`/`class` names, a walrus in an
+immediately-evaluated nested header (`def`/`lambda`
+defaults, parameter/return annotations, class bases, and
+metaclass keyword arguments rebind in the enclosing scope;
+a walrus in a nested body or class body does not), and
+`type x = ...` aliases
 (including generic aliases and a module-level alias shadowing
 an earlier class). A name bound anywhere in a function is
 local throughout it, and a closure's inherited evidence is
@@ -89,7 +94,7 @@ symbol), TSX (`.tsx` files are parsed with the TSX grammar).
 edges are invented for them, though an `import_map` prefix remap
 can still resolve them. A relative namespace import
 (`import * as utils from "./utils.js"`) resolves
-`utils.compute()` and `utils.Widget.send()` into that file, and
+`utils.compute()` and `utils.Widget.stat()` into that file, and
 the namespace name shadows a same-named local container; a
 shadowing local binding of that name is `unknown_receiver`.
 There are no `require`, re-export, or heritage edges yet. A renamed default import
@@ -105,9 +110,14 @@ members are distinct: a static method's `this` is the class
 (static members only), an instance method's `this` is the
 instance (instance members only), `Class.method()` names a
 static member, and `new Class().method()` an instance member —
-a wrong-kind member is `missing_symbol`. A class expression's
-inner name shadows an outer same-named class inside the class
-body and resolves to that generation's static members. The
+a wrong-kind member is `missing_symbol`, including cross-file
+through an imported or namespace class (named, aliased,
+default, `.ts`, or `export const Widget = class {...}`):
+`Widget.send()` naming an instance method and `x.stat()`
+naming a static one are `missing_symbol`, never edges. A
+class expression's inner name shadows an outer same-named
+class inside the class body and resolves to that
+generation's static members. The
 `const x = new A()` evidence is invalidated by any rebinding of
 `x`: plain, augmented, and update (`x++`) reassignment,
 defaulted/destructured/rest/TS parameters, destructuring
@@ -118,9 +128,17 @@ hoists, `let`/`const`/`class` bindings are in TDZ before
 their declaration point, and `var` declarations hoist to the
 enclosing function — so a call before the declaration point
 does not see outer evidence, and a function/class name used
-as a receiver is `unknown_receiver`. A closure's inherited
-evidence is likewise invalidated if the name is rebound
-(assignment-form or `var`) after the closure is created.
+as a receiver is `unknown_receiver`. Module-level
+`let`/`const`/`class` bindings are likewise in TDZ until
+their declaration initializes: an immediate module-level use
+before it (`Widget.stat(); class Widget {...}`,
+`const x = new Widget()` before the class, a static block
+or static field referencing a later class) does not resolve
+through the later binding, while deferred function/method/
+arrow bodies and hoisted function declarations still do. A
+closure's inherited evidence is likewise invalidated if the
+name is rebound (assignment-form or `var`) after the
+closure is created.
 
 ## Go — ◐ Partial
 
@@ -183,7 +201,12 @@ struct/enum/union/trait/type alias/`mod`/`use` shadows an outer
 type/module of the same name (`type W = Other; W::run()`
 resolves through the alias), while a `let`, parameter, `fn`,
 `const`, or `static` of that name (value namespace) does not
-shadow it. A glob `use` could bind an otherwise unknown scoped
+shadow it. A generic type parameter also shadows it:
+`fn f<Worker>() { Worker::run() }`, impl/trait generics, and
+a parameter named like a module (`fn g<utils>() {
+utils::compute() }`) are `unknown_receiver`, never edges to
+the shadowed type/module (a const parameter is value
+namespace and does not shadow). A glob `use` could bind an otherwise unknown scoped
 head, so that reference is `ambiguous_symbol` (explicit
 local/imported heads take precedence over the glob). The
 `let w = Worker` evidence is invalidated by

@@ -110,6 +110,25 @@ All notable changes to litecodegraph. Format follows
   (value namespace) does not shadow the type — and `mut self`
   reassignment invalidates `self` receiver evidence (`Self::`
   unaffected).
+- **Receiver and scoped-head shadowing, round 4**: JS
+  static/instance kind is now checked cross-file for imported
+  and namespace classes (named, aliased, default, `.ts`, and
+  `export const Widget = class {...}`) — instance-via-class
+  (`Widget.send()`, `utils.Widget.send()`) and
+  static-via-instance (`x.stat()`) are `missing_symbol`, never
+  edges, and a kind change in the target file re-resolves
+  unchanged callers incrementally. Module-level JS
+  `let`/`const`/`class` bindings are TDZ-tracked: an immediate
+  use before the declaration initializes (including static
+  blocks/fields referencing a later class and
+  `const x = new Widget()` before the class) does not
+  resolve, while deferred bodies and hoisted function
+  declarations still do. Rust generic type parameters shadow
+  scoped-path heads (fn/impl/trait generics, including a
+  parameter named like a module) as `unknown_receiver`. A
+  Python walrus in an immediately-evaluated nested header
+  (`def`/`lambda` defaults, annotations, class bases,
+  metaclass kwargs) invalidates enclosing receiver evidence.
 - **Incremental == force differential test**: a multi-language
   fixture is edited/deleted/renamed/recreated step by step and
   the incremental `symbols`/`edges`/`unresolved_edges`/`files`
