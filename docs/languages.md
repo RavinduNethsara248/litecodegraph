@@ -77,3 +77,5 @@ crate-root namesake, lib/main by crate membership).
 
 See [how-it-works.md](how-it-works.md#qualified-symbol-ids) for how
 bare, qualified, and full-ID lookups behave, including ambiguity.
+
+> Indexed extensions: `.py`, `.js`, `.ts`, `.tsx`, `.go`, `.rs`. Other extensions (`.jsx`, `.mjs`, `.cjs`, …) are currently skipped.
