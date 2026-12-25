@@ -1,3 +1,5 @@
+mod helper;
+
 use helper::square;
 
 fn main() {

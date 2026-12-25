@@ -5,13 +5,48 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+### Fixed
+- **Hero quickstart works as written**: the README example indexed
+  `~/my-project` and then queried from the caller's cwd, where DB
+  binding (correctly) refuses to guess — so the first-run commands
+  failed. The example now `cd`s into the project and indexes `.`
+  before querying, and a test exercises that exact sequence
+  (index → blast → show → search from inside the project) in CI.
+  Source-install instructions also gained the missing
+  `cd litecodegraph`.
+- **README honesty pass** (external audit): "no fabricated edges" is
+  softened to the conservative-resolution intent plus the known
+  exceptions (renamed JS default imports, missing-module imports,
+  unique-name receiver heuristic); one-pass indexing, force-index
+  equivalence, diff completeness, and embedding determinism claims
+  are qualified; SpannerCG's local Docker (Spanner Omni) option is
+  credited — the differentiator is no Docker/service, not "local";
+  the completed PyPI-metadata roadmap item is removed.
+- **Vacuous tests made real**: callers/blast/search/stats/show tests
+  asserted `or`-fallbacks that passed on failure output; they now
+  assert exact identities in parsed JSON. The watch test actually
+  changes a file mid-poll and requires exactly one reindex with the
+  old symbol gone. The wide fan-in test runs two hops so the
+  1,200-wide frontier really exercises IN-list chunking. GraphML
+  output is parsed as XML and node/edge counts and endpoints are
+  checked against the DB. The Rust demo fixture is now valid Rust
+  (`mod helper;` + `pub fn`), and the incremental Rust test asserts
+  the edge existed before the rename it checks for.
+- **Quickstart actually run in CI**: `examples/demo/quickstart.py`
+  is executed by the test suite, so the claim corrected below is
+  true from this release on.
+
 ## 0.5.1 — 2026-12-25
 
 ### Fixed
 - **Example quickstart works again**: `examples/demo/quickstart.py` imported a
   removed `init_db`, used a stale `index_project` signature, and hardcoded a
   path from the author's machine. Rewritten self-contained against the current
-  API and run in CI so it cannot rot silently. `mcp_config.json` now uses the
+  API. (Correction: this entry originally claimed the quickstart was
+  "run in CI so it cannot rot silently" — it was not; the CI step
+  containing it was blocked by a workflow-permission limit and the
+  changelog was not updated. It is run by the test suite from the
+  next release; see Unreleased.) `mcp_config.json` now uses the
   standard `mcpServers` shape and points at `docs/mcp.md`.
 - **Author email corrected** in package metadata.
 - **MCP `codegraph_stats` description** said "per-language counts"; it returns
