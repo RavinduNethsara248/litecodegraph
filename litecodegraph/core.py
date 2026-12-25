@@ -483,7 +483,11 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
 
 def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], list[Edge]]:
-    ext = ".ts" if lang == "typescript" else ".js"
+    # Grammar by file extension: .tsx needs the TSX grammar or JSX
+    # silently eats symbols; lang alone cannot distinguish .ts/.tsx.
+    ext = Path(rel_path).suffix.lower()
+    if ext not in (".js", ".ts", ".tsx"):
+        ext = ".ts" if lang == "typescript" else ".js"
     parser = get_parser(ext)
     if not parser:
         return [], []
@@ -492,7 +496,13 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
-    imported_names: dict[str, str] = {}
+    # local name -> (target file, original exported name).  The two
+    # differ for `import {original as alias}`: calls through the alias
+    # must target the original symbol, not a phantom `file::alias`.
+    imported_names: dict[str, tuple[str, str]] = {}
+    # Names imported from bare/external specifiers: unresolved, and
+    # never turned into fabricated `package.js::Name` edges.
+    external_names: set[str] = set()
     # bare name -> [qualified names], e.g. "run" -> ["A.run", "B.run"].
     # IDs are file::Container.name so same-named methods stay distinct.
     defined: dict[str, list[str]] = {}
@@ -539,6 +549,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             if src_node:
                 import_src = node_text(src, src_node).strip("\"'")
                 file_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+                target_file: Optional[str] = None
                 if import_src.startswith("."):
                     parts = ((file_dir + "/" + import_src) if file_dir else import_src).split("/")
                     resolved = []
@@ -550,31 +561,54 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             resolved.append(p)
                     target_file = "/".join(resolved)
                 else:
-                    # Bare specifier (react, lodash, @org/pkg): treat as external
-                    # unless import_map explicitly remaps it. Don't create phantom
-                    # src/{pkg}.ts files for third-party modules.
-                    target_file = import_src
-                if not any(target_file.endswith(e) for e in (".js", ".ts", ".tsx")):
-                    target_file += ext
+                    # Bare specifier (react, lodash, @org/pkg): external
+                    # unless import_map explicitly remaps the prefix
+                    # (e.g. {"@": "src"} for "@/utils").  External names
+                    # stay unresolved — no phantom `react.js::React`
+                    # edge is fabricated for a third-party module.
+                    for prefix, mapped in sorted(
+                            _IMPORT_MAP.items(), key=lambda kv: -len(kv[0])):
+                        if import_src == prefix:
+                            target_file = mapped.rstrip("/")
+                            break
+                        if import_src.startswith(prefix + "/"):
+                            target_file = (mapped.rstrip("/") + "/"
+                                           + import_src[len(prefix) + 1:])
+                            break
+                if target_file is not None and not any(
+                        target_file.endswith(e) for e in (".js", ".ts", ".tsx")):
+                    # Extensionless relative import: assume the
+                    # importing file's extension (a .tsx importing
+                    # "./util" most likely means util.tsx/.ts; .js
+                    # importers keep the old .js assumption).
+                    target_file += ext if ext != ".tsx" else ".ts"
+
+                def record(local: str, original: str) -> None:
+                    local_names.add(local)
+                    if target_file is None:
+                        external_names.add(local)
+                    else:
+                        imported_names[local] = (target_file, original)
 
                 def find_names(n: Any) -> None:
                     if n.type == "named_imports":
                         for sub in n.children:
                             if sub.type == "import_specifier":
-                                for subsub in sub.children:
-                                    if subsub.type == "identifier":
-                                        name = node_text(src, subsub)
-                                        local_names.add(name)
-                                        imported_names[name] = target_file
-                                        break
+                                idents = [node_text(src, c) for c in sub.children
+                                          if c.type == "identifier"]
+                                if idents:
+                                    # {original} or {original as alias}
+                                    record(idents[-1], idents[0])
                     elif n.type == "import_clause":
                         for sub in n.children:
                             find_names(sub)
                         for sub in n.children:
                             if sub.type == "identifier":
+                                # Default import: the exported symbol's
+                                # own name is unknown, keep the local
+                                # name as before.
                                 name = node_text(src, sub)
-                                local_names.add(name)
-                                imported_names[name] = target_file
+                                record(name, name)
                 for child in node.children:
                     find_names(child)
         for child in node.children:
@@ -591,7 +625,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         fabricated edge.
         """
         if callee in imported_names:
-            return f"{imported_names[callee]}::{callee}"
+            target_file, original = imported_names[callee]
+            return f"{target_file}::{original}"
+        if callee in external_names:
+            return None
         candidates = defined.get(callee, [])
         if len(candidates) == 1:
             return f"{rel_path}::{candidates[0]}"
@@ -646,7 +683,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     if f"{ctor_name}.{callee}" in defined.get(callee, []):
                         callee_id = f"{rel_path}::{ctor_name}.{callee}"
                     elif ctor_name in imported_names:
-                        callee_id = f"{imported_names[ctor_name]}::{ctor_name}.{callee}"
+                        target_file, original = imported_names[ctor_name]
+                        callee_id = f"{target_file}::{original}.{callee}"
+                    elif ctor_name in external_names:
+                        pass  # external constructor: unresolved, no edge
                     elif ctor_name.split(".")[0] in defined:
                         pass  # explicit local container lacks the method
                     else:
@@ -655,7 +695,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     # ClassName.method() names the container explicitly.
                     callee_id = f"{rel_path}::{obj}.{callee}"
                 elif callee and obj in imported_names:
-                    callee_id = f"{imported_names[obj]}::{obj}.{callee}"
+                    target_file, original = imported_names[obj]
+                    callee_id = f"{target_file}::{original}.{callee}"
+                elif callee and obj in external_names:
+                    pass  # external object (e.g. React.createElement)
                 elif callee and obj.split(".")[0] in defined:
                     pass  # explicit local container lacks the method
                 elif callee and callee in local_names:
@@ -747,8 +790,11 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         if alias == "_":
                             continue
                         local_names.add(alias)
-                        # Point the alias at the full import path so cross-package
-                        # call edges carry a meaningful target identifier.
+                        # Placeholder target `import/path::Fn`: the
+                        # index-level Go package index rewrites it to
+                        # the real symbol ID, or drops the edge when
+                        # the package is external/unresolved.  The
+                        # placeholder itself is never stored.
                         imported_names[alias] = import_path
                     elif c.type in ("import_spec_list", "import_declaration"):
                         _import_specs(c)
@@ -1071,6 +1117,74 @@ def resolve_reexport_edges(symbols_set: set, edges: list) -> int:
     return redirected
 
 
+def resolve_go_edges(edges: list, symbols_set: set,
+                     project_dir: str) -> tuple[list, int]:
+    """Resolve Go cross-package placeholder edges to real symbol IDs.
+
+    extract_go emits `import/path::Fn` because one file cannot know
+    which file defines Fn.  Here the package index maps
+    (package directory, name) -> symbol IDs from every indexed Go
+    file.  With a go.mod, an import under the module path maps to
+    that directory exactly and anything else is external.  Without
+    one, the longest directory suffix of the import path is used.
+    External, ambiguous, or missing targets drop the edge entirely:
+    unresolved is honest, a phantom `demo/utils::Compute` ID that no
+    symbol has is not.  Returns (kept_edges, resolved_count).
+    """
+    module = None
+    try:
+        with open(os.path.join(project_dir, "go.mod"),
+                  errors="replace") as f:
+            for line in f:
+                m = re.match(r"module\s+(\S+)", line.strip())
+                if m:
+                    module = m.group(1)
+                    break
+    except OSError:
+        pass
+    # (dir, top-level name) -> [symbol IDs]; methods (Type::name)
+    # are not cross-package call targets.
+    package_index: dict[tuple[str, str], list[str]] = {}
+    for sym_id in symbols_set:
+        file, sep, qualified = sym_id.partition("::")
+        if not sep or not file.endswith(".go") or "::" in qualified:
+            continue
+        pkg_dir = posixpath.dirname(file.replace("\\", "/")) or "."
+        package_index.setdefault((pkg_dir, qualified), []).append(sym_id)
+    kept: list = []
+    resolved = 0
+    for frm, to, kind in edges:
+        to_file, sep, fn = to.partition("::")
+        if kind != "calls" or not sep or to_file.endswith(".go") \
+                or "::" in fn or not frm.partition("::")[0].endswith(".go"):
+            kept.append((frm, to, kind))
+            continue
+        import_path = to_file
+        pkg_dir: Optional[str] = None
+        if module is not None:
+            if import_path == module:
+                pkg_dir = "."
+            elif import_path.startswith(module + "/"):
+                pkg_dir = import_path[len(module) + 1:]
+            # else: external (stdlib/third-party) -> drop below
+        else:
+            dirs = {d for d, _ in package_index}
+            matches = [d for d in dirs
+                       if d != "." and (import_path == d
+                                        or import_path.endswith("/" + d))]
+            if matches:
+                longest = max(len(d) for d in matches)
+                best = [d for d in matches if len(d) == longest]
+                if len(best) == 1:
+                    pkg_dir = best[0]
+        candidates = package_index.get((pkg_dir, fn), []) if pkg_dir else []
+        if len(candidates) == 1:
+            kept.append((frm, candidates[0], kind))
+            resolved += 1
+        # else unresolved/external/ambiguous: no fabricated edge
+    return kept, resolved
+
+
 def index_project(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
     # Validate before opening (let alone pruning) any DB: a typo'd
     # project path walks zero files, and without this check the
@@ -1202,9 +1316,16 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         all_edges.extend(edges)
         all_files.append((rel, lang, st.st_mtime, st.st_size, file_hash))
 
-    # Resolve re-export chains for targets that don't resolve directly
+    # Resolve re-export chains for targets that don't resolve directly.
+    # The symbol set includes unchanged files still in the DB (after
+    # the purge above, only their rows remain), so incremental runs
+    # resolve against the whole project, not just re-parsed files.
     symbols_set = {s[0] for s in all_symbols}
+    symbols_set.update(r[0] for r in cur.execute("SELECT id FROM symbols"))
     reexports_followed = resolve_reexport_edges(symbols_set, all_edges)
+    # Go cross-package placeholders -> real IDs or dropped (never stored).
+    all_edges, go_edges_resolved = resolve_go_edges(
+        all_edges, symbols_set, project_dir)
 
     # Batch inserts
     cur.executemany(
@@ -1239,6 +1360,7 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
         "symbols": len(all_symbols),
         "edges": len(all_edges),
         "reexports_followed": reexports_followed,
+        "go_edges_resolved": go_edges_resolved,
         "elapsed_s": round(elapsed, 2),
         "db": db_path,
         "project_root": project_dir,

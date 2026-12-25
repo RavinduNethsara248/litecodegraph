@@ -16,6 +16,20 @@ All notable changes to litecodegraph.
   it can be redone deliberately if wanted. No behavior change.
 
 ### Fixed
+- **JS/TS + Go resolver honesty** (Phase 3 PR B): `.tsx` files are
+  parsed with the TSX grammar (selected by extension), so JSX no
+  longer eats symbols. `import {original as alias}` calls now edge
+  to the original exported symbol instead of a phantom alias target,
+  and bare/external imports (`react`, `@org/pkg`) are unresolved —
+  no fabricated `react.js::React` edges (an `import_map` prefix
+  remap still resolves). Go cross-package calls resolve through a
+  package index (`go.mod` module path → package directory → real
+  symbol ID, e.g. `utils/utils.go::Compute`); external, ambiguous,
+  or missing packages produce no edge instead of a phantom
+  `demo/utils::Compute`. The Go test fixture is now a valid module
+  layout (`go.mod`, `package utils` in `utils/`). README language
+  table downgraded from "Full" to "Partial" for JS/TS, Go, and Rust
+  with the actual limitations named.
 - **Index/query safety pack** (Phase 3 PR A): indexing a nonexistent
   (or non-directory) project path now errors before opening any DB,
   instead of pruning every row of an existing index and rebinding it
