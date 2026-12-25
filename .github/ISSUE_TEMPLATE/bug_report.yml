@@ -1,0 +1,50 @@
+name: Bug report
+description: Something indexes, resolves, or queries incorrectly
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For indexing/resolution bugs, a minimal
+        set of source files that reproduces the problem is the single
+        most useful thing you can include.
+  - type: input
+    id: version
+    attributes:
+      label: litecodegraph version
+      description: Output of `pip show litecodegraph`
+      placeholder: "0.5.0"
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version and OS
+      placeholder: "Python 3.12, macOS 15 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: |
+        The exact command(s) you ran, and the smallest project
+        (file names + contents) that triggers the bug.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What edge/symbol/output did you expect, and why?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead? Paste the full output or error.
+    validations:
+      required: true

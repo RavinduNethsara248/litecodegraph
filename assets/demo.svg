@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="420" viewBox="0 0 920 420" role="img" aria-label="litecodegraph terminal demo">
+<title>litecodegraph demo — real output, v0.5.0 indexing its own repo</title>
+<style>.l{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:15px;opacity:0;animation:show 16s infinite}@keyframes show{0%{opacity:0}4%{opacity:1}92%{opacity:1}100%{opacity:0}}</style>
+<rect width="920" height="420" rx="12" fill="#0d1117"/>
+<circle cx="28" cy="26" r="7" fill="#ff5f57"/><circle cx="52" cy="26" r="7" fill="#febc2e"/><circle cx="76" cy="26" r="7" fill="#28c840"/>
+<text x="460" y="31" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="13">Real output · litecodegraph 0.5.0 · indexing its own repo</text>
+<text class="l" style="animation-delay:0.0s" x="32" y="78" fill="#e6edf3">$ codegraph index ./litecodegraph --db ./demo.db</text>
+<text class="l" style="animation-delay:1.1s" x="32" y="108" fill="#7ee787">Indexed 28 files | 135 symbols | 364 edges | 0.13s → ./demo.db</text>
+<text class="l" style="animation-delay:3.3s" x="32" y="168" fill="#e6edf3">$ codegraph blast index_project --hops 2 --db ./demo.db</text>
+<text class="l" style="animation-delay:4.4s" x="32" y="198" fill="#79c0ff">Blast radius for: litecodegraph/core.py::index_project</text>
+<text class="l" style="animation-delay:5.5s" x="32" y="228" fill="#c9d1d9">  1-hop (11)</text>
+<text class="l" style="animation-delay:6.6s" x="32" y="258" fill="#c9d1d9">  2-hop (4)</text>
+<text class="l" style="animation-delay:8.8s" x="32" y="318" fill="#e6edf3">$ codegraph search blast --db ./demo.db</text>
+<text class="l" style="animation-delay:9.9s" x="32" y="348" fill="#c9d1d9">  function  query_blast        litecodegraph/core.py</text>
+<text class="l" style="animation-delay:11.0s" x="32" y="378" fill="#c9d1d9">  function  test_query_blast   litecodegraph/tests/test_indexer.py</text>
+</svg>
