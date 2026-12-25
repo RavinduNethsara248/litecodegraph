@@ -93,7 +93,17 @@ CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_id);
 CREATE INDEX IF NOT EXISTS idx_sym_name   ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_sym_file   ON symbols(file);
 CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(name, file, kind);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
+
+# Symbol-ID scheme version.  1 = file::name (methods merged across
+# classes); 2 = file::Container.name.  A populated DB without this
+# marker predates qualification and is force-reindexed once on the
+# next index/watch run so old and new IDs never mix incrementally.
+ID_VERSION = "2"
 
 def default_db_path(project_dir: str) -> str:
     return os.path.expanduser(f"~/.codegraph/{Path(project_dir).resolve().name}.db")
@@ -117,8 +127,9 @@ Symbol = tuple[str, str, str, str, int, int]
 Edge   = tuple[str, str, str]
 
 # Per-file re-export table, populated during extraction and consulted by the
-# re-export resolution pass.  Shape: {rel_path: {local_name: source_module_path}}
-_REEXPORTS: dict[str, dict[str, str]] = {}
+# re-export resolution pass.
+# Shape: {rel_path: {local_name: (source_module_path, original_name)}}
+_REEXPORTS: dict[str, dict[str, tuple]] = {}
 _WILDCARD_IMPORTS: dict[str, list[str]] = {}
 
 # Optional import-prefix -> filesystem-root remap, loaded from a config file.
@@ -196,7 +207,13 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
-    imported_names: dict[str, str] = {}
+    # Symbol imports: local name -> (target file, original name), so
+    # `from mod import A as B` resolves B/B.run/B().run to mod's A.
+    imported_symbols: dict[str, tuple] = {}
+    # Module imports: dotted chain -> target file, so `import mod` /
+    # `import pkg.mod as m` resolve mod.run/mod.A.run into that file
+    # without embedding the module name in the qualified symbol name.
+    imported_modules: dict[str, str] = {}
     class_parents: dict[str, list[str]] = {}  # qualified class -> [parent names]
     # bare name -> [qualified names defined in this file], e.g.
     # "run" -> ["A.run", "B.run"].  IDs are file::Container.name so
@@ -257,8 +274,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     if child.type == "dotted_name":
                         nm = node_text(src, child)
                         local_names.add(nm)
-                        imported_names[nm] = target_file
-                        reexports[nm] = target_file
+                        imported_symbols[nm] = (target_file, nm)
+                        reexports[nm] = (target_file, nm)
 
                     elif child.type == "aliased_import":
                         orig_n = child.child_by_field_name("name")
@@ -267,19 +284,31 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             orig = node_text(src, orig_n)
                             alias = node_text(src, alias_n)
                             local_names.add(alias)
-                            imported_names[alias] = target_file
-                            reexports[alias] = target_file
+                            imported_symbols[alias] = (target_file, orig)
+                            reexports[alias] = (target_file, orig)
 
                     elif child.type == "wildcard_import":
                         wildcard_imports_list.append(target_file)
         elif node.type == "import_statement":
             for child in node.children:
                 if child.type in ("dotted_name", "identifier"):
-                    full_mod = node_text(src, child)
-                    mod = full_mod.split(".")[0]
-                    local_names.add(mod)
-                    # Bind the top-level package name to its __init__ path
-                    imported_names[mod] = dotted_to_file(full_mod)
+                    # import pkg.mod binds pkg; record every chain prefix
+                    # so pkg.mod.run() resolves into pkg/mod.py while
+                    # pkg.run() resolves into pkg.py (best effort).
+                    parts = node_text(src, child).split(".")
+                    local_names.add(parts[0])
+                    for i in range(1, len(parts) + 1):
+                        chain = ".".join(parts[:i])
+                        imported_modules[chain] = dotted_to_file(chain)
+                elif child.type == "aliased_import":
+                    # import pkg.mod as m binds m to pkg/mod.py
+                    name_n = child.child_by_field_name("name")
+                    alias_n = child.child_by_field_name("alias")
+                    if name_n and alias_n:
+                        alias = node_text(src, alias_n)
+                        local_names.add(alias)
+                        imported_modules[alias] = dotted_to_file(
+                            node_text(src, name_n))
         for child in node.children:
             collect(child, child_container)
 
@@ -295,8 +324,9 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         container, no edge is fabricated (returns None) rather than
         guessing which class was meant.
         """
-        if callee in imported_names:
-            return f"{imported_names[callee]}::{callee}"
+        if callee in imported_symbols:
+            target_file, original = imported_symbols[callee]
+            return f"{target_file}::{original}"
         candidates = defined.get(callee, [])
         if len(candidates) == 1:
             return f"{rel_path}::{candidates[0]}"
@@ -305,6 +335,36 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             if own in candidates:
                 return f"{rel_path}::{own}"
         return None
+
+    def resolve_explicit_chain(chain: str, callee: str) -> tuple:
+        """Resolve `chain.callee()` where chain names the container.
+
+        Returns (handled, callee_id).  handled=True with callee_id=None
+        means the container was explicit but has no such method locally:
+        no edge, and no fallback to a unique unrelated definition.
+        handled=False means the receiver is unknown and the caller may
+        apply the unambiguous-name fallback.
+        """
+        segments = chain.split(".")
+        # Module imports: longest chain prefix wins; the remainder is
+        # the qualified container inside that file (mod.A.run ->
+        # mod.py::A.run, mod.run -> mod.py::run).
+        for i in range(len(segments), 0, -1):
+            prefix = ".".join(segments[:i])
+            if prefix in imported_modules:
+                qualified = ".".join(segments[i:] + [callee])
+                return True, f"{imported_modules[prefix]}::{qualified}"
+        # Symbol imports: alias maps back to the original name
+        # (from mod import A as B; B.run -> mod.py::A.run).
+        if segments[0] in imported_symbols:
+            target_file, original = imported_symbols[segments[0]]
+            qualified = ".".join([original] + segments[1:] + [callee])
+            return True, f"{target_file}::{qualified}"
+        if f"{chain}.{callee}" in defined.get(callee, []):
+            return True, f"{rel_path}::{chain}.{callee}"
+        if segments[0] in defined:
+            return True, None
+        return False, None
 
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
@@ -335,33 +395,28 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     qualified = f"{enclosing_class}.{callee}"
                     if qualified in defined.get(callee, []):
                         callee_id = f"{rel_path}::{qualified}"
-                    else:
-                        # Possibly inherited: only a unique definition resolves.
-                        callee_id = resolve_bare(callee, ())
-                elif callee and (obj.split(".")[0] in defined
-                                 or obj.split(".")[0] in imported_names):
-                    # ClassName.method() / Outer.Inner.method(): the object
-                    # chain names the container explicitly.
-                    if f"{obj}.{callee}" in defined.get(callee, []):
-                        callee_id = f"{rel_path}::{obj}.{callee}"
-                    elif obj.split(".")[0] in imported_names:
-                        callee_id = f"{imported_names[obj.split('.')[0]]}::{obj}.{callee}"
-                    else:
-                        callee_id = resolve_bare(callee, ())
+                    # Explicit container without the method (possibly
+                    # inherited): no edge rather than guessing an
+                    # unrelated unique definition.
                 elif callee and obj_node is not None and obj_node.type == "call":
-                    # ClassName().method(): constructor names the container.
+                    # ClassName().method() / mod.A().method() /
+                    # B().method(): constructor chain names the container.
                     ctor = obj_node.child_by_field_name("function")
-                    ctor_name = node_text(src, ctor) if ctor else ""
-                    if f"{ctor_name}.{callee}" in defined.get(callee, []):
-                        callee_id = f"{rel_path}::{ctor_name}.{callee}"
-                    elif ctor_name in imported_names:
-                        callee_id = f"{imported_names[ctor_name]}::{ctor_name}.{callee}"
+                    if ctor and ctor.type in ("identifier", "attribute"):
+                        handled, callee_id = resolve_explicit_chain(
+                            node_text(src, ctor), callee)
+                        if not handled:
+                            callee_id = resolve_bare(callee, ())
                     else:
                         callee_id = resolve_bare(callee, ())
-                elif callee and callee in local_names:
-                    # obj.method() with unknown receiver type: resolve only
-                    # when the method name is unambiguous in this file.
-                    callee_id = resolve_bare(callee, ())
+                elif callee:
+                    # mod.run() / mod.A.run() / B.run() / ClassName.run():
+                    # the object chain names module/container explicitly.
+                    handled, callee_id = resolve_explicit_chain(obj, callee)
+                    if not handled and callee in local_names:
+                        # obj.method() with unknown receiver type: resolve
+                        # only when unambiguous in this file.
+                        callee_id = resolve_bare(callee, ())
             if callee_id:
                 caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::file"
                 edges.append((caller_id, callee_id, "calls"))
@@ -373,8 +428,9 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # Class hierarchy edges
     for child_name, parent_names in class_parents.items():
         for parent_name in parent_names:
-            if parent_name in imported_names:
-                parent_id = f"{imported_names[parent_name]}::{parent_name}"
+            if parent_name in imported_symbols:
+                target_file, original = imported_symbols[parent_name]
+                parent_id = f"{target_file}::{original}"
             elif len(defined.get(parent_name, [])) == 1:
                 parent_id = f"{rel_path}::{defined[parent_name][0]}"
             else:
@@ -540,13 +596,8 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     qualified = f"{enclosing_class}.{callee}"
                     if qualified in defined.get(callee, []):
                         callee_id = f"{rel_path}::{qualified}"
-                    else:
-                        callee_id = resolve_bare(callee)
-                elif callee and f"{obj}.{callee}" in defined.get(callee, []):
-                    # ClassName.method() names the container explicitly.
-                    callee_id = f"{rel_path}::{obj}.{callee}"
-                elif callee and obj in imported_names:
-                    callee_id = f"{imported_names[obj]}::{obj}.{callee}"
+                    # Explicit container without the method: no fallback
+                    # to a unique unrelated definition.
                 elif callee and obj_node is not None and obj_node.type == "new_expression":
                     # new ClassName().method(): constructor names container.
                     ctor = obj_node.child_by_field_name("constructor")
@@ -555,8 +606,17 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         callee_id = f"{rel_path}::{ctor_name}.{callee}"
                     elif ctor_name in imported_names:
                         callee_id = f"{imported_names[ctor_name]}::{ctor_name}.{callee}"
+                    elif ctor_name.split(".")[0] in defined:
+                        pass  # explicit local container lacks the method
                     else:
                         callee_id = resolve_bare(callee)
+                elif callee and f"{obj}.{callee}" in defined.get(callee, []):
+                    # ClassName.method() names the container explicitly.
+                    callee_id = f"{rel_path}::{obj}.{callee}"
+                elif callee and obj in imported_names:
+                    callee_id = f"{imported_names[obj]}::{obj}.{callee}"
+                elif callee and obj.split(".")[0] in defined:
+                    pass  # explicit local container lacks the method
                 elif callee and callee in local_names:
                     # Unknown receiver: only an unambiguous method resolves.
                     callee_id = resolve_bare(callee)
@@ -888,9 +948,10 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 obj = node_text(src, obj_node) if obj_node else ""
                 if callee and obj == "self" and self_container:
                     qualified = f"{self_container}::{callee}"
-                    callee_id = (f"{rel_path}::{qualified}"
-                                 if qualified in defined.get(callee, [])
-                                 else resolve_bare(callee))
+                    if qualified in defined.get(callee, []):
+                        callee_id = f"{rel_path}::{qualified}"
+                    # Explicit container without the method: no fallback
+                    # to a unique unrelated definition.
                 elif callee and callee in local_names:
                     callee_id = resolve_bare(callee)
             elif func_node and func_node.type == "scoped_identifier":
@@ -901,11 +962,12 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 path = node_text(src, path_node) if path_node else ""
                 if callee and path == "Self" and self_container:
                     qualified = f"{self_container}::{callee}"
-                    callee_id = (f"{rel_path}::{qualified}"
-                                 if qualified in defined.get(callee, [])
-                                 else resolve_bare(callee))
+                    if qualified in defined.get(callee, []):
+                        callee_id = f"{rel_path}::{qualified}"
                 elif callee and f"{path}::{callee}" in defined.get(callee, []):
                     callee_id = f"{rel_path}::{path}::{callee}"
+                elif callee and path.split("::")[0] in defined:
+                    pass  # explicit local container lacks the method
                 elif callee and callee in local_names:
                     callee_id = resolve_bare(callee)
             if callee_id:
@@ -937,26 +999,31 @@ def extract_symbols_and_edges(code: str, file_path: str, rel_path: str, lang: st
 def resolve_reexport_edges(symbols_set: set, edges: list) -> int:
     """Follow re-export chains one hop for unresolved call/extends targets.
 
-    If an edge points at `file::name` that is not a defined symbol but `file`
-    re-exports `name` (imported from another module), redirect the edge to
-    the re-export source. Returns the number of edges redirected.
-    Single hop only, and only applied when the redirected target exists —
-    otherwise the edge is left untouched.
+    If an edge points at `file::Qualified.name` that is not a defined
+    symbol but `file` re-exports the first segment `Qualified` (imported
+    from another module, possibly under an alias), redirect the edge to
+    the re-export source, preserving the remainder:
+    exports.py::Widget.run -> core.py::Widget.run.  Returns the number
+    of edges redirected.  Single hop only, and only applied when the
+    redirected target exists — otherwise the edge is left untouched.
     """
     redirected = 0
     for i, edge in enumerate(edges):
         frm, to, kind = edge
         if kind not in ("calls", "extends"):
             continue
-        if "::" not in to:
+        if "::" not in to or to in symbols_set:
             continue
-        to_file, to_name = to.rsplit("::", 1)
-        if to in symbols_set:
-            continue  # already resolves directly
-        src = _REEXPORTS.get(to_file, {}).get(to_name)
-        if not src:
+        to_file, _, qualified = to.partition("::")
+        m = re.match(r"([^.:]+)(.*)", qualified, re.DOTALL)
+        if not m:
             continue
-        new_target = f"{src}::{to_name}"
+        first, remainder = m.group(1), m.group(2)
+        entry = _REEXPORTS.get(to_file, {}).get(first)
+        if not entry:
+            continue
+        src_file, original = entry
+        new_target = f"{src_file}::{original}{remainder}"
         if new_target in symbols_set:
             edges[i] = (frm, new_target, kind)
             redirected += 1
@@ -968,6 +1035,18 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
     conn = connect(db_path)
     cur = conn.cursor()
+
+    if not force:
+        # ID-version guard: a populated DB without the current
+        # id_version marker holds pre-qualification IDs (file::name).
+        # Force one full reindex so incremental/watch runs never mix
+        # old and new ID schemes.
+        row = cur.execute(
+            "SELECT value FROM meta WHERE key = 'id_version'").fetchone()
+        has_symbols = cur.execute(
+            "SELECT COUNT(*) FROM symbols").fetchone()[0] > 0
+        if has_symbols and (row is None or row[0] != ID_VERSION):
+            force = True
 
     if force:
         cur.execute("DELETE FROM edges")
@@ -1075,6 +1154,8 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     # Update FTS index
     cur.execute("DELETE FROM symbols_fts")
     cur.execute("INSERT INTO symbols_fts(rowid, name, file, kind) SELECT rowid, name, file, kind FROM symbols")
+    cur.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('id_version', ?)",
+                (ID_VERSION,))
     conn.commit()
     conn.close()
 
@@ -1119,12 +1200,14 @@ def _resolve_symbol(conn: sqlite3.Connection, symbol: str) -> list:
     """All symbols a lookup string could mean, deterministically ordered.
 
     Accepts a bare name ("run"), a qualified name ("A.run" for Python/JS,
-    "Handler::Serve" or "Handler.Serve" for Go/Rust), or a full ID
+    "Handler::Serve" or "Handler.Serve" for Go/Rust), a partial qualified
+    name ("Inner.deep" for Outer.Inner.deep), or a full ID
     ("mod.py::A.run").  Callers must handle len > 1 as ambiguity instead
     of silently picking one.
     """
     suffix = "::" + symbol
     dotted_suffix = "::" + symbol.replace(".", "::")
+    partial_suffix = "." + symbol
     cur = conn.cursor()
     cur.execute("""
         SELECT id, name, kind, file, line_start, line_end FROM symbols
@@ -1132,16 +1215,19 @@ def _resolve_symbol(conn: sqlite3.Connection, symbol: str) -> list:
             id = ? OR name = ?
             OR substr(id, -length(?)) = ?
             OR substr(id, -length(?)) = ?
+            OR substr(id, -length(?)) = ?
         )
         ORDER BY file, line_start, id
-    """, (symbol, symbol, suffix, suffix, dotted_suffix, dotted_suffix))
+    """, (symbol, symbol, suffix, suffix, dotted_suffix, dotted_suffix,
+          partial_suffix, partial_suffix))
     rows = cur.fetchall()
     exact = [r for r in rows if r[0] == symbol]
     if exact:
         return exact
     if "." in symbol or "::" in symbol:
         qualified = [r for r in rows
-                     if r[0].endswith(suffix) or r[0].endswith(dotted_suffix)]
+                     if r[0].endswith(suffix) or r[0].endswith(dotted_suffix)
+                     or r[0].endswith(partial_suffix)]
         if qualified:
             return qualified
     return rows
@@ -1188,6 +1274,19 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
 
 def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) -> str:
     cur = conn.cursor()
+    # Qualified name / full ID search resolves exactly (all candidates
+    # when a partial qualified name is ambiguous), like show/callers.
+    if "." in query or "::" in query:
+        matches = _resolve_symbol(conn, query)
+        if matches:
+            results = [(r[2], r[1], r[3], r[4], r[5], r[0]) for r in matches]
+            if as_json:
+                return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
+            lines = [f"Symbols matching '{query}':"]
+            for r in results:
+                qualified = r[5].partition("::")[2] or r[1]
+                lines.append(f"  {r[0]:8s}  {qualified:25s}  {r[2]}:{r[3]}")
+            return "\n".join(lines)
     # Use FTS5 when the index is populated; fall back to LIKE for short/odd queries
     results = []
     try:
@@ -1262,8 +1361,9 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
         return _ambiguous(target, matches, as_json)
     # No symbol match: treat the target as a file path (existing behavior).
     target_id = matches[0][0] if matches else f"{target}::file"
+    target_file = matches[0][3] if matches else target
 
-    out: dict[str, Any] = {"target": target_id, "hops": {}}
+    out: dict[str, Any] = {"target": target_id, "file": target_file, "hops": {}}
     text_lines = [f"Blast radius for: {target_id}"]
     current_ids = {target_id}
     for hop in range(1, hops + 1):
