@@ -114,7 +114,14 @@ a wrong-kind member is `missing_symbol`, including cross-file
 through an imported or namespace class (named, aliased,
 default, `.ts`, or `export const Widget = class {...}`):
 `Widget.send()` naming an instance method and `x.stat()`
-naming a static one are `missing_symbol`, never edges. A
+naming a static one are `missing_symbol`, never edges.
+Member kinds are per exported/top-level (or
+namespace-top-level) class generation, not file-global by
+name: a block-scoped, function-local, or
+differently-namespaced same-named class does not pollute
+the top-level class's sets, a later top-level generation
+replaces the earlier one, and arrow/function fields are
+callable members of their generation. A
 class expression's inner name shadows an outer same-named
 class inside the class body and resolves to that
 generation's static members. The
@@ -130,12 +137,25 @@ enclosing function — so a call before the declaration point
 does not see outer evidence, and a function/class name used
 as a receiver is `unknown_receiver`. Module-level
 `let`/`const`/`class` bindings are likewise in TDZ until
-their declaration initializes: an immediate module-level use
-before it (`Widget.stat(); class Widget {...}`,
-`const x = new Widget()` before the class, a static block
-or static field referencing a later class) does not resolve
-through the later binding, while deferred function/method/
-arrow bodies and hoisted function declarations still do. A
+their declaration initializes, and a module-level `var`
+(or initializer-less `let`) binding is unusable until its
+first assignment: an immediate module-level use before
+that point (`Widget.stat(); class Widget {...}`,
+`Widget.stat(); var Widget = class {...}`,
+`f(); var f = () => ...`, `const x = new Widget()`
+before the class, a static block or static field
+referencing a later class) does not resolve through the
+later binding, while deferred bodies, after-assignment
+uses, and hoisted-function bare calls still do. An
+arrow/function invoked immediately in an immediate
+context in any form — `.call`/`.apply`/`.bind()`,
+`Reflect.apply`, array/object extraction,
+comma/conditional/logical, generator `.next()`,
+static-field/block forms, stored-then-called forms, or
+passed to an unknown callee that may invoke it
+synchronously — executes then, so a TDZ use inside it is
+`unknown_receiver`; stored-but-not-yet-called bodies
+remain deferred. A
 closure's inherited evidence is likewise invalidated if the
 name is rebound (assignment-form or `var`) after the
 closure is created.

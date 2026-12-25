@@ -4127,7 +4127,11 @@ def test_js_this_reset_and_static_instance(tmp_path):
             "calls", "app.js") in edges, edges
     assert ("app.js::Client.goStatic", "app.js::Client.stat",
             "calls", "app.js") in edges, edges
-    assert ("app.js::Client", "app.js::Client.send",
+    # Arrow fields are callable members with their own
+    # symbol/caller; the static block's caller is the class.
+    assert ("app.js::Client.field", "app.js::Client.send",
+            "calls", "app.js") in edges, edges
+    assert ("app.js::Client.sfield", "app.js::Client.stat",
             "calls", "app.js") in edges, edges
     assert ("app.js::Client", "app.js::Client.stat",
             "calls", "app.js") in edges, edges
@@ -4817,3 +4821,459 @@ def test_python_walrus_in_immediate_nested_headers(tmp_path):
                 "app.py::method_default_class_ns"):
         assert (frm, "app.py::Client.send", "calls",
                 "app.py") in edges, edges
+
+
+def test_js_member_kinds_per_top_level_generation(tmp_path):
+    """Member kinds are per exported/top-level (or namespace)
+    class generation, not file-global by name: a block-scoped,
+    function-local, or differently-namespaced same-named class
+    does not pollute the top-level class's static/instance
+    sets, cross-file or same-file, and a later top-level
+    generation replaces the earlier one."""
+    _, _, conn = _index_files(tmp_path, {
+        "block.js": (
+            "export class Widget {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n}\n"
+            "{ class Widget {\n"
+            "    static send() { return 3; }\n"
+            "    stat() { return 4; } } }\n"
+            "function local() {\n"
+            "  class Widget { static send() { return 5; } }\n"
+            "}\n"),
+        "app_block.js": (
+            "import {Widget} from './block.js';\n"
+            "function f() {\n"
+            "  Widget.send(); Widget.stat();\n"
+            "  const x = new Widget(); x.send(); x.stat();\n}\n"),
+        "ns.ts": (
+            "export class Widget {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n}\n"
+            "namespace N {\n"
+            "  export class Widget {\n"
+            "    static send() { return 3; }\n"
+            "    stat() { return 4; }\n  }\n}\n"
+            "export namespace M {\n"
+            "  export class Gadget {\n"
+            "    send() { return 5; }\n"
+            "    static stat() { return 6; }\n  }\n}\n"
+            "function local() {\n"
+            "  Widget.send(); Widget.stat();\n"
+            "  N.Widget.send(); N.Widget.stat();\n"
+            "  const x = new Widget(); x.send(); x.stat();\n"
+            "  const y = new N.Widget(); y.send(); y.stat();\n"
+            "}\n"),
+        "app_ns.ts": (
+            "import {Widget} from './ns.ts';\n"
+            "import * as ns from './ns.ts';\n"
+            "function f() {\n"
+            "  Widget.send(); Widget.stat();\n"
+            "  ns.Widget.send(); ns.Widget.stat();\n"
+            "  ns.M.Gadget.send(); ns.M.Gadget.stat();\n"
+            "  const g = new ns.M.Gadget();\n"
+            "  g.send(); g.stat();\n}\n"),
+        "same.js": (
+            "class Widget {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n}\n"
+            "{ class Widget {\n"
+            "    static send() { return 3; }\n"
+            "    stat() { return 4; } } }\n"
+            "function local() {\n"
+            "  Widget.send(); Widget.stat();\n"
+            "  const x = new Widget(); x.send(); x.stat();\n"
+            "}\n"),
+        "gen.js": (
+            "var Widget = class {\n"
+            "  static send() { return 1; }\n"
+            "  stat() { return 2; }\n};\n"
+            "Widget.send();\n"
+            "const a = new Widget(); a.stat(); a.send();\n"
+            "var Widget = class {\n"
+            "  send() { return 3; }\n"
+            "  static stat() { return 4; }\n};\n"
+            "Widget.send(); Widget.stat();\n"
+            "const b = new Widget(); b.send(); b.stat();\n"
+            "a.stat();\n"
+            "export {Widget};\n"),
+        "app_gen.js": (
+            "import {Widget} from './gen.js';\n"
+            "function f() {\n"
+            "  Widget.send(); Widget.stat();\n"
+            "  const x = new Widget(); x.send(); x.stat();\n}\n"),
+        "field.js": (
+            "export class Widget {\n"
+            "  send = () => 1;\n"
+            "  static stat = () => 2;\n}\n"),
+        "app_field.js": (
+            "import {Widget} from './field.js';\n"
+            "function f() {\n"
+            "  Widget.send(); Widget.stat();\n"
+            "  const x = new Widget(); x.send(); x.stat();\n}\n"),
+        "reassign.js": (
+            "export class Widget {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n}\n"
+            "Widget = make();\n"),
+        "app_reassign.js": (
+            "import {Widget} from './reassign.js';\n"
+            "function f() {\n"
+            "  Widget.stat();\n"
+            "  const x = new Widget(); x.send();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Wrong-kind calls through the top-level generation are
+    # missing_symbol even though a same-named block/namespace/
+    # function-local class has that member in the other kind.
+    for frm, raw, owner in (
+            ("app_block.js::f", "Widget.send", "app_block.js"),
+            ("app_block.js::f", "x.stat", "app_block.js"),
+            ("app_ns.ts::f", "Widget.send", "app_ns.ts"),
+            ("app_ns.ts::f", "ns.Widget.send", "app_ns.ts"),
+            ("app_ns.ts::f", "ns.M.Gadget.send", "app_ns.ts"),
+            ("app_ns.ts::f", "g.stat", "app_ns.ts"),
+            ("ns.ts::local", "Widget.send", "ns.ts"),
+            ("ns.ts::local", "N.Widget.stat", "ns.ts"),
+            ("ns.ts::local", "x.stat", "ns.ts"),
+            ("ns.ts::local", "y.send", "ns.ts"),
+            ("same.js::local", "Widget.send", "same.js"),
+            ("same.js::local", "x.stat", "same.js"),
+            ("gen.js::@module", "Widget.send", "gen.js"),
+            ("gen.js::@module", "a.send", "gen.js"),
+            ("gen.js::@module", "b.stat", "gen.js"),
+            ("app_gen.js::f", "Widget.send", "app_gen.js"),
+            ("app_gen.js::f", "x.stat", "app_gen.js"),
+            ("app_field.js::f", "Widget.send", "app_field.js"),
+            ("app_field.js::f", "x.stat", "app_field.js"),
+            ("app_reassign.js::f", "Widget.stat",
+             "app_reassign.js"),
+            ("app_reassign.js::f", "x.send",
+             "app_reassign.js")):
+        assert (frm, raw, "calls", "missing_symbol", owner) \
+            in unresolved, unresolved
+    # Right-kind controls resolve, including the namespace
+    # generation's own members, each var generation at its
+    # point in the file, an instance of the earlier
+    # generation after replacement, and arrow fields.
+    for frm, target, owner in (
+            ("app_block.js::f", "block.js::Widget.stat",
+             "app_block.js"),
+            ("app_block.js::f", "block.js::Widget.send",
+             "app_block.js"),
+            ("app_ns.ts::f", "ns.ts::Widget.stat", "app_ns.ts"),
+            ("app_ns.ts::f", "ns.ts::M.Gadget.stat",
+             "app_ns.ts"),
+            ("app_ns.ts::f", "ns.ts::M.Gadget.send",
+             "app_ns.ts"),
+            ("ns.ts::local", "ns.ts::Widget.stat", "ns.ts"),
+            ("ns.ts::local", "ns.ts::N.Widget.send", "ns.ts"),
+            ("ns.ts::local", "ns.ts::Widget.send", "ns.ts"),
+            ("ns.ts::local", "ns.ts::N.Widget.stat", "ns.ts"),
+            ("same.js::local", "same.js::Widget.stat",
+             "same.js"),
+            ("same.js::local", "same.js::Widget.send",
+             "same.js"),
+            ("gen.js::@module", "gen.js::Widget.send",
+             "gen.js"),
+            ("gen.js::@module", "gen.js::Widget.stat",
+             "gen.js"),
+            ("app_gen.js::f", "gen.js::Widget.stat",
+             "app_gen.js"),
+            ("app_gen.js::f", "gen.js::Widget.send",
+             "app_gen.js"),
+            ("app_field.js::f", "field.js::Widget.stat",
+             "app_field.js"),
+            ("app_field.js::f", "field.js::Widget.send",
+             "app_field.js")):
+        assert (frm, target, "calls", owner) in edges, edges
+
+
+def test_js_module_var_use_before_assignment(tmp_path):
+    """Module-level `var` (and initializer-less `let`) use
+    before its first assignment does not resolve through the
+    later class/arrow binding, while deferred bodies, uses
+    after the assignment, and a hoisted function sharing the
+    name (bare call only) still resolve."""
+    _, _, conn = _index_files(tmp_path, {
+        "app.js": (
+            "Widget.stat();\n"
+            "f();\n"
+            "new Widget().send();\n"
+            "const x = new Widget();\n"
+            "x.send();\n"
+            "function deferred() {\n"
+            "  Widget.stat(); f();\n"
+            "  const y = new Widget(); y.send();\n}\n"
+            "var Widget = class {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n};\n"
+            "var f = () => 3;\n"
+            "Widget.stat(); f();\n"
+            "const z = new Widget(); z.send();\n"),
+        "assign.js": (
+            "Widget.stat(); f();\n"
+            "var Widget; var f;\n"
+            "Widget = class {\n"
+            "  send() { return 1; }\n"
+            "  static stat() { return 2; }\n};\n"
+            "f = () => 3;\n"
+            "Widget.stat(); f();\n"),
+        "let_assign.js": (
+            "g(); Gadget.stat();\n"
+            "let g; let Gadget;\n"
+            "g = () => 1;\n"
+            "Gadget = class { static stat() { return 2; } };\n"
+            "g(); Gadget.stat();\n"),
+        "block_var.js": (
+            "f();\n"
+            "{ var f = () => 1; }\n"
+            "f();\n"
+            "h();\n"
+            "for (var h = () => 2;;) { break; }\n"
+            "h();\n"),
+        "hoisted.js": (
+            "f();\n"
+            "var f = () => 1;\n"
+            "function f() { return 2; }\n"
+            "f();\n"
+            "Widget.stat();\n"
+            "var Widget = class {\n"
+            "  static stat() { return 3; }\n};\n"
+            "function Widget() { return 4; }\n"
+            "Widget.stat();\n"),
+        "destructure.js": (
+            "f();\n"
+            "var [f] = [() => 1];\n"
+            "f();\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for frm, raw, reason, owner in (
+            ("app.js::@module", "Widget.stat",
+             "unknown_receiver", "app.js"),
+            ("app.js::@module", "f", "missing_symbol",
+             "app.js"),
+            ("app.js::@module", "new Widget().send",
+             "unknown_receiver", "app.js"),
+            ("app.js::@module", "x.send", "unknown_receiver",
+             "app.js"),
+            ("assign.js::@module", "Widget.stat",
+             "unknown_receiver", "assign.js"),
+            ("assign.js::@module", "f", "missing_symbol",
+             "assign.js"),
+            ("let_assign.js::@module", "g", "missing_symbol",
+             "let_assign.js"),
+            ("let_assign.js::@module", "Gadget.stat",
+             "unknown_receiver", "let_assign.js"),
+            ("block_var.js::@module", "f", "missing_symbol",
+             "block_var.js"),
+            ("block_var.js::@module", "h", "missing_symbol",
+             "block_var.js"),
+            ("hoisted.js::@module", "Widget.stat",
+             "unknown_receiver", "hoisted.js"),
+            ("destructure.js::@module", "f",
+             "missing_symbol", "destructure.js")):
+        assert (frm, raw, "calls", reason, owner) \
+            in unresolved, unresolved
+    # Deferred and after-assignment controls resolve; the
+    # hoisted function makes the bare call usable before the
+    # var assignment, with no missing_symbol row for it.
+    assert not any(raw == "f" and owner == "hoisted.js"
+                   for _frm, raw, _k, _r, owner
+                   in unresolved), unresolved
+    for frm, target, owner in (
+            ("app.js::deferred", "app.js::Widget.stat",
+             "app.js"),
+            ("app.js::deferred", "app.js::f", "app.js"),
+            ("app.js::deferred", "app.js::Widget.send",
+             "app.js"),
+            ("app.js::@module", "app.js::Widget.stat",
+             "app.js"),
+            ("app.js::@module", "app.js::f", "app.js"),
+            ("app.js::@module", "app.js::Widget.send",
+             "app.js"),
+            ("assign.js::@module", "assign.js::Widget.stat",
+             "assign.js"),
+            ("assign.js::@module", "assign.js::f",
+             "assign.js"),
+            ("let_assign.js::@module", "let_assign.js::g",
+             "let_assign.js"),
+            ("let_assign.js::@module",
+             "let_assign.js::Gadget.stat", "let_assign.js"),
+            ("block_var.js::@module", "block_var.js::f",
+             "block_var.js"),
+            ("block_var.js::@module", "block_var.js::h",
+             "block_var.js"),
+            ("hoisted.js::@module", "hoisted.js::f",
+             "hoisted.js"),
+            ("hoisted.js::@module", "hoisted.js::Widget.stat",
+             "hoisted.js"),
+            ("destructure.js::@module", "destructure.js::f",
+             "destructure.js")):
+        assert (frm, target, "calls", owner) in edges, edges
+
+
+def test_js_tdz_immediately_invoked_forms(tmp_path):
+    """An arrow/function invoked immediately in an immediate
+    context — .call/.apply/.bind(), Reflect.apply, array/
+    object extraction, comma/conditional/logical, generator
+    .next(), static-field/block forms, stored-then-called
+    forms, and unknown-callee callbacks — executes before a
+    later class initializes, so its TDZ use does not resolve.
+    Stored-but-not-yet-called and after-initialization
+    controls still resolve."""
+    forms = {
+        "call.js": "(() => Widget.stat()).call(null);\n",
+        "apply.js": "(() => Widget.stat()).apply(null);\n",
+        "bind.js": "(() => Widget.stat()).bind(null)();\n",
+        "reflect.js":
+            "Reflect.apply(() => Widget.stat(), null, []);\n",
+        "array.js": "[() => Widget.stat()][0]();\n",
+        "object.js": "({f: () => Widget.stat()}).f();\n",
+        "object_sub.js": "({f: () => Widget.stat()})['f']();\n",
+        "comma.js": "(0, () => Widget.stat())();\n",
+        "cond.js":
+            "(true ? () => Widget.stat() : () => 1)();\n",
+        "logical.js": "(true && (() => Widget.stat()))();\n",
+        "generator_next.js":
+            "(function* () { Widget.stat(); yield 1; })"
+            "().next();\n",
+        "static_field_call.js":
+            "class A {\n"
+            "  static x = (() => Widget.stat()).call(null);\n"
+            "}\n",
+        "static_block_call.js":
+            "class A {\n"
+            "  static { [() => Widget.stat()][0](); }\n}\n",
+        "callback.js": "foo(() => Widget.stat());\n",
+        "stored.js":
+            "const g = () => Widget.stat(); g();\n",
+        "stored_call.js":
+            "const g = () => Widget.stat(); g.call(null);\n",
+        "stored_apply.js":
+            "const g = () => Widget.stat(); g.apply(null);\n",
+        "stored_bind.js":
+            "const g = () => Widget.stat(); g.bind(null)();\n",
+        "stored_bind_alias.js":
+            "const g = () => Widget.stat();\n"
+            "const h = g.bind(null); h();\n",
+        "stored_reflect.js":
+            "const g = () => Widget.stat();\n"
+            "Reflect.apply(g, null, []);\n",
+        "array_var.js":
+            "const arr = [() => Widget.stat()]; arr[0]();\n",
+        "object_var.js":
+            "const o = {f: () => Widget.stat()}; o.f();\n",
+        "comma_stored.js":
+            "const g = (0, () => Widget.stat()); g();\n",
+        "cond_stored.js":
+            "const g = (true ? () => Widget.stat()"
+            " : () => 1); g();\n",
+        "comma_call.js":
+            "const g = () => Widget.stat(); (0, g)();\n",
+        "cond_call.js":
+            "const g = () => Widget.stat();"
+            " (true ? g : g)();\n",
+        "generator_decl.js":
+            "function* g() { Widget.stat(); yield 1; }\n"
+            "g().next();\n",
+        "generator_it.js":
+            "const it = (function* () {\n"
+            "  Widget.stat(); yield 1; })();\n"
+            "it.next();\n",
+        "generator_fn.js":
+            "const g = function* () {\n"
+            "  Widget.stat(); yield 1; };\n"
+            "g().next();\n",
+        "static_field.js":
+            "class A { static f = () => Widget.stat(); }\n"
+            "A.f();\n",
+        "static_method.js":
+            "class A { static f() { Widget.stat(); } }\n"
+            "A.f();\n",
+        "static_field_in_static.js":
+            "class A {\n"
+            "  static f = () => Widget.stat();\n"
+            "  static x = A.f();\n}\n",
+        "instance_method.js":
+            "class A { f() { Widget.stat(); } }\n"
+            "new A().f();\n",
+        "constructor.js":
+            "class A { constructor() { Widget.stat(); } }\n"
+            "new A();\n",
+        "instance_field.js":
+            "class A { x = (() => Widget.stat())(); }\n"
+            "new A();\n",
+        "getter.js":
+            "class A {\n"
+            "  static get f() { Widget.stat(); return 1; }\n"
+            "}\nA.f;\n",
+        "transitive.js":
+            "const g = () => Widget.stat();\n"
+            "const f = () => g(); f();\n",
+        "function_decl.js":
+            "function g() { Widget.stat(); } g();\n",
+        "default_param.js":
+            "const g = (a = () => Widget.stat()) => a();\n"
+            "g();\n",
+        "object_method_inline.js":
+            "({f() { Widget.stat(); }}).f();\n",
+        "class_expr_static.js":
+            "(class { static f() { Widget.stat(); } }).f();\n",
+        "super_method.js":
+            "class A { static f() { Widget.stat(); } }\n"
+            "class B extends A {\n"
+            "  static g() { super.f(); }\n}\nB.g();\n",
+        "static_this.js":
+            "class A {\n"
+            "  static f() { Widget.stat(); }\n"
+            "  static { this.g(); }\n"
+            "  static g() { this.f(); }\n}\n",
+    }
+    files = {
+        name: code
+        + "class Widget { static stat() { return 1; } }\n"
+        + "const later = () => Widget.stat();\n"
+        for name, code in forms.items()}
+    files["deferred.js"] = (
+        "const g = () => Widget.stat();\n"
+        "function d() { g(); Widget.stat(); }\n"
+        "class A { static f = () => Widget.stat(); }\n"
+        "const arr = [() => Widget.stat()];\n"
+        "const o = {f: () => Widget.stat()};\n"
+        "const it = (function* () {\n"
+        "  Widget.stat(); yield 1; })();\n"
+        "class Widget { static stat() { return 1; } }\n"
+        "g(); A.f(); arr[0](); o.f(); it.next();\n"
+        "const later = () => Widget.stat();\n")
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for name in forms:
+        assert any(raw == "Widget.stat"
+                   and reason == "unknown_receiver"
+                   and owner == name
+                   for _frm, raw, _k, reason, owner
+                   in unresolved), (name, unresolved)
+        # Only the deferred `later` arrow resolves to stat.
+        assert {(frm, target) for frm, target, _k, owner
+                in edges
+                if owner == name
+                and target == f"{name}::Widget.stat"} == \
+            {(f"{name}::later", f"{name}::Widget.stat")}, \
+            (name, edges)
+    # Deferred controls: stored callables called only after
+    # the class initializes (or from a deferred body) resolve.
+    assert not any(raw == "Widget.stat"
+                   and owner == "deferred.js"
+                   for _frm, raw, _k, _r, owner
+                   in unresolved), unresolved
+    for frm in ("deferred.js::g", "deferred.js::d",
+                "deferred.js::A.f", "deferred.js::later"):
+        assert (frm, "deferred.js::Widget.stat", "calls",
+                "deferred.js") in edges, edges

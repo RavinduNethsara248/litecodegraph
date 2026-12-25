@@ -129,6 +129,27 @@ All notable changes to litecodegraph. Format follows
   Python walrus in an immediately-evaluated nested header
   (`def`/`lambda` defaults, annotations, class bases,
   metaclass kwargs) invalidates enclosing receiver evidence.
+- **Receiver and scoped-head shadowing, round 5**: JS member
+  kinds are per exported/top-level (or namespace-top-level)
+  class generation, not file-global by name — a block-scoped,
+  function-local, or differently-namespaced same-named class
+  no longer pollutes the top-level class's static/instance
+  sets, cross-file or same-file, a later top-level generation
+  replaces the earlier one, and arrow/function fields are
+  callable members of their generation. Module-level `var`
+  (and initializer-less `let`) use before its first assignment
+  (`Widget.stat(); var Widget = class {...}`,
+  `f(); var f = () => ...`) no longer resolves through the
+  later binding, while deferred bodies, after-assignment uses,
+  and hoisted-function bare calls still do. Immediacy
+  detection for TDZ is broadened conservatively: an
+  arrow/function invoked immediately in an immediate context
+  in any form — `.call`/`.apply`/`.bind()`, `Reflect.apply`,
+  array/object extraction, comma/conditional/logical,
+  generator `.next()`, static-field/block forms,
+  stored-then-called forms, and unknown-callee callbacks —
+  executes then, so its TDZ use is `unknown_receiver`, while
+  stored-but-not-yet-called controls still resolve.
 - **Incremental == force differential test**: a multi-language
   fixture is edited/deleted/renamed/recreated step by step and
   the incremental `symbols`/`edges`/`unresolved_edges`/`files`
