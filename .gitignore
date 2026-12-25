@@ -6,3 +6,8 @@ build/
 *.db
 .venv/
 .DS_Store
+.coverage
+htmlcov/
+.pytest_cache/
+*.db-journal
+*.db-wal

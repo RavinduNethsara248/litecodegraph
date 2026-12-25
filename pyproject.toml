@@ -1,11 +1,27 @@
 [project]
 name = "litecodegraph"
-version = "0.5.0"
+version = "0.5.1"
 description = "Local, zero-cloud code-graph indexer for AI agents. tree-sitter + SQLite + FTS5."
 readme = "README.md"
 license = "MIT"
-authors = [{name = "Ravindu Nethsara", email = "ravindu.nethsarara@gmail.com"}]
-keywords = ["code-graph", "tree-sitter", "sqlite", "mcp", "ai-agents", "python"]
+authors = [{name = "Ravindu Nethsara", email = "ravindunethsara248@gmail.com"}]
+keywords = ["code-graph", "tree-sitter", "sqlite", "mcp", "ai-agents", "python",
+            "code-intelligence", "static-analysis", "call-graph", "blast-radius"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: Software Development :: Quality Assurance",
+]
+
 requires-python = ">=3.9"
 dependencies = [
     "tree-sitter>=0.23.0",
@@ -15,6 +31,13 @@ dependencies = [
     "tree-sitter-go>=0.23.0",
     "tree-sitter-rust>=0.23.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/RavinduNethsara248/litecodegraph"
+Repository = "https://github.com/RavinduNethsara248/litecodegraph"
+Issues = "https://github.com/RavinduNethsara248/litecodegraph/issues"
+Changelog = "https://github.com/RavinduNethsara248/litecodegraph/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/RavinduNethsara248/litecodegraph/tree/main/docs"
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]

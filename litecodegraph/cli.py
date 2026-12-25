@@ -12,7 +12,10 @@ Usage:
 import argparse
 import json
 import os
+import sqlite3
 import sys
+
+from litecodegraph import __version__
 
 from litecodegraph.core import (
     default_db_path,
@@ -31,11 +34,28 @@ from litecodegraph.core import (
 )
 
 
+def _fail(message, hint=None):
+    print(f"error: {message}", file=sys.stderr)
+    if hint:
+        print(f"hint: {hint}", file=sys.stderr)
+    sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="codegraph",
         description="Local code-graph indexer: tree-sitter + SQLite + FTS5. No cloud, no daemon.",
+        epilog=(
+            "examples:\n"
+            "  codegraph index .\n"
+            "  codegraph callers format_tokens\n"
+            "  codegraph blast format_tokens --hops 2\n"
+            "  codegraph search report --json"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--version", action="version",
+                        version=f"codegraph {__version__} (litecodegraph)")
     sub = parser.add_subparsers(dest="command")
 
     # index
@@ -44,43 +64,43 @@ def main():
     p.add_argument("--db", help="Output DB path (default: ~/.codegraph/<project>-<root-hash>.db)")
     p.add_argument("--force", action="store_true", help="Clear tables before indexing")
     p.add_argument("--import-map", help="Import-prefix remap JSON (default: auto-detect .litecodegraph.json at the project root)")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     # callers
     p = sub.add_parser("callers", help="Who calls a symbol? (bare, Class.method, or file::Class.method)")
     p.add_argument("symbol", help="Bare name, qualified name, or full symbol ID")
-    p.add_argument("--db")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     # blast
     p = sub.add_parser("blast", help="N-hop blast radius (ambiguous names report candidates)")
     p.add_argument("target", help="Bare name, qualified name, full symbol ID, or file path")
     p.add_argument("--hops", type=int, default=2, help="Max hops (default 2)")
-    p.add_argument("--db")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     # search
     p = sub.add_parser("search", help="FTS5 symbol search")
     p.add_argument("query")
-    p.add_argument("--db")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     # show
     p = sub.add_parser("show", help="Show symbol: source + callers + callees (ambiguous names report candidates)")
     p.add_argument("symbol", help="Bare name, qualified name, or full symbol ID")
-    p.add_argument("--db")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     # stats
     p = sub.add_parser("stats", help="Index statistics")
-    p.add_argument("--db")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     # diff
     p = sub.add_parser("diff", help="Compare two index DBs (call-graph changes)")
-    p.add_argument("before", help="Before DB (or auto-detect)")
-    p.add_argument("after", help="After DB (or auto-detect)")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("before", help="Before DB path")
+    p.add_argument("after", help="After DB path")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     # watch
     p = sub.add_parser("watch", help="Reindex incrementally when files change (polling)")
@@ -93,21 +113,20 @@ def main():
     # export
     p = sub.add_parser("export", help="Export graph to JSON or GraphML")
     p.add_argument("--format", choices=["json", "graphml"], default="json")
-    p.add_argument("--db")
+    p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
     p.add_argument("--out", help="Write to file instead of stdout")
 
     args = parser.parse_args()
     if not args.command:
-        parser.print_help()
-        sys.exit(1)
+        parser.print_help(sys.stderr)
+        sys.exit(2)
 
     # ── diff ──
     if args.command == "diff":
         try:
             print(diff_indexes(args.before, args.after, as_json=args.json))
-        except FileNotFoundError as e:
-            print(str(e), file=sys.stderr)
-            sys.exit(1)
+        except (FileNotFoundError, NotADirectoryError, sqlite3.Error) as e:
+            _fail(e)
         return
 
     # ── watch ──
@@ -115,21 +134,23 @@ def main():
         try:
             watch_project(args.project, db_path=args.db,
                           interval=args.interval, once=args.once, quiet=args.quiet)
-        except (FileNotFoundError, NotADirectoryError) as e:
-            print(str(e), file=sys.stderr)
-            sys.exit(1)
+        except (FileNotFoundError, NotADirectoryError, sqlite3.Error) as e:
+            _fail(e)
         return
 
     # ── export ──
     if args.command == "export":
         try:
             data = export_graph(args.db, fmt=args.format)
-        except FileNotFoundError as e:
-            print(str(e), file=sys.stderr)
-            sys.exit(1)
+        except (FileNotFoundError, NotADirectoryError, sqlite3.Error) as e:
+            _fail(e)
         if args.out:
-            with open(args.out, "w") as f:
-                f.write(data)
+            try:
+                with open(args.out, "w") as f:
+                    f.write(data)
+            except OSError as e:
+                _fail(f"cannot write {args.out}: {e.strerror or e}",
+                      "choose a writable --out path")
             print(f"Wrote {args.out}")
         else:
             print(data)
@@ -137,13 +158,14 @@ def main():
 
     # ── index ──
     if args.command == "index":
-        db_path = args.db or default_db_path(args.project)
-        imap = load_import_map(getattr(args, "import_map", None), args.project)
         try:
+            db_path = args.db or default_db_path(args.project)
+            imap = load_import_map(getattr(args, "import_map", None), args.project)
             result = index_project(args.project, db_path, force=args.force, import_map=imap)
-        except (FileNotFoundError, NotADirectoryError) as e:
-            print(str(e), file=sys.stderr)
-            sys.exit(1)
+        except (FileNotFoundError, NotADirectoryError, ValueError) as e:
+            _fail(e, "check the project path and --import-map JSON")
+        except sqlite3.Error as e:
+            _fail(f"database error: {e}", "try --force to rebuild the index")
         if args.json:
             print(json.dumps(result, indent=2))
         else:
@@ -159,10 +181,13 @@ def main():
     try:
         db_path = _find_db(args.db)
     except FileNotFoundError as e:
-        print(str(e), file=sys.stderr)
-        sys.exit(1)
+        _fail(e, "run `codegraph index <dir>` first, or pass --db PATH")
 
-    conn = connect(db_path)
+    try:
+        conn = connect(db_path)
+    except sqlite3.Error as e:
+        _fail(f"cannot open index DB {db_path}: {e}",
+              "run `codegraph index <dir>` to rebuild it")
     as_json = args.json
 
     try:
@@ -176,6 +201,10 @@ def main():
             print(query_show(conn, args.symbol, as_json))
         elif args.command == "stats":
             print(query_stats(conn, as_json))
+    except sqlite3.Error as e:
+        conn.close()
+        _fail(f"database error: {e}",
+              "the index may be corrupt; re-run `codegraph index <dir> --force`")
     finally:
         conn.close()
 

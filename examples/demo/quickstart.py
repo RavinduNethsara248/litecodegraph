@@ -1,21 +1,56 @@
-"""Quickstart: index a directory and query it."""
+"""Quickstart: index a small project and query its code graph.
+
+Self-contained — creates a tiny sample project in a temp directory,
+indexes it, and runs blast/callers/search queries. Run from a checkout:
+
+    pip install .
+    python examples/demo/quickstart.py
+"""
 import os
 import tempfile
-from litecodegraph.core import init_db, index_project, query_blast, query_callers
 
-# Point this at any real project
-PROJECT = os.path.expanduser("~/headroom")  # or any Python/JS project
-DB = os.path.join(tempfile.gettempdir(), "quickstart.db")
+from litecodegraph.core import (
+    connect,
+    index_project,
+    query_blast,
+    query_callers,
+    query_search,
+)
 
-conn = init_db(DB)
-result = index_project(conn, PROJECT, force=True)
-print(result)
+SAMPLE = {
+    "utils.py": "def format_tokens(n):\n    return f'{n} tokens'\n",
+    "main.py": (
+        "from utils import format_tokens\n\n"
+        "def report(n):\n    return format_tokens(n)\n\n"
+        "def main():\n    print(report(42))\n"
+    ),
+}
 
-print("\n--- Blast radius of 'compress' (2 hops) ---")
-print(query_blast(conn, "compress", hops=2))
 
-print("\n--- Callers of 'format_tokens' ---")
-print(query_callers(conn, "format_tokens"))
+def main() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        project = os.path.join(tmp, "sample")
+        os.makedirs(project)
+        for name, code in SAMPLE.items():
+            with open(os.path.join(project, name), "w") as f:
+                f.write(code)
 
-conn.close()
-os.unlink(DB)
+        db = os.path.join(tmp, "quickstart.db")
+        result = index_project(project, db, force=True)
+        print(f"Indexed {result['indexed']} files | {result['symbols']} symbols "
+              f"| {result['edges']} edges")
+
+        conn = connect(db)
+        try:
+            print("\n--- Blast radius of 'format_tokens' (2 hops) ---")
+            print(query_blast(conn, "format_tokens", hops=2))
+            print("\n--- Callers of 'format_tokens' ---")
+            print(query_callers(conn, "format_tokens"))
+            print("\n--- Search 'report' ---")
+            print(query_search(conn, "report"))
+        finally:
+            conn.close()
+
+
+if __name__ == "__main__":
+    main()

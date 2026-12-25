@@ -1,8 +1,9 @@
 {
-  "mcp_servers": {
+  "_comment": "Example MCP client config. See docs/mcp.md for Claude Code, Cursor, and VS Code shapes.",
+  "mcpServers": {
     "codegraph": {
-      "command": ["python", "-m", "litecodegraph.mcp"],
-      "env": {}
+      "command": "python",
+      "args": ["-m", "litecodegraph.mcp"]
     }
   }
 }

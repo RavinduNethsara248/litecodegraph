@@ -1,1 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/RavinduNethsara248/litecodegraph/tree/main/docs
+    about: How it works, language support, MCP setup, and FAQ.
+  - name: FAQ
+    url: https://github.com/RavinduNethsara248/litecodegraph/blob/main/docs/faq.md
+    about: Common questions before opening an issue.
