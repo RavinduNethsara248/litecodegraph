@@ -21,7 +21,10 @@
 ```bash
 pip install litecodegraph        # or: pipx install litecodegraph
 
-codegraph index ~/my-project     # build the graph (SQLite, under ~/.codegraph/)
+cd ~/my-project                  # queries resolve the DB bound to this project
+codegraph index .                # build the graph (SQLite, under ~/.codegraph/)
+codegraph stats                  # files / symbols / edges in the index
+# Symbol names below are examples — use ones from your own project:
 codegraph blast format_tokens --hops 2   # what breaks if I change this?
 codegraph show run_pipeline      # source + callers + callees in one view
 codegraph search compress --json # FTS5 symbol search, machine-readable
@@ -35,9 +38,14 @@ codegraph search compress --json # FTS5 symbol search, machine-readable
 
 AI agents that navigate code by reading files one at a time waste tokens on
 discovery. `litecodegraph` pre-computes the answers, deterministically —
-same source in, same graph out. No embeddings, no probabilistic ranking,
-and no fabricated edges: when a call target can't be resolved honestly,
-there is no edge, rather than a guessed one.
+same source in, same graph out. No embeddings, no probabilistic ranking.
+Resolution is conservative in intent — many unresolvable targets produce
+no edge rather than a guessed one — but it is not yet a guarantee: some
+import-derived edges can still point at symbols that were not indexed
+(for example a renamed JS default import or an import of a missing
+module), and some unknown-receiver calls are attributed by a unique-name
+heuristic. Treat the graph as a strong, fast hint and verify before a
+refactor; closing those gaps is the current correctness roadmap.
 
 - **Who calls X?** — `codegraph callers X`
 - **What breaks if I change Y?** — `codegraph blast Y --hops N`
@@ -54,9 +62,11 @@ Indexed 28 files | 135 symbols | 364 edges | 0.13s → ./demo.db
 ```
 
 
-*Concept inspired by Google's SpannerCG. litecodegraph is a local,
-single-file reimagining of the idea — not affiliated with Google, and no
-claim of parity with a system built for monorepo scale.*
+*Concept inspired by Google's SpannerCG. SpannerCG can also run locally
+(Spanner Omni in Docker); litecodegraph's difference is that there is no
+Docker container or database service to run — just a pip install and a
+single SQLite file. Not affiliated with Google, and no claim of parity
+with a system built for monorepo scale.*
 
 ## Why not grep / Sourcegraph / embeddings?
 
@@ -65,9 +75,9 @@ claim of parity with a system built for monorepo scale.*
 | Setup | `pip install`, one `index` command | None | Hosted service / self-host deployment | Model + vector store pipeline |
 | Where your code goes | Nowhere — local SQLite file | Nowhere | A server (theirs or yours) | Wherever the model/store runs |
 | "Who calls X?" | Direct call-edge lookup | Text matches; you filter false positives | Yes — precise, cross-repo, at org scale | Approximate; similarity, not call edges |
-| Blast radius (N-hop) | Built in | Manual, hop by hop | Yes, via code intelligence | No |
+| Blast radius (N-hop) | Built in, over indexed call edges | Manual, hop by hop | Yes, via code intelligence | No |
 | Semantic / fuzzy "find code like…" | No — exact symbols + FTS5 | No | Partial | Yes — its real strength |
-| Deterministic | Yes — same source, same graph | Yes | Yes | No — model/ranking dependent |
+| Deterministic | Yes — same source, same graph | Yes | Yes | Implementation-dependent — a fixed model + corpus can be repeatable |
 | Languages | Python, JS/TS, Go, Rust (all ◐ Partial) | Anything text | Very broad | Anything embeddable |
 | Cost | Free, MIT | Free | Paid tiers for full features | API/compute cost |
 
@@ -115,6 +125,7 @@ automatically. From source:
 
 ```bash
 git clone https://github.com/RavinduNethsara248/litecodegraph
+cd litecodegraph
 pip install -e .
 ```
 
@@ -134,20 +145,23 @@ ready-to-paste configs for Claude Code, Cursor, and VS Code in
 ```mermaid
 flowchart LR
     SRC["Your project<br/>Python · JS/TS · Go · Rust"] --> TS["tree-sitter parsers"]
-    TS --> RES["Resolver<br/>imports, aliases, qualified IDs<br/>unresolvable → no edge"]
+    TS --> RES["Resolver<br/>imports, aliases, qualified IDs<br/>best-effort, ◐ Partial"]
     RES --> DB[("SQLite + FTS5<br/>~/.codegraph/&lt;project&gt;-&lt;root-hash&gt;.db")]
     DB --> CLI["codegraph CLI<br/>callers · blast · show · search"]
     DB --> MCP["MCP server (stdio)<br/>5 tools for AI agents"]
     DB --> EXP["export / diff<br/>JSON · GraphML · graph changes"]
 ```
 
-Indexing is one local pass (tree-sitter parse + SQLite batch inserts);
-queries are indexed SQLite lookups. Re-running `index` is incremental:
-unchanged files are skipped, but importers of a changed/new/deleted file
-are re-resolved transitively, so the result matches a force index.
-`codegraph watch` keeps the DB fresh by polling (no external deps), and
-`codegraph diff before.db after.db` reports new/removed symbols and
-edges between two indexes — handy in PR review.
+Indexing is local (tree-sitter parsing — some languages are parsed again
+to collect dependencies — plus SQLite batch inserts); queries are indexed
+SQLite lookups. Re-running `index` is incremental: unchanged files are
+skipped, and importers of a changed/new/deleted file are re-resolved
+transitively, aiming to match a force index; that equivalence is a
+design goal with known gaps, so `--force` remains the from-scratch
+rebuild when in doubt. `codegraph watch` keeps the DB fresh by polling
+(no external deps), and `codegraph diff before.db after.db` summarises
+two indexes — counts and capped samples of new/removed symbols and
+edges, plus per-file impact — handy in PR review.
 
 If your import names don't match your filesystem layout (monorepos,
 `src/` layouts), an import-prefix remap fixes resolution — see
@@ -170,7 +184,8 @@ Directions, not promises or dates:
   numbers can be claimed honestly (none are claimed today).
 - Deeper language coverage within the ◐ Partial honesty rule — e.g.
   JS/TS `require`/re-export edges, Rust wildcard `use`.
-- PyPI metadata polish (classifiers, project URLs) with the next release.
+- Graph-integrity hardening: endpoint validation so unresolved
+  references are reported separately instead of stored as edges.
 - A docs site, once the docs outgrow `docs/`.
 
 Deliberately out of scope: embeddings/semantic search (deterministic

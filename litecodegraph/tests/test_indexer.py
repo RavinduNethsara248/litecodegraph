@@ -73,36 +73,48 @@ def test_index_creates_call_edges(db):
 
 
 def test_query_callers(db):
-    """run_pipeline is called by main — verify the edge exists and is queryable."""
+    """run_pipeline is called by main — exact identity, parsed JSON.
+    (The old assertion accepted "No callers" as a pass.)"""
     conn, _ = db
-    result = query_callers(conn, "run_pipeline")
-    assert "main" in result or "No callers" in result
+    result = json.loads(query_callers(conn, "run_pipeline", as_json=True))
+    assert result["callers"] == [{
+        "id": "src/main.py::run_pipeline",
+        "file": "src/main.py",
+        "line_start": 4,
+        "callers": ["main in src/main.py"],
+    }], result
 
 
 def test_query_blast(db):
     conn, _ = db
-    result = query_blast(conn, "run_pipeline", hops=1)
-    assert "main" in result or "1-hop" in result
+    result = json.loads(query_blast(conn, "run_pipeline", hops=1,
+                                     as_json=True))
+    assert result["target"] == "src/main.py::run_pipeline", result
+    assert result["hops"] == {"1": ["main"]}, result
 
 
 def test_query_search_fts(db):
     conn, _ = db
-    result = query_search(conn, "compress")
-    assert "compress" in result
+    result = json.loads(query_search(conn, "compress", as_json=True))
+    assert any(row["id"] == "lib/utils.py::compress"
+               and row["name"] == "compress" for row in result), result
 
 
 def test_query_stats(db):
     conn, _ = db
-    result = query_stats(conn)
-    assert "Files" in result
-    assert "Symbols" in result
-    assert "Edges" in result
+    result = json.loads(query_stats(conn, as_json=True))
+    assert result["files"] == 5, result
+    assert result["symbols"] > 10, result
+    assert result["edges"] >= 2, result
+    assert result["project_root"], result
 
 
 def test_query_show(db):
     conn, _ = db
-    result = query_show(conn, "format_tokens")
-    assert "format_tokens" in result
+    result = json.loads(query_show(conn, "format_tokens", as_json=True))
+    assert result["symbol"] == "lib/utils.py::format_tokens", result
+    assert "def format_tokens" in result["source"], result
+    assert "run_pipeline in src/main.py" in result["callers"], result
 
 
 def test_index_returns_dict(db):
@@ -182,7 +194,8 @@ def test_go_intra_file_method_call():
 
 
 def test_rust_use_import_call():
-    """Rust: use helper::square; makes square() resolve to helper.rs."""
+    """Rust: mod helper; + use helper::square; (valid two-file module,
+    pub fn in helper.rs) makes square() resolve to helper.rs."""
     db = tempfile.mktemp(suffix=".db")
     index_project(RUST_FIXTURES, db, force=True)
     conn = connect(db)
@@ -209,27 +222,61 @@ def test_export_json(db):
 
 
 def test_export_graphml(db):
+    """GraphML must parse as XML, with one node per symbol and one
+    edge per stored edge whose endpoints both exist."""
+    import xml.etree.ElementTree as ET
     conn, _ = db
     db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    symbol_ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+    stored_edges = conn.execute(
+        "SELECT from_id, to_id FROM edges").fetchall()
     conn.close()
     out = export_graph(db_path, fmt="graphml")
-    assert out.startswith("<?xml")
-    assert "<graphml" in out
-    assert "<edge " in out
+    root = ET.fromstring(out)
+    ns = {"g": "http://graphml.graphdrawing.org/xmlns"}
+    nodes = root.findall(".//g:node", ns)
+    edges = root.findall(".//g:edge", ns)
+    assert len(nodes) == len(symbol_ids), (len(nodes), len(symbol_ids))
+    node_ids = {n.get("id") for n in nodes}
+    assert len(node_ids) == len(nodes), "duplicate node ids"
+    for node in nodes:
+        keys = {d.get("key") for d in node}
+        assert {"kind", "file"} <= keys, keys
+    expected_edges = [(f, t) for f, t in stored_edges
+                      if f in symbol_ids and t in symbol_ids]
+    assert len(edges) == len(expected_edges), (
+        len(edges), len(expected_edges))
+    for edge in edges:
+        assert edge.get("source") in node_ids, edge.attrib
+        assert edge.get("target") in node_ids, edge.attrib
 
 
-def test_watch_once_detects_change():
-    import shutil, tempfile as _tf
-    proj = _tf.mkdtemp()
-    with open(os.path.join(proj, "x.py"), "w") as f:
-        f.write("def alpha():\n    return 1\n")
-    db_path = os.path.join(proj, "w.db")
-    reindexes = watch_project(proj, db_path=db_path, interval=0.2, once=True, quiet=True)
+def test_watch_once_detects_change(tmp_path, monkeypatch):
+    """Watch must react to a change made during the poll interval:
+    exactly one reindex, old symbol gone, new symbol present.
+    (The old test never changed a file, so the initial index alone
+    satisfied it.)"""
+    import time as _time
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    target = proj / "x.py"
+    target.write_text("def alpha():\n    return 1\n")
+    db_path = str(tmp_path / "w.db")
+
+    def edit_during_poll(_seconds):
+        target.write_text("def beta():\n    return 2\n")
+        later = _time.time() + 10
+        os.utime(target, (later, later))
+
+    monkeypatch.setattr(_time, "sleep", edit_during_poll)
+    reindexes = watch_project(str(proj), db_path=db_path, interval=0.2,
+                              once=True, quiet=True)
+    assert reindexes == 1
     conn = connect(db_path)
-    names = {r[0] for r in conn.execute("SELECT name FROM symbols WHERE kind='function'")}
+    names = {r[0] for r in conn.execute(
+        "SELECT name FROM symbols WHERE kind='function'")}
     conn.close()
-    assert "alpha" in names
-    shutil.rmtree(proj)
+    assert names == {"beta"}, names
 
 
 # ── re-export following ────────────────────────────────────────────────────────
@@ -1589,7 +1636,10 @@ def test_incremental_rust_target_change_re_resolves_caller(tmp_path):
         "src/main.rs": ("use crate::helper::square;\n"
                         "fn main() { square(1); }\n"),
     })
+    edges, _ = _edges_and_ids(conn)
     conn.close()
+    # The edge must exist first, or "it disappeared" proves nothing.
+    assert ("src/main.rs::main", "src/helper.rs::square") in edges, edges
     (proj / "src" / "helper.rs").write_text(
         "pub fn renamed(n: i32) -> i32 { n * n }\n")
     index_project(str(proj), db)  # incremental, caller unchanged
@@ -1616,8 +1666,10 @@ def test_blast_cycle_reports_each_node_once(tmp_path):
 
 
 def test_blast_wide_fanin_chunks_placeholders(tmp_path):
-    """1200 direct callers: the IN list is chunked, so blast neither
-    hits SQLite's bound-variable cap nor drops callers."""
+    """1200 direct callers plus 1200 upstream callers, two hops: at
+    hop 2 the IN-list frontier is the full 1200-wide first hop, so
+    the placeholder chunking (500 per query) is really exercised —
+    a one-hop version only ever queries a frontier of one."""
     db = str(tmp_path / "t.db")
     conn = connect(db)
     conn.execute(
@@ -1625,11 +1677,72 @@ def test_blast_wide_fanin_chunks_placeholders(tmp_path):
         "('m.py::target', 'target', 'function', 'm.py', 1, 1)")
     conn.executemany(
         "INSERT INTO symbols VALUES (?, ?, 'function', 'm.py', 1, 1)",
-        [(f"m.py::c{i}", f"c{i}") for i in range(1200)])
+        [(f"m.py::c{i}", f"c{i}") for i in range(1200)]
+        + [(f"m.py::u{i}", f"u{i}") for i in range(1200)])
     conn.executemany(
         "INSERT INTO edges VALUES (?, 'm.py::target', 'calls')",
         [(f"m.py::c{i}",) for i in range(1200)])
+    conn.executemany(
+        "INSERT INTO edges VALUES (?, ?, 'calls')",
+        [(f"m.py::u{i}", f"m.py::c{i}") for i in range(1200)])
     conn.commit()
-    blast = json.loads(query_blast(conn, "target", hops=1, as_json=True))
+    blast = json.loads(query_blast(conn, "target", hops=2, as_json=True))
     conn.close()
     assert len(blast["hops"]["1"]) == 1200, blast["hops"].keys()
+    hop2 = set(blast["hops"]["2"])
+    assert len(hop2) == 1200, len(hop2)
+    # Callers beyond the first and second 500-wide chunks survive.
+    assert {"u0", "u499", "u500", "u999", "u1000", "u1199"} <= hop2
+
+
+# ── README hero quickstart + example quickstart (CI01/UI01) ──────────────────
+
+def test_readme_hero_quickstart_sequence(tmp_path, monkeypatch, capsys):
+    """The README hero sequence, as written: cd into the project,
+    `index .`, then stats/blast/show/search with no --db. DB binding
+    resolves every query to this project's DB; before the fix the
+    example indexed ~/my-project and queried from the caller's cwd,
+    which binding (correctly) refuses."""
+    import sys
+    from litecodegraph.cli import main as cli_main
+
+    proj = tmp_path / "my-project"
+    proj.mkdir()
+    (proj / "utils.py").write_text(
+        "def compress(text):\n    return ' '.join(text.split())\n\n"
+        "def format_tokens(text):\n    return f'[{text}]'\n")
+    (proj / "main.py").write_text(
+        "from utils import compress, format_tokens\n\n"
+        "def run_pipeline(text):\n"
+        "    return format_tokens(compress(text))\n\n"
+        "def main():\n    print(run_pipeline('hello world'))\n")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(proj)
+
+    def run(*argv):
+        monkeypatch.setattr(sys, "argv", ["codegraph", *argv])
+        cli_main()
+        return capsys.readouterr().out
+
+    assert "Indexed 2 files" in run("index", ".")
+    assert "Files: 2" in run("stats")
+    blast = run("blast", "format_tokens", "--hops", "2")
+    assert "run_pipeline" in blast and "main" in blast, blast
+    show = run("show", "run_pipeline")
+    assert "def run_pipeline" in show, show
+    search = json.loads(run("search", "compress", "--json"))
+    assert any(row["name"] == "compress" for row in search), search
+
+
+def test_example_quickstart_runs(capsys):
+    """examples/demo/quickstart.py is executed by the suite (the
+    0.5.1 changelog claimed CI ran it; it did not)."""
+    import runpy
+    from pathlib import Path
+    quickstart = (Path(__file__).resolve().parents[2]
+                  / "examples" / "demo" / "quickstart.py")
+    runpy.run_path(str(quickstart), run_name="__main__")
+    out = capsys.readouterr().out
+    assert "Indexed 2 files" in out, out
+    assert "Blast radius of 'format_tokens'" in out, out
+    assert "report" in out, out
