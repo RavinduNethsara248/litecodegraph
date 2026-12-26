@@ -90,7 +90,15 @@ Symbols are identified by qualified IDs:
 
 `callers`/`blast`/`show`/`search` accept a bare name (`run`), a
 qualified name (`A.run`, partial `Inner.deep` included), or a full ID
-(`mod.py::A.run`). `blast` also accepts a file path as its target.
+(`mod.py::A.run`). `blast` also accepts a file path as its target:
+it seeds every declaration in the file (plus its `@module`
+node, listed as `seed_ids` in JSON), so callers of any
+declaration are reported; intra-file callers are seeds, not
+affected nodes. A target that is neither a symbol nor an
+indexed file is an error, not an empty result. JSON output
+carries canonical full IDs everywhere (`blast` hops,
+`callers`, `show` callers/callees/extends); only the text
+rendering shortens them for display.
 
 ### Ambiguity is reported, never narrowed
 
@@ -146,6 +154,22 @@ qualified name or full ID to pick one.
   resolve to the names `mod` actually exports (its literal `__all__`,
   or public top-level names when it has none) — names it does not
   export get no edge.
+- JS/TS imports resolve through the target file's export
+  table: default imports under any alias, re-export and
+  `export *` chains (past 100 hops, or when a target's
+  export table cannot be read, `ambiguous_symbol` — never
+  a by-name edge to an intermediate/local symbol),
+  type-only imports/exports as `missing_symbol` (no
+  runtime value exists to call — including a type-only
+  declaration export shadowing a same-named local, and
+  TS type-only syntax in a `.js` file, which is then
+  parsed as TypeScript), and extensionless
+  specifiers with exactly
+  one eligible indexed candidate file (several is
+  `ambiguous_symbol`, none is `missing_module`). Go bare and
+  known-type calls resolve to sibling files of the same
+  package. Python re-exports are module-level only. See
+  [languages.md](languages.md) for the exact limits.
 - Blast radius reports each caller once, at its shortest hop, so call
   cycles do not repeat nodes across hops.
 
@@ -167,10 +191,10 @@ the same way, and stored edges/unresolved rows are revalidated
 (demoted/promoted) before commit. A differential test checks
 incremental == force tables after every step of a multi-language
 edit/delete/rename/recreate sequence; that is evidence for the
-covered constructs, not a universal guarantee (known resolver
-gaps remain, e.g. extensionless JS/TS imports and Go sibling-file
-calls), so use `--force` for a from-scratch rebuild when in
-doubt.
+covered constructs (including extensionless JS/TS imports,
+JS/Python re-export facades, and Go sibling-package and
+module-root calls), not a universal guarantee, so use
+`--force` for a from-scratch rebuild when in doubt.
 
 Symlinks: directory symlinks are never followed. A file symlink
 whose target resolves inside the project root is indexed under

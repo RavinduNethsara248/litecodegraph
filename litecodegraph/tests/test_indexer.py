@@ -81,7 +81,7 @@ def test_query_callers(db):
         "id": "src/main.py::run_pipeline",
         "file": "src/main.py",
         "line_start": 4,
-        "callers": ["main in src/main.py"],
+        "callers": ["src/main.py::main"],
     }], result
 
 
@@ -90,7 +90,7 @@ def test_query_blast(db):
     result = json.loads(query_blast(conn, "run_pipeline", hops=1,
                                      as_json=True))
     assert result["target"] == "src/main.py::run_pipeline", result
-    assert result["hops"] == {"1": ["main"]}, result
+    assert result["hops"] == {"1": ["src/main.py::main"]}, result
 
 
 def test_query_search_fts(db):
@@ -114,7 +114,7 @@ def test_query_show(db):
     result = json.loads(query_show(conn, "format_tokens", as_json=True))
     assert result["symbol"] == "lib/utils.py::format_tokens", result
     assert "def format_tokens" in result["source"], result
-    assert "run_pipeline in src/main.py" in result["callers"], result
+    assert "src/main.py::run_pipeline" in result["callers"], result
 
 
 def test_index_returns_dict(db):
@@ -640,7 +640,7 @@ def test_old_db_auto_force_reindex():
     assert result["indexed"] == 1, result
     assert "mod.py::ghost" not in ids, ids
     assert "mod.py::A.run" in ids and "mod.py::B.run" in ids, ids
-    assert version is not None and version[0] == "3"
+    assert version is not None and version[0] == "4"
 
 
 def test_explicit_container_mismatch_no_fallback():
@@ -1670,10 +1670,11 @@ def test_blast_cycle_reports_each_node_once(tmp_path):
     })
     blast = json.loads(query_blast(conn, "a", hops=5, as_json=True))
     conn.close()
-    assert blast["hops"]["1"] == ["b"], blast
-    assert blast["hops"]["2"] == ["c"], blast
+    assert blast["hops"]["1"] == ["m.py::b"], blast
+    assert blast["hops"]["2"] == ["m.py::c"], blast
     seen = [n for hop in blast["hops"].values() for n in hop]
-    assert len(seen) == len(set(seen)) and "a" not in seen, blast
+    assert len(seen) == len(set(seen)) \
+        and "m.py::a" not in seen, blast
 
 
 def test_blast_wide_fanin_chunks_placeholders(tmp_path):
@@ -1704,7 +1705,8 @@ def test_blast_wide_fanin_chunks_placeholders(tmp_path):
     hop2 = set(blast["hops"]["2"])
     assert len(hop2) == 1200, len(hop2)
     # Callers beyond the first and second 500-wide chunks survive.
-    assert {"u0", "u499", "u500", "u999", "u1000", "u1199"} <= hop2
+    assert {"m.py::u0", "m.py::u499", "m.py::u500",
+            "m.py::u999", "m.py::u1000", "m.py::u1199"} <= hop2
 
 
 # ── README hero quickstart + example quickstart (CI01/UI01) ──────────────────
@@ -2475,9 +2477,11 @@ def _assert_no_dangling(conn):
 
 
 def test_dangling_candidates_land_in_unresolved_not_edges(tmp_path):
-    """C01: JS default-import rename and Python missing-module
-    imports produce no dangling edge; both are stored unresolved
-    with reasons, and stats/export surface them separately."""
+    """C01/G02: a JS default-import rename resolves through the
+    target's export table (never a dangling phantom alias edge),
+    and a Python missing-module import is stored unresolved
+    with its reason; stats/export surface unresolved rows
+    separately."""
     from litecodegraph.core import export_graph
     proj, db, conn = _index_files(tmp_path, {
         "math.js": "export default function calculate(x) "
@@ -2494,11 +2498,11 @@ def test_dangling_candidates_land_in_unresolved_not_edges(tmp_path):
     assert not any(to in ("math.js::transform",
                           "missing_module.py::calculate")
                    for _f, to, _k, _o in edges), edges
-    assert ("app.js::run", "math.js::transform", "calls",
-            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::run", "math.js::calculate", "calls",
+            "app.js") in edges, edges
     assert ("main.py::run", "missing_module.py::calculate", "calls",
             "missing_module", "main.py") in unresolved, unresolved
-    assert stats["unresolved"] == len(unresolved) >= 2, stats
+    assert stats["unresolved"] == len(unresolved) >= 1, stats
     assert stats["unresolved_reasons"]["missing_module"] >= 1
     exported = json.loads(export_graph(db, fmt="json"))
     assert exported["unresolved_edges"], exported
@@ -2887,7 +2891,7 @@ def test_v052_db_index_upgrade_rebuilds_to_current_ids(tmp_path):
     ).fetchone()[0]
     _assert_no_dangling(conn)
     conn.close()
-    assert version == "3"
+    assert version == "4"
     assert "mod.py::@module" in ids and "mod.py::file" not in ids
     assert ("app.py::main", "missing.py::gone", "calls",
             "missing_module", "app.py") in unresolved, unresolved
@@ -3025,6 +3029,28 @@ def test_incremental_equals_force_across_edit_sequence(tmp_path):
         "cmd/app/main.go": ("package main\n\n"
                             "import demo \"example.com/demo\"\n\n"
                             "func main() { demo.RootCompute() }\n"),
+        # PR C constructs: extensionless JS import, JS
+        # re-export facade, Go sibling package, Python
+        # nested-import facade.
+        "widget.ts": "export function render() { return 1; }\n",
+        "screen.tsx": ("import { render } from \"./widget\";\n"
+                       "export function run() "
+                       "{ return render(); }\n"),
+        "core.js": "export function calc(x) { return x; }\n",
+        "facade.js": 'export { calc } from "./core.js";\n',
+        "usefacade.js": ("import { calc } from \"./facade.js\";\n"
+                         "export function run() "
+                         "{ return calc(1); }\n"),
+        "server/handler.go": ("package server\n\n"
+                              "func Handle() { Validate() }\n"),
+        "server/validate.go": ("package server\n\n"
+                               "func Validate() {}\n"),
+        "impl.py": "def calculate():\n    return 1\n",
+        "pyfacade.py": ("def initialize():\n"
+                        "    from impl import calculate\n"
+                        "    return calculate()\n"),
+        "pyapp.py": ("from pyfacade import calculate\n\n"
+                     "def run():\n    return calculate()\n"),
     }
     for name, text in files.items():
         path = proj / name
@@ -3077,6 +3103,30 @@ def test_incremental_equals_force_across_edit_sequence(tmp_path):
     (proj / "compute.go").write_text(
         "package demo\n\nfunc RootRenamed() int { return 1 }\n")
     check("rename go module-root package symbol")
+    (proj / "server/validate.go").write_text(
+        "package server\n\nfunc Validate2() {}\n")
+    check("rename go sibling symbol")
+    os.unlink(proj / "server/validate.go")
+    check("delete go sibling file")
+    (proj / "server/validate.go").write_text(
+        files["server/validate.go"])
+    check("recreate go sibling file")
+    (proj / "widget.js").write_text(
+        "export function render() { return 2; }\n")
+    check("extensionless import becomes ambiguous")
+    os.unlink(proj / "widget.js")
+    check("extensionless ambiguity removed")
+    os.rename(proj / "widget.ts", proj / "widget.tsx")
+    check("extensionless target changes extension")
+    (proj / "core.js").write_text(
+        "export function calc2(x) { return x; }\n")
+    check("rename js re-export source symbol")
+    (proj / "pyfacade.py").write_text(
+        "from impl import calculate\n")
+    check("python facade nested import becomes module-level")
+    (proj / "impl.py").write_text(
+        "def calculate2():\n    return 1\n")
+    check("rename python re-export source symbol")
 
 
 def test_queries_and_diff_report_unresolved_additively(tmp_path):
@@ -5522,3 +5572,1118 @@ def test_js_branching_container_fast_and_unresolved(tmp_path):
     assert {(frm, target) for frm, target, _k, owner in edges
             if target == "branch.js::Widget.stat"} == \
         {("branch.js::later", "branch.js::Widget.stat")}, edges
+
+
+# ── resolver quality (PR C): G02/G04/G05/G10, C05/C10 ───────────────────────
+
+def test_js_default_import_resolves_through_export_table(tmp_path):
+    """G02: a default import under any alias resolves to the
+    exported symbol (named, anonymous, identifier, and
+    `export {x as default}` forms, class methods included);
+    no default export is missing_symbol, never an alias guess."""
+    _, _, conn = _index_files(tmp_path, {
+        "math.js": "export default function calculate(x) "
+                   "{ return x * 2; }\n",
+        "anon.js": "export default (x) => x * 3;\n",
+        "ident.js": ("function calc(x) { return x; }\n"
+                     "export default calc;\n"),
+        "brace.js": ("function calc(x) { return x; }\n"
+                     "export { calc as default };\n"),
+        "widget.js": ("export default class Widget {\n"
+                      "  send() { return 1; }\n}\n"),
+        "nodefault.js": "export function other() { return 1; }\n",
+        "app.js": (
+            'import transform from "./math.js";\n'
+            'import anon from "./anon.js";\n'
+            'import viaIdent from "./ident.js";\n'
+            'import viaBrace from "./brace.js";\n'
+            'import W from "./widget.js";\n'
+            'import missing from "./nodefault.js";\n'
+            "export function run() {\n"
+            "  const w = new W(); w.send();\n"
+            "  return transform(1) + anon(1) + viaIdent(1)\n"
+            "       + viaBrace(1) + missing(1);\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for target in ("math.js::calculate", "anon.js::default",
+                   "ident.js::calc", "brace.js::calc",
+                   "widget.js::Widget.send"):
+        assert ("app.js::run", target, "calls", "app.js") \
+            in edges, edges
+    assert not any(to.startswith("app.js") or "transform" in to
+                   for _f, to, _k, _o in edges), edges
+    assert ("app.js::run", "nodefault.js::default", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+
+
+def test_js_extensionless_imports_enumerate_candidates(tmp_path):
+    """G04: extensionless specifiers resolve to the one
+    eligible indexed file (any extension, or index file);
+    several eligible files is ambiguous_symbol, none is
+    missing_module, and an explicit extension is exact."""
+    _, _, conn = _index_files(tmp_path, {
+        "a/widget.tsx": "export function render() { return 1; }\n",
+        "a/screen.tsx": (
+            'import { render } from "./widget";\n'
+            "export function run() { return render(); }\n"),
+        "b/widget/index.ts":
+            "export function render() { return 1; }\n",
+        "b/screen.js": (
+            'import { render } from "./widget";\n'
+            "export function run() { return render(); }\n"),
+        "c/widget.ts": "export function render() { return 1; }\n",
+        "c/widget.js": "export function render() { return 2; }\n",
+        "c/screen.tsx": (
+            'import { render } from "./widget";\n'
+            "export function run() { return render(); }\n"),
+        "d/screen.tsx": (
+            'import { render } from "./widget";\n'
+            "export function run() { return render(); }\n"),
+        "e/widget.ts": "export function render() { return 1; }\n",
+        "e/screen.ts": (
+            'import { render } from "./widget.js";\n'
+            "export function run() { return render(); }\n"),
+        "f/math.ts":
+            "export default function calculate(x) { return x; }\n",
+        "f/app.js": (
+            'import transform from "./math";\n'
+            "export function run() { return transform(1); }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("a/screen.tsx::run", "a/widget.tsx::render",
+            "calls", "a/screen.tsx") in edges, edges
+    assert ("b/screen.js::run", "b/widget/index.ts::render",
+            "calls", "b/screen.js") in edges, edges
+    assert ("f/app.js::run", "f/math.ts::calculate",
+            "calls", "f/app.js") in edges, edges
+    assert ("c/screen.tsx::run", "c/widget::render", "calls",
+            "ambiguous_symbol", "c/screen.tsx") \
+        in unresolved, unresolved
+    assert ("d/screen.tsx::run", "d/widget::render", "calls",
+            "missing_module", "d/screen.tsx") \
+        in unresolved, unresolved
+    # Explicit .js does not fall back to the .ts source.
+    assert ("e/screen.ts::run", "e/widget.js::render", "calls",
+            "missing_module", "e/screen.ts") \
+        in unresolved, unresolved
+
+
+def test_js_reexports_and_namespace_extensionless(tmp_path):
+    """Re-export chains (named, default-as-named, star) and
+    extensionless namespace imports resolve to the defining
+    symbol; two star sources exporting one name is ambiguous."""
+    _, _, conn = _index_files(tmp_path, {
+        "core.js": ("export function calc(x) { return x; }\n"
+                    "export default function main(x) "
+                    "{ return x; }\n"),
+        "facade.js": 'export { calc } from "./core.js";\n',
+        "facade2.js":
+            'export { default as calc } from "./core.js";\n',
+        "facade3.js": 'export * from "./core.js";\n',
+        "utils.ts": "export function compute() { return 1; }\n",
+        "other.js": "export function calc(x) { return x; }\n",
+        "facade4.js": ('export * from "./core.js";\n'
+                       'export * from "./other.js";\n'),
+        "app.js": (
+            'import { calc } from "./facade.js";\n'
+            'import { calc as calc2 } from "./facade2.js";\n'
+            'import { calc as calc3 } from "./facade3.js";\n'
+            'import { calc as calc4 } from "./facade4.js";\n'
+            'import * as utils from "./utils";\n'
+            "export function run() {\n"
+            "  return calc(1) + calc2(1) + calc3(1)\n"
+            "       + calc4(1) + utils.compute();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "core.js::calc", "calls",
+            "app.js") in edges, edges
+    assert ("app.js::run", "core.js::main", "calls",
+            "app.js") in edges, edges
+    assert ("app.js::run", "utils.ts::compute", "calls",
+            "app.js") in edges, edges
+    assert ("app.js::run", "facade4.js::calc", "calls",
+            "ambiguous_symbol", "app.js") in unresolved, unresolved
+
+
+def test_go_sibling_package_calls(tmp_path):
+    """G05: bare calls, known-type methods, and type-named
+    methods resolve to sibling files of the same package;
+    a different package in the directory, a _test.go-only
+    declaration, and a shadowed name never resolve, and a
+    missing name is recorded missing_symbol (builtins are
+    not recorded, a sibling builtin shadow is)."""
+    _, _, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "server/handler.go": (
+            "package server\n\n"
+            "func Handle() {\n"
+            "    Validate()\n"
+            "    h := &Handler{}\n"
+            "    h.Serve()\n"
+            "    Handler.Serve()\n"
+            "    println(1)\n"
+            "    len(\"x\")\n"
+            "    Missing()\n"
+            "}\n"
+            "func Shadowed() {\n"
+            "    Validate := func() {}\n"
+            "    Validate()\n"
+            "}\n"),
+        "server/validate.go": (
+            "package server\n\n"
+            "func Validate() {}\n"
+            "type Handler struct{}\n"
+            "func (h *Handler) Serve() {}\n"
+            "func len(s string) int { return 0 }\n"),
+        "server/extra_test.go": (
+            "package server\n\nfunc TestOnly() {}\n"),
+        "server/caller.go": (
+            "package server\n\n"
+            "func CallTest() { TestOnly() }\n"),
+        "other/a.go": (
+            "package other\n\nfunc Run() { Validate() }\n"),
+        "other/b.go": (
+            "package different\n\nfunc Validate() {}\n"),
+        "server/generic.go": (
+            "package server\n\n"
+            "type Servicer interface{ Serve() }\n"
+            "func Run[T Servicer](h T) { h.Serve() }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("server/handler.go::Handle",
+            "server/validate.go::Validate", "calls",
+            "server/handler.go") in edges, edges
+    assert ("server/handler.go::Handle",
+            "server/validate.go::Handler::Serve", "calls",
+            "server/handler.go") in edges, edges
+    # Sibling declaration shadowing the builtin resolves.
+    assert ("server/handler.go::Handle",
+            "server/validate.go::len", "calls",
+            "server/handler.go") in edges, edges
+    assert ("server/handler.go::Handle", "Missing", "calls",
+            "missing_symbol", "server/handler.go") \
+        in unresolved, unresolved
+    assert ("server/handler.go::Shadowed", "Validate",
+            "calls", "unknown_receiver", "server/handler.go") \
+        in unresolved, unresolved
+    assert ("server/caller.go::CallTest", "TestOnly", "calls",
+            "missing_symbol", "server/caller.go") \
+        in unresolved, unresolved
+    assert ("other/a.go::Run", "Validate", "calls",
+            "missing_symbol", "other/a.go") in unresolved, \
+        unresolved
+    # A generic type parameter is not a package type: no
+    # sibling lookup, no missing_symbol verdict for type T
+    # (the unknown receiver is noise-gated here because
+    # Serve is not a known declaration in the file).
+    assert not any(frm == "server/generic.go::Run"
+                   for frm, _t, _k, _o in edges), edges
+    assert not any(frm == "server/generic.go::Run"
+                   and reason == "missing_symbol"
+                   for frm, _raw, _k, reason, _o
+                   in unresolved), unresolved
+    # The plain builtin is neither an edge nor unresolved.
+    assert not any(raw == "println"
+                   for _f, raw, _k, _r, _o in unresolved), \
+        unresolved
+
+
+def test_python_reexport_module_level_only(tmp_path):
+    """G10: only module-level imports are re-exports.  Nested
+    (function/class) imports do not redirect another file's
+    reference; a later module-level binding shadows an
+    earlier re-export and vice versa."""
+    _, _, conn = _index_files(tmp_path, {
+        "impl.py": "def calculate():\n    return 1\n",
+        "nested.py": ("def initialize():\n"
+                      "    from impl import calculate\n"
+                      "    return calculate()\n"),
+        "classbody.py": ("class C:\n"
+                         "    from impl import calculate\n"),
+        "facade.py": "from impl import calculate\n",
+        "alias.py": "from impl import calculate as calc\n",
+        "shadowed.py": ("from impl import calculate\n\n"
+                        "def calculate():\n    return 2\n"),
+        "overridden.py": ("def calculate():\n    return 2\n\n"
+                          "from impl import calculate\n"),
+        "app.py": (
+            "from nested import calculate as a\n"
+            "from classbody import calculate as b\n"
+            "from facade import calculate as c\n"
+            "from alias import calc as d\n"
+            "from shadowed import calculate as e\n"
+            "from overridden import calculate as f\n\n"
+            "def run():\n"
+            "    return a() + b() + c() + d() + e() + f()\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # The nested import still resolves inside its own function.
+    assert ("nested.py::initialize", "impl.py::calculate",
+            "calls", "nested.py") in edges, edges
+    assert ("app.py::run", "impl.py::calculate", "calls",
+            "app.py") in edges, edges
+    assert ("app.py::run", "shadowed.py::calculate", "calls",
+            "app.py") in edges, edges
+    assert ("app.py::run", "nested.py::calculate", "calls",
+            "missing_symbol", "app.py") in unresolved, unresolved
+    assert ("app.py::run", "classbody.py::calculate", "calls",
+            "missing_symbol", "app.py") in unresolved, unresolved
+    # overridden.py's import is the final binding, so f()
+    # edges to impl, not to the shadowed local definition:
+    # exactly the impl edge above covers c/d/f, and no edge
+    # to overridden.py::calculate exists.
+    assert not any(to == "overridden.py::calculate"
+                   for _f, to, _k, _o in edges), edges
+
+
+def test_file_blast_seeds_declarations_and_json_full_ids(tmp_path):
+    """C05/C10: blast on a file seeds every declaration in
+    it; JSON hops/callers/show carry canonical full IDs; an
+    unknown blast target is an error, not empty success."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": ("def helper():\n    return 1\n\n"
+                   "def other():\n    return helper()\n"),
+        "app.py": ("from lib import helper\n\n"
+                   "def run():\n    return helper()\n\n"
+                   "def top():\n    return run()\n"),
+    })
+    blast = json.loads(query_blast(conn, "lib.py", hops=2,
+                                   as_json=True))
+    assert blast["target"] == "lib.py::@module", blast
+    assert blast["seed_ids"] == ["lib.py::@module",
+                                  "lib.py::helper",
+                                  "lib.py::other"], blast
+    # Intra-file caller (other) is a seed, not affected.
+    assert blast["hops"] == {"1": ["app.py::run"],
+                              "2": ["app.py::top"]}, blast
+    callers = json.loads(query_callers(conn, "helper",
+                                       as_json=True))
+    assert callers["callers"][0]["callers"] == [
+        "app.py::run", "lib.py::other"], callers
+    shown = json.loads(query_show(conn, "run", as_json=True))
+    assert shown["callers"] == ["app.py::top"], shown
+    assert shown["callees"] == ["lib.py::helper"], shown
+    missing = json.loads(query_blast(conn, "nope.py",
+                                     as_json=True))
+    assert "error" in missing, missing
+    assert "No symbol or file" in query_blast(conn, "nope.py")
+    conn.close()
+
+
+def test_go_package_clause_parsed_not_regex(tmp_path):
+    """The package clause comes from the parse tree: a block
+    comment mentioning `package server` before the real
+    `package other` must not fabricate sibling or
+    cross-package edges, and a >8KB header comment must not
+    lose a real sibling."""
+    _, _, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "server/a.go": ("package server\n\n"
+                        "func Handle() { Validate() }\n"),
+        "server/b.go": ("/*\npackage server\n*/\n"
+                        "package other\n\nfunc Validate() {}\n"),
+        "app/main.go": (
+            "package main\n\n"
+            'import "example.com/demo/server"\n\n'
+            "func main() { server.Validate() }\n"),
+        "app2/main.go": (
+            "package main\n\n"
+            'import server "example.com/demo/server"\n\n'
+            "func main() { server.Validate() }\n"),
+        "big/a.go": ("package big\n\n"
+                     "func Handle() { Validate() }\n"),
+        "big/b.go": ("/*" + "x" * 9000 + "*/\n"
+                     "package big\n\nfunc Validate() {}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert not any(to == "server/b.go::Validate" and
+                   frm in ("server/a.go::Handle",
+                           "app/main.go::main")
+                   for frm, to, _k, _o in edges), edges
+    assert ("server/a.go::Handle", "Validate", "calls",
+            "missing_symbol", "server/a.go") in unresolved, \
+        unresolved
+    assert ("app/main.go::main", "example.com/demo/server::Validate",
+            "calls", "missing_symbol", "app/main.go") \
+        in unresolved, unresolved
+    assert ("big/a.go::Handle", "big/b.go::Validate", "calls",
+            "big/a.go") in edges, edges
+    # An explicit alias makes the selector valid whatever the
+    # real package clause says.
+    assert ("app2/main.go::main", "server/b.go::Validate",
+            "calls", "app2/main.go") in edges, edges
+
+
+def test_go_promoted_and_interface_methods_documented_limit(tmp_path):
+    """Documented limit: promoted methods (embedded fields)
+    and interface-typed receivers do not resolve; they are
+    recorded missing_symbol, never guessed."""
+    _, _, conn = _index_files(tmp_path, {
+        "server/a.go": (
+            "package server\n\n"
+            "type Base struct{}\n"
+            "func (b Base) Serve() {}\n"
+            "type Handler struct{ Base }\n"
+            "type Servicer interface{ Serve() }\n"
+            "func Run(h Handler, s Servicer) {\n"
+            "    h.Serve()\n    s.Serve()\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert not any(frm == "server/a.go::Run"
+                   for frm, _t, _k, _o in edges), edges
+    assert ("server/a.go::Run", "h.Serve", "calls",
+            "missing_symbol", "server/a.go") in unresolved, \
+        unresolved
+    assert ("server/a.go::Run", "s.Serve", "calls",
+            "missing_symbol", "server/a.go") in unresolved, \
+        unresolved
+
+
+def test_python_conditional_reexports_are_ambiguous(tmp_path):
+    """Conditional module-level import bindings never redirect
+    to the fallback/last branch: try/except and if/else with
+    differing targets, a lone `if False:` import, and a
+    conditional import competing with a local def are all
+    ambiguous_symbol.  A later unconditional binding (or a
+    conditional re-import of the unconditional target) still
+    resolves."""
+    proj, db, conn = _index_files(tmp_path, {
+        "impl.py": "def calculate():\n    return 1\n",
+        "fallback.py": "def calculate():\n    return 2\n",
+        "tryfacade.py": (
+            "try:\n    from impl import calculate\n"
+            "except ImportError:\n"
+            "    from fallback import calculate\n"),
+        "iffacade.py": (
+            "import sys\n"
+            "if sys.version_info > (3, 0):\n"
+            "    from impl import calculate\n"
+            "else:\n    from fallback import calculate\n"),
+        "falsefacade.py": (
+            "if False:\n    from impl import calculate\n"),
+        "condthenlocal.py": (
+            "try:\n    from impl import calculate\n"
+            "except ImportError:\n    pass\n\n"
+            "def calculate():\n    return 9\n"),
+        "localthencond.py": (
+            "def calculate():\n    return 9\n\n"
+            "try:\n    from impl import calculate\n"
+            "except ImportError:\n    pass\n"),
+        "settled.py": (
+            "if False:\n    from fallback import calculate\n"
+            "from impl import calculate\n"),
+        "sameagain.py": (
+            "from impl import calculate\n"
+            "if True:\n    from impl import calculate\n"),
+        "app.py": (
+            "from tryfacade import calculate as a\n"
+            "from iffacade import calculate as b\n"
+            "from falsefacade import calculate as c\n"
+            "from condthenlocal import calculate as d\n"
+            "from localthencond import calculate as e\n"
+            "from settled import calculate as f\n"
+            "from sameagain import calculate as g\n\n"
+            "def run():\n"
+            "    return a() + b() + c() + d() + e() + f() + g()\n"),
+        "wildapp.py": (
+            "from tryfacade import *\n\n"
+            "def run():\n    return calculate()\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for facade in ("tryfacade", "iffacade", "falsefacade",
+                   "localthencond"):
+        assert ("app.py::run", f"{facade}.py::calculate",
+                "calls", "ambiguous_symbol", "app.py") \
+            in unresolved, unresolved
+    # condthenlocal's later unconditional def is the final
+    # binding, so d() edges to it.
+    assert ("app.py::run", "condthenlocal.py::calculate",
+            "calls", "app.py") in edges, edges
+    # settled/sameagain resolve to impl; no edge to fallback.
+    assert ("app.py::run", "impl.py::calculate", "calls",
+            "app.py") in edges, edges
+    assert not any(to == "fallback.py::calculate"
+                   for _f, to, _k, _o in edges), edges
+    assert ("wildapp.py::run", "calculate", "calls",
+            "ambiguous_symbol", "wildapp.py") in unresolved, \
+        unresolved
+    # Incremental: the ambiguous sentinel persists in meta, so
+    # reindexing only the caller keeps the verdict.
+    (proj / "app.py").write_text(
+        (proj / "app.py").read_text() + "\n# touch\n")
+    index_project(str(proj), db)
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    conn.close()
+    assert ("app.py::run", "tryfacade.py::calculate", "calls",
+            "ambiguous_symbol", "app.py") in unresolved, \
+        unresolved
+    assert not any(to == "fallback.py::calculate"
+                   for _f, to, _k, _o in edges), edges
+
+
+def test_js_star_diamond_and_ambiguity_propagation(tmp_path):
+    """`export *` diamonds resolve in linear (memoized) time,
+    and ambiguity inside a star chain propagates as
+    ambiguous_symbol instead of being swallowed into a
+    missing_symbol or a by-name edge to an unexported local."""
+    files = {
+        "leaf.js": "export function calc() { return 1; }\n",
+        "app.js": ('import { calc } from "./l0a.js";\n'
+                   "export function run() { return calc(); }\n"),
+        "a.js": "export function calc() { return 1; }\n",
+        "b.js": "export function calc() { return 2; }\n",
+        "mid.js": ('export * from "./a.js";\n'
+                   'export * from "./b.js";\n'),
+        "facade.js": 'export * from "./mid.js";\n',
+        "facade2.js": ('export * from "./mid.js";\n'
+                       "function calc() { return 9; }\n"),
+        "x/widget.js": "export function calc() { return 1; }\n",
+        "x/widget.ts": "export function calc() { return 2; }\n",
+        "facade3.js": 'export * from "./x/widget";\n',
+        "app2.js": (
+            'import { calc as c1 } from "./facade.js";\n'
+            'import { calc as c2 } from "./facade2.js";\n'
+            'import { calc as c3 } from "./facade3.js";\n'
+            "export function run() {\n"
+            "  return c1() + c2() + c3();\n}\n"),
+    }
+    depth = 22
+    for i in range(depth):
+        for side in "ab":
+            if i == depth - 1:
+                nxt = nxt2 = "leaf.js"
+            else:
+                nxt, nxt2 = f"l{i + 1}a.js", f"l{i + 1}b.js"
+            files[f"l{i}{side}.js"] = (
+                f'export * from "./{nxt}";\n'
+                f'export * from "./{nxt2}";\n')
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "leaf.js::calc", "calls",
+            "app.js") in edges, edges
+    for facade in ("facade", "facade2", "facade3"):
+        assert ("app2.js::run", f"{facade}.js::calc", "calls",
+                "ambiguous_symbol", "app2.js") in unresolved, \
+            unresolved
+    assert not any(to == "facade2.js::calc"
+                   for _f, to, _k, _o in edges), edges
+
+
+def test_js_namespace_reexport_and_import_then_export(tmp_path):
+    """`export * as ns` and import-then-export facades resolve
+    through to the defining symbol, with member-kind checks
+    (ns.calc() is a plain function, ns.W.send() naming an
+    instance method is missing_symbol)."""
+    _, _, conn = _index_files(tmp_path, {
+        "core.js": (
+            "export function calc() { return 1; }\n"
+            "export default function main() { return 2; }\n"
+            "export class W {\n"
+            "  static stat() { return 3; }\n"
+            "  send() { return 4; }\n}\n"),
+        "facade.js": 'export * as ns from "./core.js";\n',
+        "facade2.js": (
+            'import { calc, W } from "./core.js";\n'
+            'import main from "./core.js";\n'
+            "export { calc };\n"
+            "export { W as Widget };\n"
+            "export default main;\n"),
+        "facade3.js": (
+            'import * as ns from "./core.js";\n'
+            "export { ns };\n"),
+        "app.js": (
+            'import { ns } from "./facade.js";\n'
+            'import main2, { calc, Widget } '
+            'from "./facade2.js";\n'
+            'import { ns as ns3 } from "./facade3.js";\n'
+            "export function run() {\n"
+            "  const w = new ns.W();\n"
+            "  return ns.calc() + ns.W.stat() + w.send()\n"
+            "       + calc() + main2() + Widget.stat()\n"
+            "       + ns3.calc();\n}\n"
+            "export function bad() {\n"
+            "  return ns.W.send() + Widget.send();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for target in ("core.js::calc", "core.js::main",
+                   "core.js::W.stat", "core.js::W.send"):
+        assert ("app.js::run", target, "calls", "app.js") \
+            in edges, edges
+    assert ("app.js::bad", "ns.W.send", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::bad", "Widget.send", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert not any(frm == "app.js::bad"
+                   for frm, _t, _k, _o in edges), edges
+
+
+def test_js_export_default_member_kind(tmp_path):
+    """`export default A.calc` naming an instance method is
+    missing_symbol (it is not a value on the class); a static
+    member resolves, including through an imported class."""
+    _, _, conn = _index_files(tmp_path, {
+        "a.js": ("class A {\n  calc() { return 1; }\n"
+                 "  static make() { return 2; }\n}\n"
+                 "export default A.calc;\n"),
+        "b.js": ("class B {\n  calc() { return 1; }\n"
+                 "  static make() { return 2; }\n}\n"
+                 "export default B.make;\n"),
+        "c.js": ('import { W } from "./core.js";\n'
+                 "export default W.send;\n"),
+        "core.js": ("export class W {\n"
+                    "  static stat() { return 3; }\n"
+                    "  send() { return 4; }\n}\n"),
+        "app.js": (
+            'import f from "./a.js";\n'
+            'import g from "./b.js";\n'
+            'import h from "./c.js";\n'
+            "export function run() {\n"
+            "  return f() + g() + h();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "b.js::B.make", "calls",
+            "app.js") in edges, edges
+    assert not any(to in ("a.js::A.calc", "core.js::W.send")
+                   for _f, to, _k, _o in edges), edges
+    assert ("app.js::run", "a.js::default", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::run", "c.js::default", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+
+
+def test_js_root_escape_and_shadowed_import(tmp_path):
+    """A specifier escaping the project root is
+    missing_module, never clamped to a same-named root file;
+    a parameter/block binding shadowing an import is
+    unknown_receiver, never an edge to the import."""
+    _, _, conn = _index_files(tmp_path, {
+        "x.js": "export function calc() { return 1; }\n",
+        "app.js": (
+            'import { calc } from "../x.js";\n'
+            "export function run() { return calc(); }\n"),
+        "app2.js": (
+            'import { calc } from "./x.js";\n'
+            "export function run(calc) { return calc(); }\n"
+            "export function block() {\n"
+            "  const calc = () => 2;\n  return calc();\n}\n"
+            "export function ok() { return calc(); }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "../x.js::calc", "calls",
+            "missing_module", "app.js") in unresolved, unresolved
+    assert ("app2.js::run", "calc", "calls",
+            "unknown_receiver", "app2.js") in unresolved, \
+        unresolved
+    assert ("app2.js::block", "calc", "calls",
+            "unknown_receiver", "app2.js") in unresolved, \
+        unresolved
+    assert ("app2.js::ok", "x.js::calc", "calls",
+            "app2.js") in edges, edges
+    assert not any(frm in ("app.js::run", "app2.js::run",
+                           "app2.js::block")
+                   for frm, _t, _k, _o in edges), edges
+
+
+def test_js_deep_reexport_chain_is_ambiguous(tmp_path,
+                                              monkeypatch):
+    """A ~600-file re-export chain must not fabricate an
+    edge to an intermediate file's same-named local (stack
+    exhaustion was once swallowed as "outside root", making
+    the export table unreadable and the by-name fallback
+    edge-eligible), with or without intermediate locals:
+    past the explicit depth cap it is ambiguous_symbol.  A
+    short chain through the same locals still resolves to
+    the leaf, and an unreadable export/member-kind table
+    is ambiguous, never a by-name/pass-through edge."""
+    from pathlib import Path as _Path
+
+    from litecodegraph.core import (
+        _within_root, resolve_js_import_edges,
+        resolve_js_member_edges)
+    files = {
+        "leaf.js": "export function calc() { return 1; }\n",
+        "app.js": (
+            'import { calc as deep_local } from "./a0.js";\n'
+            'import { calc as deep_plain } from "./b0.js";\n'
+            'import { calc as short } from "./s0.js";\n'
+            "export function run() {\n"
+            "  return deep_local() + deep_plain() + short();\n"
+            "}\n"),
+    }
+    for prefix, depth, locals_ in (("a", 600, True),
+                                   ("b", 600, False),
+                                   ("s", 50, True)):
+        for i in range(depth):
+            nxt = (f"{prefix}{i + 1}.js" if i + 1 < depth
+                   else "leaf.js")
+            files[f"{prefix}{i}.js"] = (
+                f'export {{ calc }} from "./{nxt}";\n'
+                + ("function calc() { return 9; }\n"
+                   if locals_ else ""))
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Only the short chain edges, to the leaf definition.
+    assert {to for frm, to, _k, _o in edges
+            if frm == "app.js::run"} == {"leaf.js::calc"}, edges
+    for head in ("a0.js::calc", "b0.js::calc"):
+        assert ("app.js::run", head, "calls",
+                "ambiguous_symbol", "app.js") in unresolved, \
+            unresolved
+    # Table-None (indexed file not readable on disk): the
+    # by-name candidate exists in the symbol set, yet no
+    # edge-eligible target is produced.
+    spec = json.dumps(
+        {"base": "ghost.js", "explicit": True, "name": "calc",
+         "member": None, "kind": None, "raw": "calc"})
+    out, resolved = resolve_js_import_edges(
+        [("app.js::run", f"__js_import__::{spec}", "calls",
+          "app.js")],
+        {"ghost.js::calc", "app.js::run"},
+        {"ghost.js", "app.js"}, str(tmp_path))
+    assert resolved == 0 and len(out) == 1, out
+    assert json.loads(out[0][1].split("::", 1)[1]) == {
+        "raw": "ghost.js::calc",
+        "reason": "ambiguous_symbol"}, out
+    spec = json.dumps(
+        {"target": "ghost.js::W.stat", "kind": "static",
+         "raw": "W.stat"})
+    out, demoted = resolve_js_member_edges(
+        [("app.js::run", f"__js_member__::{spec}", "calls",
+          "app.js")],
+        {"ghost.js::W.stat"}, str(tmp_path))
+    assert demoted == 1 and json.loads(
+        out[0][1].split("::", 1)[1]) == {
+            "raw": "W.stat", "reason": "ambiguous_symbol"}, out
+    # RecursionError (a RuntimeError) is not a root-escape
+    # verdict and must propagate out of _within_root.
+    def _boom(self, strict=False):
+        raise RecursionError("stack")
+    monkeypatch.setattr(_Path, "resolve", _boom)
+    with pytest.raises(RecursionError):
+        _within_root(_Path(str(tmp_path)),
+                     _Path(str(tmp_path)) / "x.js")
+
+
+def test_ts_type_only_imports_exports_no_value_edges(tmp_path):
+    """Type-only imports/re-exports bind no runtime value:
+    every form is unresolved missing_symbol with the
+    call-site spelling (never an edge to the denoted
+    symbol, a same-named local, or a promotable concrete
+    raw), while value imports — including the value half
+    of a mixed import/export and a binding actually named
+    `type` — still resolve."""
+    core = (
+        "export function calc() { return 1; }\n"
+        "export function other() { return 2; }\n"
+        "export function type() { return 3; }\n"
+        "export default function main() { return 4; }\n"
+        "export class W {\n"
+        "  static stat() { return 5; }\n"
+        "  send() { return 6; }\n}\n")
+    files = {
+        "core.ts": core,
+        "barrel1.ts": 'export type { calc } from "./core.ts";\n',
+        "barrel2.ts": ('export { type calc, other } '
+                       'from "./core.ts";\n'),
+        "barrel3.ts": ("function calc() { return 9; }\n"
+                       "export type { calc };\n"),
+        "barrel4.ts": ("function calc() { return 9; }\n"
+                       "export { type calc };\n"),
+        "barrel5.ts": ('export type * from "./core.ts";\n'
+                       "function calc() { return 9; }\n"),
+        "barrel6.ts": 'export type * as ns from "./core.ts";\n',
+        "barrel7.ts": ('import type { calc } from "./core.ts";\n'
+                       "export { calc };\n"),
+        "barrel8.ts": ('import { calc } from "./core.ts";\n'
+                       "export type { calc };\n"),
+        "app1.ts": ('import { calc } from "./barrel1.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app2.ts": ('import { calc, other } '
+                    'from "./barrel2.ts";\n'
+                    "export function run() {\n"
+                    "  return calc() + other();\n}\n"),
+        "app3.ts": ('import { calc } from "./barrel3.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app4.ts": ('import { calc } from "./barrel4.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app5.ts": ('import { calc } from "./barrel5.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app6.ts": ('import { ns } from "./barrel6.ts";\n'
+                    "export function run() {\n"
+                    "  return ns.calc();\n}\n"),
+        "app7.ts": ('import { calc } from "./barrel7.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app8.ts": ('import { calc } from "./barrel8.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app9.ts": ('import type { calc } from "./core.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app10.ts": ('import { type calc, other } '
+                     'from "./core.ts";\n'
+                     "export function run() {\n"
+                     "  return calc() + other();\n}\n"),
+        "app11.ts": ('import type calc from "./core.ts";\n'
+                     "export function run() { return calc(); }\n"),
+        "app12.ts": ('import type * as ns from "./core.ts";\n'
+                     "export function run() {\n"
+                     "  return ns.calc() + ns.W.stat();\n}\n"),
+        "app13.ts": ('import type { W } from "./core.ts";\n'
+                     "export function run() {\n"
+                     "  const x = new W();\n"
+                     "  return W.stat() + x.send()\n"
+                     "       + new W().send();\n}\n"),
+        "app14.ts": ('import main, { calc, other, '
+                     'type as typefn } from "./core.ts";\n'
+                     "export function run() {\n"
+                     "  return main() + calc() + other()\n"
+                     "       + typefn();\n}\n"),
+        "app15.ts": ('import type from "./core.ts";\n'
+                     "export function run() { return type(); }\n"),
+        "app16.ts": ('import type { calc } from "./core.ts";\n'
+                     "export function run(calc) {\n"
+                     "  return calc();\n}\n"
+                     "export function ok() { return calc(); }\n"),
+    }
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Value controls resolve, including mixed halves.
+    for frm, to in (
+            ("app2.ts::run", "core.ts::other"),
+            ("app10.ts::run", "core.ts::other"),
+            ("app14.ts::run", "core.ts::main"),
+            ("app14.ts::run", "core.ts::calc"),
+            ("app14.ts::run", "core.ts::other"),
+            ("app14.ts::run", "core.ts::type"),
+            ("app15.ts::run", "core.ts::main")):
+        assert (frm, to, "calls", frm.split("::")[0]) \
+            in edges, edges
+    # No other app edges at all (in particular none to a
+    # barrel local calc or through a type-only binding).
+    assert {frm for frm, _t, _k, _o in edges
+            if frm.startswith("app")} == {
+                "app2.ts::run", "app10.ts::run",
+                "app14.ts::run", "app15.ts::run"}, edges
+    for app, raw in (
+            ("app1", "calc"), ("app2", "calc"),
+            ("app3", "calc"), ("app4", "calc"),
+            ("app5", "calc"), ("app6", "ns.calc"),
+            ("app7", "calc"), ("app8", "calc"),
+            ("app9", "calc"), ("app10", "calc"),
+            ("app11", "calc"), ("app12", "ns.calc"),
+            ("app12", "ns.W.stat"), ("app13", "W.stat"),
+            ("app13", "x.send"), ("app13", "new W().send")):
+        assert (f"{app}.ts::run", raw, "calls",
+                "missing_symbol", f"{app}.ts") \
+            in unresolved, unresolved
+    # A shadowing parameter is unknown_receiver, as with a
+    # shadowed value import; unshadowed stays missing.
+    assert ("app16.ts::run", "calc", "calls",
+            "unknown_receiver", "app16.ts") in unresolved, \
+        unresolved
+    assert ("app16.ts::ok", "calc", "calls",
+            "missing_symbol", "app16.ts") in unresolved, \
+        unresolved
+
+
+def test_type_only_declarations_js_syntax_and_type_binding(tmp_path):
+    """Round-4 type-only forms: a type-only declaration export
+    (`export type calc = ...` / `export interface calc {}`)
+    shadows a same-named non-exported local, directly and
+    through an `export *` barrel, while a merged value export
+    of the same name still resolves; type-only syntax in a
+    `.js` file (`import type`, `{type calc}`,
+    `export type ... from`, a type declaration) binds no
+    value exactly as in `.ts`; and a binding actually named
+    `type` resolves through re-export, local export, and
+    import-then-export facades (the TS grammar's ERROR
+    shapes for it are recovered), including mixed clauses
+    and a `.js` file mixing it with type-only syntax."""
+    core_ts = (
+        "export function calc() { return 1; }\n"
+        "export function other() { return 2; }\n"
+        "export function type() { return 3; }\n"
+        "export default function main() { return 4; }\n")
+    core_js = core_ts
+    files = {
+        "core.ts": core_ts,
+        "core.js": core_js,
+        # 1. Type-only declaration exports + same-named local.
+        "decl1.ts": ("export type calc = number;\n"
+                     "function calc() { return 9; }\n"),
+        "decl2.ts": ("export interface calc { a: number }\n"
+                     "function calc() { return 9; }\n"),
+        "decl_default.ts": ("export default interface calc {}\n"
+                            "function calc() { return 9; }\n"),
+        "barrel_star.ts": 'export * from "./decl1.ts";\n',
+        "barrel_named.ts": 'export { calc } from "./decl2.ts";\n',
+        "merged1.ts": ("export interface calc {}\n"
+                       "export function calc() { return 1; }\n"),
+        "merged2.ts": ("export function calc() { return 1; }\n"
+                       "export type calc = number;\n"),
+        "app_decl1.ts": ('import { calc } from "./decl1.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl2.ts": ('import { calc } from "./decl2.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl3.ts": ('import { calc } '
+                         'from "./barrel_star.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl4.ts": ('import { calc } '
+                         'from "./barrel_named.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl5.ts": ('import calc '
+                         'from "./decl_default.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl6.ts": ('import * as ns from "./decl1.ts";\n'
+                         "export function run() {\n"
+                         "  return ns.calc();\n}\n"),
+        "app_merged1.ts": ('import { calc } '
+                           'from "./merged1.ts";\n'
+                           "export function run() {\n"
+                           "  return calc();\n}\n"),
+        "app_merged2.ts": ('import { calc } '
+                           'from "./merged2.ts";\n'
+                           "export function run() {\n"
+                           "  return calc();\n}\n"),
+        # 2. Type-only syntax in .js files.
+        "app_js1.js": ('import type { calc } from "./core.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js2.js": ('import { type calc, other } '
+                       'from "./core.js";\n'
+                       "export function run() {\n"
+                       "  return calc() + other();\n}\n"),
+        "app_js3.js": ('import type calc from "./core.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js4.js": ('import type * as ns from "./core.js";\n'
+                       "export function run() {\n"
+                       "  return ns.calc();\n}\n"),
+        "barrel_js1.js": 'export type { calc } from "./core.js";\n',
+        "barrel_js2.js": ('export { type calc, other } '
+                          'from "./core.js";\n'),
+        "barrel_js3.js": ('export type * from "./core.js";\n'
+                          "function calc() { return 9; }\n"),
+        "barrel_js4.js": ('import type { calc } '
+                          'from "./core.js";\n'
+                          "export { calc };\n"),
+        "decl_js.js": ("export type calc = number;\n"
+                       "function calc() { return 9; }\n"),
+        "iface_js.js": ("export interface calc { a: number }\n"
+                        "function calc() { return 9; }\n"),
+        "app_js5.js": ('import { calc } '
+                       'from "./barrel_js1.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js6.js": ('import { calc, other } '
+                       'from "./barrel_js2.js";\n'
+                       "export function run() {\n"
+                       "  return calc() + other();\n}\n"),
+        "app_js7.js": ('import { calc } '
+                       'from "./barrel_js3.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js8.js": ('import { calc } '
+                       'from "./barrel_js4.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js9.js": ('import { calc } from "./decl_js.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js10.js": ('import { calc } '
+                        'from "./iface_js.js";\n'
+                        "export function run() {\n"
+                        "  return calc();\n}\n"),
+        # .js mixing type-only syntax with a binding named
+        # `type`, and with JSX: both still parse as TS.
+        "mixed_js.js": ('import type { calc } '
+                        'from "./core.js";\n'
+                        'import { type } from "./core.js";\n'
+                        "export { type };\n"
+                        "export function run() {\n"
+                        "  return type() + calc();\n}\n"),
+        "app_js11.js": ('import { type } '
+                        'from "./mixed_js.js";\n'
+                        "export function run() {\n"
+                        "  return type();\n}\n"),
+        "app_jsx.js": ('import type { calc } '
+                       'from "./core.js";\n'
+                       'import { other } from "./core.js";\n'
+                       "export function run() {\n"
+                       "  const el = <div>{other()}</div>;\n"
+                       "  return calc();\n}\n"),
+        "app_js_ok.js": ('import { calc, type as typefn } '
+                         'from "./core.js";\n'
+                         "export function run() {\n"
+                         "  return calc() + typefn();\n}\n"),
+        "app_js_type_default.js": (
+            'import type from "./core.js";\n'
+            "export function run() { return type(); }\n"),
+        # 3. A binding named `type` through export facades.
+        "barrel_t1.ts": 'export { type } from "./core.ts";\n',
+        "barrel_t2.ts": 'export { type as t } from "./core.ts";\n',
+        "barrel_t3.ts": ("function type() { return 3; }\n"
+                         "export { type as t };\n"),
+        "barrel_t4.ts": ("function type() { return 3; }\n"
+                         "export { type };\n"),
+        "barrel_t5.ts": ('import { type } from "./core.ts";\n'
+                         "export { type };\n"),
+        "barrel_t6.ts": 'export { type, calc } from "./core.ts";\n',
+        "barrel_t7.ts": 'export { calc, type } from "./core.ts";\n',
+        "barrel_t8.ts": ('export { type, type calc } '
+                         'from "./core.ts";\n'),
+        "barrel_t9.ts": 'export type { type } from "./core.ts";\n',
+        "barrel_t10.ts": ('export type { type as t } '
+                          'from "./core.ts";\n'),
+        "barrel_t11.ts": ("function type() { return 3; }\n"
+                          "function calc() { return 1; }\n"
+                          "export { type, calc };\n"),
+        "barrel_t12.ts": ('import { type, calc } '
+                          'from "./core.ts";\n'
+                          "export { type, calc };\n"),
+        "barrel_t13.js": ('export { type as t } '
+                          'from "./core.js";\n'
+                          'export type { calc } '
+                          'from "./core.js";\n'),
+        "app_t1.ts": ('import { type } from "./barrel_t1.ts";\n'
+                      "export function run() {\n"
+                      "  return type();\n}\n"),
+        "app_t2.ts": ('import { t } from "./barrel_t2.ts";\n'
+                      "export function run() { return t(); }\n"),
+        "app_t3.ts": ('import { t } from "./barrel_t3.ts";\n'
+                      "export function run() { return t(); }\n"),
+        "app_t4.ts": ('import { type } from "./barrel_t4.ts";\n'
+                      "export function run() {\n"
+                      "  return type();\n}\n"),
+        "app_t5.ts": ('import { type } from "./barrel_t5.ts";\n'
+                      "export function run() {\n"
+                      "  return type();\n}\n"),
+        "app_t6.ts": ('import { type, calc } '
+                      'from "./barrel_t6.ts";\n'
+                      "export function run() {\n"
+                      "  return type() + calc();\n}\n"),
+        "app_t7.ts": ('import { type, calc } '
+                      'from "./barrel_t7.ts";\n'
+                      "export function run() {\n"
+                      "  return type() + calc();\n}\n"),
+        "app_t8.ts": ('import { type, calc } '
+                      'from "./barrel_t8.ts";\n'
+                      "export function run() {\n"
+                      "  return type() + calc();\n}\n"),
+        "app_t9.ts": ('import { type } from "./barrel_t9.ts";\n'
+                      "export function run() {\n"
+                      "  return type();\n}\n"),
+        "app_t10.ts": ('import { t } from "./barrel_t10.ts";\n'
+                       "export function run() { return t(); }\n"),
+        "app_t11.ts": ('import { type, calc } '
+                       'from "./barrel_t11.ts";\n'
+                       "export function run() {\n"
+                       "  return type() + calc();\n}\n"),
+        "app_t12.ts": ('import { type, calc } '
+                       'from "./barrel_t12.ts";\n'
+                       "export function run() {\n"
+                       "  return type() + calc();\n}\n"),
+        "app_t13.js": ('import { t, calc } '
+                       'from "./barrel_t13.js";\n'
+                       "export function run() {\n"
+                       "  return t() + calc();\n}\n"),
+    }
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Value controls and `type` bindings resolve to the
+    # defining symbol; no other app/mixed edges exist (in
+    # particular none to a same-named local behind a
+    # type-only declaration or a `.js` type-only form).
+    expected_edges = {
+        ("app_merged1.ts::run", "merged1.ts::calc"),
+        ("app_merged2.ts::run", "merged2.ts::calc"),
+        ("app_js2.js::run", "core.js::other"),
+        ("app_js6.js::run", "core.js::other"),
+        ("mixed_js.js::run", "core.js::type"),
+        ("app_js11.js::run", "core.js::type"),
+        ("app_jsx.js::run", "core.js::other"),
+        ("app_js_ok.js::run", "core.js::calc"),
+        ("app_js_ok.js::run", "core.js::type"),
+        ("app_js_type_default.js::run", "core.js::main"),
+        ("app_t1.ts::run", "core.ts::type"),
+        ("app_t2.ts::run", "core.ts::type"),
+        ("app_t3.ts::run", "barrel_t3.ts::type"),
+        ("app_t4.ts::run", "barrel_t4.ts::type"),
+        ("app_t5.ts::run", "core.ts::type"),
+        ("app_t6.ts::run", "core.ts::type"),
+        ("app_t6.ts::run", "core.ts::calc"),
+        ("app_t7.ts::run", "core.ts::type"),
+        ("app_t7.ts::run", "core.ts::calc"),
+        ("app_t8.ts::run", "core.ts::type"),
+        ("app_t11.ts::run", "barrel_t11.ts::type"),
+        ("app_t11.ts::run", "barrel_t11.ts::calc"),
+        ("app_t12.ts::run", "core.ts::type"),
+        ("app_t12.ts::run", "core.ts::calc"),
+        ("app_t13.js::run", "core.js::type"),
+    }
+    actual_edges = {(frm, to) for frm, to, _k, _o in edges
+                    if frm.split("::")[0].startswith(
+                        ("app_", "mixed_"))}
+    assert actual_edges == expected_edges, edges
+    # Every type-only call is missing_symbol with the
+    # call-site spelling as raw target (never a promotable
+    # concrete candidate ID).
+    for frm, raw in (
+            ("app_decl1.ts::run", "calc"),
+            ("app_decl2.ts::run", "calc"),
+            ("app_decl3.ts::run", "calc"),
+            ("app_decl4.ts::run", "calc"),
+            ("app_decl5.ts::run", "calc"),
+            ("app_decl6.ts::run", "ns.calc"),
+            ("app_js1.js::run", "calc"),
+            ("app_js2.js::run", "calc"),
+            ("app_js3.js::run", "calc"),
+            ("app_js4.js::run", "ns.calc"),
+            ("app_js5.js::run", "calc"),
+            ("app_js6.js::run", "calc"),
+            ("app_js7.js::run", "calc"),
+            ("app_js8.js::run", "calc"),
+            ("app_js9.js::run", "calc"),
+            ("app_js10.js::run", "calc"),
+            ("mixed_js.js::run", "calc"),
+            ("app_jsx.js::run", "calc"),
+            ("app_t8.ts::run", "calc"),
+            ("app_t9.ts::run", "type"),
+            ("app_t10.ts::run", "t"),
+            ("app_t13.js::run", "calc")):
+        assert (frm, raw, "calls", "missing_symbol",
+                frm.split("::")[0]) in unresolved, unresolved

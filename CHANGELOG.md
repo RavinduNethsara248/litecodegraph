@@ -6,6 +6,67 @@ All notable changes to litecodegraph. Format follows
 ## Unreleased
 
 ### Added
+- **Resolver quality: JS default/extensionless/re-export,
+  Go sibling-package, Python module-level re-exports**
+  (external audit G02/G04/G05/G10; G03/G09 already held and
+  are now regression-tested in the differential harness).
+  A JS default import resolves through the target file's
+  export table under any alias (anonymous defaults are
+  addressable as `file::default`); re-export and `export *`
+  chains resolve to the defining symbol (two star sources
+  exporting one name, or ambiguity inside a star chain, is
+  `ambiguous_symbol`; `export * as ns` and import-then-export
+  facades resolve through, and `export *` diamonds are
+  memoized; a chain deeper than 100 export-table hops, or a
+  target whose export table cannot be read, is
+  `ambiguous_symbol`, never a by-name edge to an
+  intermediate file's same-named local; TS type-only
+  imports/exports (`import type {calc}`, `import {type
+  calc}`, default/namespace forms, `export type {calc}
+  from ...`, `export {type calc}`, local `export type
+  {calc}`, `export type * from ...`, and a declaration
+  export `export type calc = ...` / `export interface
+  calc {}` shadowing a same-named non-exported local,
+  including through an `export *` barrel) bind no value,
+  in a `.js` file as in `.ts` (TS syntax in `.js` is
+  parsed as TypeScript), so a call through one is
+  `missing_symbol` with the call-site spelling as raw
+  target, while the value half of a mixed import/export
+  and a binding actually named `type` (re-exported,
+  locally exported, or facaded) still resolve); an
+  extensionless
+  specifier resolves only when exactly one eligible indexed
+  candidate file exists (several `ambiguous_symbol`, none
+  `missing_module`, explicit extensions exact). Go bare
+  calls, known-type methods, and type-named methods resolve
+  to sibling files of the same package (same directory and
+  package clause; `_test.go` declarations are invisible to
+  non-test callers, shadowed names are `unknown_receiver`,
+  missing names `missing_symbol`, builtins produce no row
+  unless shadowed by a sibling declaration). Python
+  re-exports are module-level only, so a nested import no
+  longer redirects another file's reference; conditional
+  import bindings (try/except or if/else differing targets,
+  a lone `if False:` import) are `ambiguous_symbol`, never a
+  redirect to the fallback branch. Package membership is
+  read from the parsed Go package clause. The index result
+  gains `js_imports_resolved`. Documented limits: JS
+  `require`/heritage edges, named imports of non-exported
+  symbols resolving by name, imported-binding copies, Go dot
+  imports, func-valued variables, promoted/interface
+  methods, and build tags (see docs/languages.md).
+  Resolver semantics changed, so `id_version` is now `4`:
+  an older DB is force-reindexed once on the next index.
+- **File blast radius seeds declarations; JSON carries full
+  IDs** (external audit C05/C10). `blast <file>` seeds every
+  declaration in the file (JSON `seed_ids`), not just module
+  level; intra-file callers are seeds, not affected nodes,
+  and an unknown target is an error instead of empty
+  success. `blast` hops and `callers`/`show`
+  callers/callees/extends in JSON are now canonical full
+  symbol IDs instead of shortened display names (text output
+  unchanged) — a breaking change for JSON consumers that
+  parsed the shortened forms.
 - **Graph integrity: unresolved references are stored separately
   from edges** (external audit C01/G01/G06–G08). Every candidate
   reference is validated at insert: only references whose

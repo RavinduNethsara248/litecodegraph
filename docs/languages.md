@@ -46,6 +46,22 @@ Details that matter:
   targets, a nested parameter, closure-late rebinding, …)
   invalidates it, and a `@staticmethod` receiver is just an
   argument with no established type.
+- Re-exports are module-level only: `from impl import calculate`
+  in a facade redirects `from facade import calculate` to
+  `impl.py::calculate` (aliases included), and the last
+  module-level binding wins — a later `def calculate` shadows
+  the re-export, a later import shadows an earlier definition.
+  An import inside a function or class body binds a local name,
+  not a module attribute, so it never redirects another file's
+  reference (that reference is `missing_symbol`). Conditional
+  module-level import bindings are conservative: try/except or
+  if/else imports of differing targets, a lone conditional
+  import (`if False: from impl import calculate`), and a
+  conditional import competing with a local definition are
+  all `ambiguous_symbol` — never a redirect to the fallback
+  or last branch. Only a later unconditional binding, or a
+  conditional re-import of the unconditional target, settles
+  the name.
 - Module-level `def`/`class` bindings are tracked in execution
   order: an immediate module/class-body/default reference before
   the definition does not resolve through it, a deferred
@@ -97,11 +113,76 @@ can still resolve them. A relative namespace import
 `utils.compute()` and `utils.Widget.stat()` into that file, and
 the namespace name shadows a same-named local container; a
 shadowing local binding of that name is `unknown_receiver`.
-There are no `require`, re-export, or heritage edges yet. A renamed default import
-(`import transform from "./math.js"` where the default export is
-`calculate`) does not yet resolve to the exported name; it is
-recorded unresolved (`missing_symbol`), as is an import of a
-missing module (`missing_module`). Unknown-receiver calls are
+There are no `require` or heritage edges yet. Default imports
+resolve through the target file's export table, never by the
+importer's alias: `import transform from "./math.js"` where the
+default export is `calculate` edges to `math.js::calculate`
+(named, anonymous — addressable as `file::default` —
+identifier, and `export {x as default}` forms, class methods
+included); a file with no default export is `missing_symbol`.
+Re-export chains resolve likewise (`export {calc} from ...`,
+`export {default as calc} from ...`, `export * from ...`,
+`export * as ns from ...` with `ns.calc()` / `ns.W.stat()`,
+and import-then-export facades — `import {calc} from ...;
+export {calc};`, `export default main;`, `export {ns};` —
+an explicit export beats a star re-export, two star
+sources exporting one name to different symbols is
+`ambiguous_symbol`, and ambiguity inside a star chain
+propagates as `ambiguous_symbol` rather than being
+swallowed into a by-name guess; `export *` diamonds are
+memoized, so shared subtrees resolve once; a chain deeper
+than 100 export-table hops is `ambiguous_symbol`, never an
+edge to an intermediate file's same-named local, and a
+target whose export table cannot be read is likewise
+`ambiguous_symbol` — the by-name fallback below applies
+only when a table was read and does not export the name).
+Type-only imports and re-exports bind no runtime value:
+`import type {calc}`, `import {type calc}`, `import type
+calc`, `import type * as ns`, `export type {calc} from
+...`, `export {type calc} from ...`, a local `export type
+{calc}` / `export {type calc}`, `export type * from ...`,
+a facade over a type-only import, and a type-only
+declaration export (`export type calc = ...` /
+`export interface calc {}`, including through an
+`export *` barrel — a same-named non-exported local
+function behind one is not the exported value, though a
+merged value export of the same name still resolves) all
+make a call through the name `missing_symbol` (call-site
+spelling as the raw target, so it never promotes if a
+same-named value symbol appears), never an edge to the
+denoted symbol. The same type-only syntax in a `.js` file
+is treated as TypeScript (a `.js` file that does not parse
+as plain JavaScript but parses as TS/TSX is parsed that
+way, JSX included), so it binds no value there either;
+the value half of a mixed `import {type X, calc}` /
+`export {type X, calc}` still resolves, as does a binding
+actually named `type` — imported, re-exported
+(`export {type} from ...`, `export {type as t} from
+...`), locally exported (`export {type}`,
+`export {type as t}`), or passed through an
+import-then-export facade. A specifier
+escaping the project root (`../x.js` from a root file) is
+`missing_module`, never clamped to a same-named root file,
+and a parameter/block binding shadowing an imported name
+is `unknown_receiver`, never an edge to the import.
+Extensionless specifiers (`"./widget"`) enumerate the eligible indexed files (`widget.js`/`.ts`/`.tsx`,
+`widget/index.*`): exactly one resolves, several is
+`ambiguous_symbol`, none is `missing_module` — no
+Node/bundler/TypeScript precedence is emulated, an explicit
+extension is exact (a `"./widget.js"` specifier does not fall
+back to `widget.ts`), and `.jsx`/`.mjs`/`.cjs` files are not
+indexed so they are never candidates. Limits: a named import
+of a symbol that exists in the target file but is not exported
+still resolves by name (CommonJS interop has no ESM export
+table to check), a default export of a non-addressable
+expression (`export default {calc() {}}`) is `missing_symbol`,
+`export default A.calc` naming an instance method is
+`missing_symbol` (a static member resolves), a copy of an
+imported binding (`const f = transform; f()`, likewise
+`export const g = calc`) is not tracked, and a star
+re-export from a missing/external module does not by itself
+make a name ambiguous (the by-name fallback above applies).
+An import of a missing module is `missing_module`. Unknown-receiver calls are
 recorded `unknown_receiver`, never attributed by unique name;
 `this.run()`, `new A().run()`, and `const x = new A(); x.run()`
 resolve. `this` resets on entry to a non-arrow function or an
@@ -203,7 +284,29 @@ closure is created.
 **Indexed:** functions, methods, imports (including aliases).
 Cross-package calls within the module resolve to real symbols through
 a package index (`go.mod` module path → package directory → real
-symbol ID, e.g. `utils/utils.go::Compute`).
+symbol ID, e.g. `utils/utils.go::Compute`, module root included).
+Bare calls, known-type methods, and type-named methods also
+resolve to sibling files of the same package (same directory,
+same package clause — methods of one type split across files
+included); a different package in the directory and a
+`_test.go`-only declaration seen from a non-test file are never
+candidates, a shadowed name is `unknown_receiver`, a missing
+name is `missing_symbol`, and predeclared builtins produce no
+row unless a sibling declaration shadows them. Package
+membership comes from the parsed package clause, never from
+comment text or a capped header read; an implicit import
+alias only matches a directory whose real package clause
+equals the selector name (an explicit alias matches whatever
+the clause says). Limits: dot imports (`import . "pkg"`) do
+not resolve (recorded `missing_symbol`), package-level
+func-valued variables are not symbols (calls to them are
+`missing_symbol`), promoted methods through embedded fields
+(`type Handler struct{ Base }`, `h.Serve()`) and
+interface-typed receivers (`var s Servicer; s.Serve()`) do
+not resolve (recorded `missing_symbol` — only explicit
+type methods do), and build tags are ignored, so
+same-package duplicates across build-tagged files read
+`ambiguous_symbol`.
 
 **Unresolved (no resolved edge):** external, ambiguous, or missing
 packages are recorded unresolved (`external` /
