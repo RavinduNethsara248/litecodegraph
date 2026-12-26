@@ -5,6 +5,8 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+## 0.6.0 — 2026-12-26
+
 ### Added
 - **Structured show/explore: one-call budgeted context for
   agents** (CLI `show` upgraded, new CLI `explore`, MCP
@@ -161,6 +163,19 @@ All notable changes to litecodegraph. Format follows
   Rust trait-impl methods are `file::<Type as Trait>::method`,
   distinct per trait and from the inherent `Type::method`, and
   `self.`/`Self::` resolution inside a trait impl is trait-aware.
+
+- **Release gating checks** (`scripts/check_release.py`; the
+  consistency half runs in the test suite, the built-wheel half
+  in the pre-tag step): pyproject, package `__version__`, and the latest
+  CHANGELOG heading must agree, a `--tag vX.Y.Z` argument must match
+  the package version, and a built wheel is checked for stray top-level
+  packages, its `.dist-info` name/version, and the `codegraph`
+  entry point. The CI Python matrix, release-workflow
+  test gate, and Trusted Publishing are prepared as ready-to-land
+  files in `docs/release-workflows/` with web-editor instructions in
+  `docs/releasing.md` — they are **not** landed yet, because the
+  current tooling cannot push workflow files; releases still publish
+  from the existing tag workflow until those land.
 
 ### Fixed
 - **Unknown-receiver calls are never attributed by unique name**

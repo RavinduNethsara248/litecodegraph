@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| 0.5.x (latest) | ✅ |
+| 0.6.x (latest) | ✅ |
 | < 0.5 | ❌ — please upgrade |
 
 Security fixes land in the latest release line; there are no
