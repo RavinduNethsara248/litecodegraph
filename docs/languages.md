@@ -46,6 +46,16 @@ Details that matter:
   targets, a nested parameter, closure-late rebinding, …)
   invalidates it, and a `@staticmethod` receiver is just an
   argument with no established type.
+- Re-exports are module-level only: `from impl import calculate`
+  in a facade redirects `from facade import calculate` to
+  `impl.py::calculate` (aliases included), and the last
+  module-level binding wins — a later `def calculate` shadows
+  the re-export, a later import shadows an earlier definition.
+  An import inside a function or class body binds a local name,
+  not a module attribute, so it never redirects another file's
+  reference (that reference is `missing_symbol`). Conditional
+  module-level bindings are conservative: a `try:` import whose
+  `except` branch rebinds the name does not redirect.
 - Module-level `def`/`class` bindings are tracked in execution
   order: an immediate module/class-body/default reference before
   the definition does not resolve through it, a deferred
@@ -97,11 +107,32 @@ can still resolve them. A relative namespace import
 `utils.compute()` and `utils.Widget.stat()` into that file, and
 the namespace name shadows a same-named local container; a
 shadowing local binding of that name is `unknown_receiver`.
-There are no `require`, re-export, or heritage edges yet. A renamed default import
-(`import transform from "./math.js"` where the default export is
-`calculate`) does not yet resolve to the exported name; it is
-recorded unresolved (`missing_symbol`), as is an import of a
-missing module (`missing_module`). Unknown-receiver calls are
+There are no `require` or heritage edges yet. Default imports
+resolve through the target file's export table, never by the
+importer's alias: `import transform from "./math.js"` where the
+default export is `calculate` edges to `math.js::calculate`
+(named, anonymous — addressable as `file::default` —
+identifier, and `export {x as default}` forms, class methods
+included); a file with no default export is `missing_symbol`.
+Re-export chains resolve likewise (`export {calc} from ...`,
+`export {default as calc} from ...`, `export * from ...` —
+an explicit export beats a star re-export, and two star
+sources exporting one name to different symbols is
+`ambiguous_symbol`). Extensionless specifiers (`"./widget"`)
+enumerate the eligible indexed files (`widget.js`/`.ts`/`.tsx`,
+`widget/index.*`): exactly one resolves, several is
+`ambiguous_symbol`, none is `missing_module` — no
+Node/bundler/TypeScript precedence is emulated, an explicit
+extension is exact (a `"./widget.js"` specifier does not fall
+back to `widget.ts`), and `.jsx`/`.mjs`/`.cjs` files are not
+indexed so they are never candidates. Limits: a named import
+of a symbol that exists in the target file but is not exported
+still resolves by name (CommonJS interop has no ESM export
+table to check), a default export of a non-addressable
+expression (`export default {calc() {}}`) is `missing_symbol`,
+and a copy of an imported binding (`const f = transform;
+f()`) is not tracked. An import of a missing module is
+`missing_module`. Unknown-receiver calls are
 recorded `unknown_receiver`, never attributed by unique name;
 `this.run()`, `new A().run()`, and `const x = new A(); x.run()`
 resolve. `this` resets on entry to a non-arrow function or an
@@ -203,7 +234,20 @@ closure is created.
 **Indexed:** functions, methods, imports (including aliases).
 Cross-package calls within the module resolve to real symbols through
 a package index (`go.mod` module path → package directory → real
-symbol ID, e.g. `utils/utils.go::Compute`).
+symbol ID, e.g. `utils/utils.go::Compute`, module root included).
+Bare calls, known-type methods, and type-named methods also
+resolve to sibling files of the same package (same directory,
+same package clause — methods of one type split across files
+included); a different package in the directory and a
+`_test.go`-only declaration seen from a non-test file are never
+candidates, a shadowed name is `unknown_receiver`, a missing
+name is `missing_symbol`, and predeclared builtins produce no
+row unless a sibling declaration shadows them. Limits: dot
+imports (`import . "pkg"`) do not resolve (recorded
+`missing_symbol`), package-level func-valued variables are not
+symbols (calls to them are `missing_symbol`), and build tags
+are ignored, so same-package duplicates across build-tagged
+files read `ambiguous_symbol`.
 
 **Unresolved (no resolved edge):** external, ambiguous, or missing
 packages are recorded unresolved (`external` /

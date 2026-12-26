@@ -81,7 +81,7 @@ def test_query_callers(db):
         "id": "src/main.py::run_pipeline",
         "file": "src/main.py",
         "line_start": 4,
-        "callers": ["main in src/main.py"],
+        "callers": ["src/main.py::main"],
     }], result
 
 
@@ -90,7 +90,7 @@ def test_query_blast(db):
     result = json.loads(query_blast(conn, "run_pipeline", hops=1,
                                      as_json=True))
     assert result["target"] == "src/main.py::run_pipeline", result
-    assert result["hops"] == {"1": ["main"]}, result
+    assert result["hops"] == {"1": ["src/main.py::main"]}, result
 
 
 def test_query_search_fts(db):
@@ -114,7 +114,7 @@ def test_query_show(db):
     result = json.loads(query_show(conn, "format_tokens", as_json=True))
     assert result["symbol"] == "lib/utils.py::format_tokens", result
     assert "def format_tokens" in result["source"], result
-    assert "run_pipeline in src/main.py" in result["callers"], result
+    assert "src/main.py::run_pipeline" in result["callers"], result
 
 
 def test_index_returns_dict(db):
@@ -640,7 +640,7 @@ def test_old_db_auto_force_reindex():
     assert result["indexed"] == 1, result
     assert "mod.py::ghost" not in ids, ids
     assert "mod.py::A.run" in ids and "mod.py::B.run" in ids, ids
-    assert version is not None and version[0] == "3"
+    assert version is not None and version[0] == "4"
 
 
 def test_explicit_container_mismatch_no_fallback():
@@ -1670,10 +1670,11 @@ def test_blast_cycle_reports_each_node_once(tmp_path):
     })
     blast = json.loads(query_blast(conn, "a", hops=5, as_json=True))
     conn.close()
-    assert blast["hops"]["1"] == ["b"], blast
-    assert blast["hops"]["2"] == ["c"], blast
+    assert blast["hops"]["1"] == ["m.py::b"], blast
+    assert blast["hops"]["2"] == ["m.py::c"], blast
     seen = [n for hop in blast["hops"].values() for n in hop]
-    assert len(seen) == len(set(seen)) and "a" not in seen, blast
+    assert len(seen) == len(set(seen)) \
+        and "m.py::a" not in seen, blast
 
 
 def test_blast_wide_fanin_chunks_placeholders(tmp_path):
@@ -1704,7 +1705,8 @@ def test_blast_wide_fanin_chunks_placeholders(tmp_path):
     hop2 = set(blast["hops"]["2"])
     assert len(hop2) == 1200, len(hop2)
     # Callers beyond the first and second 500-wide chunks survive.
-    assert {"u0", "u499", "u500", "u999", "u1000", "u1199"} <= hop2
+    assert {"m.py::u0", "m.py::u499", "m.py::u500",
+            "m.py::u999", "m.py::u1000", "m.py::u1199"} <= hop2
 
 
 # ── README hero quickstart + example quickstart (CI01/UI01) ──────────────────
@@ -2475,9 +2477,11 @@ def _assert_no_dangling(conn):
 
 
 def test_dangling_candidates_land_in_unresolved_not_edges(tmp_path):
-    """C01: JS default-import rename and Python missing-module
-    imports produce no dangling edge; both are stored unresolved
-    with reasons, and stats/export surface them separately."""
+    """C01/G02: a JS default-import rename resolves through the
+    target's export table (never a dangling phantom alias edge),
+    and a Python missing-module import is stored unresolved
+    with its reason; stats/export surface unresolved rows
+    separately."""
     from litecodegraph.core import export_graph
     proj, db, conn = _index_files(tmp_path, {
         "math.js": "export default function calculate(x) "
@@ -2494,11 +2498,11 @@ def test_dangling_candidates_land_in_unresolved_not_edges(tmp_path):
     assert not any(to in ("math.js::transform",
                           "missing_module.py::calculate")
                    for _f, to, _k, _o in edges), edges
-    assert ("app.js::run", "math.js::transform", "calls",
-            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::run", "math.js::calculate", "calls",
+            "app.js") in edges, edges
     assert ("main.py::run", "missing_module.py::calculate", "calls",
             "missing_module", "main.py") in unresolved, unresolved
-    assert stats["unresolved"] == len(unresolved) >= 2, stats
+    assert stats["unresolved"] == len(unresolved) >= 1, stats
     assert stats["unresolved_reasons"]["missing_module"] >= 1
     exported = json.loads(export_graph(db, fmt="json"))
     assert exported["unresolved_edges"], exported
@@ -2887,7 +2891,7 @@ def test_v052_db_index_upgrade_rebuilds_to_current_ids(tmp_path):
     ).fetchone()[0]
     _assert_no_dangling(conn)
     conn.close()
-    assert version == "3"
+    assert version == "4"
     assert "mod.py::@module" in ids and "mod.py::file" not in ids
     assert ("app.py::main", "missing.py::gone", "calls",
             "missing_module", "app.py") in unresolved, unresolved
@@ -3025,6 +3029,28 @@ def test_incremental_equals_force_across_edit_sequence(tmp_path):
         "cmd/app/main.go": ("package main\n\n"
                             "import demo \"example.com/demo\"\n\n"
                             "func main() { demo.RootCompute() }\n"),
+        # PR C constructs: extensionless JS import, JS
+        # re-export facade, Go sibling package, Python
+        # nested-import facade.
+        "widget.ts": "export function render() { return 1; }\n",
+        "screen.tsx": ("import { render } from \"./widget\";\n"
+                       "export function run() "
+                       "{ return render(); }\n"),
+        "core.js": "export function calc(x) { return x; }\n",
+        "facade.js": 'export { calc } from "./core.js";\n',
+        "usefacade.js": ("import { calc } from \"./facade.js\";\n"
+                         "export function run() "
+                         "{ return calc(1); }\n"),
+        "server/handler.go": ("package server\n\n"
+                              "func Handle() { Validate() }\n"),
+        "server/validate.go": ("package server\n\n"
+                               "func Validate() {}\n"),
+        "impl.py": "def calculate():\n    return 1\n",
+        "pyfacade.py": ("def initialize():\n"
+                        "    from impl import calculate\n"
+                        "    return calculate()\n"),
+        "pyapp.py": ("from pyfacade import calculate\n\n"
+                     "def run():\n    return calculate()\n"),
     }
     for name, text in files.items():
         path = proj / name
@@ -3077,6 +3103,30 @@ def test_incremental_equals_force_across_edit_sequence(tmp_path):
     (proj / "compute.go").write_text(
         "package demo\n\nfunc RootRenamed() int { return 1 }\n")
     check("rename go module-root package symbol")
+    (proj / "server/validate.go").write_text(
+        "package server\n\nfunc Validate2() {}\n")
+    check("rename go sibling symbol")
+    os.unlink(proj / "server/validate.go")
+    check("delete go sibling file")
+    (proj / "server/validate.go").write_text(
+        files["server/validate.go"])
+    check("recreate go sibling file")
+    (proj / "widget.js").write_text(
+        "export function render() { return 2; }\n")
+    check("extensionless import becomes ambiguous")
+    os.unlink(proj / "widget.js")
+    check("extensionless ambiguity removed")
+    os.rename(proj / "widget.ts", proj / "widget.tsx")
+    check("extensionless target changes extension")
+    (proj / "core.js").write_text(
+        "export function calc2(x) { return x; }\n")
+    check("rename js re-export source symbol")
+    (proj / "pyfacade.py").write_text(
+        "from impl import calculate\n")
+    check("python facade nested import becomes module-level")
+    (proj / "impl.py").write_text(
+        "def calculate2():\n    return 1\n")
+    check("rename python re-export source symbol")
 
 
 def test_queries_and_diff_report_unresolved_additively(tmp_path):
@@ -5522,3 +5572,309 @@ def test_js_branching_container_fast_and_unresolved(tmp_path):
     assert {(frm, target) for frm, target, _k, owner in edges
             if target == "branch.js::Widget.stat"} == \
         {("branch.js::later", "branch.js::Widget.stat")}, edges
+
+
+# ── resolver quality (PR C): G02/G04/G05/G10, C05/C10 ───────────────────────
+
+def test_js_default_import_resolves_through_export_table(tmp_path):
+    """G02: a default import under any alias resolves to the
+    exported symbol (named, anonymous, identifier, and
+    `export {x as default}` forms, class methods included);
+    no default export is missing_symbol, never an alias guess."""
+    _, _, conn = _index_files(tmp_path, {
+        "math.js": "export default function calculate(x) "
+                   "{ return x * 2; }\n",
+        "anon.js": "export default (x) => x * 3;\n",
+        "ident.js": ("function calc(x) { return x; }\n"
+                     "export default calc;\n"),
+        "brace.js": ("function calc(x) { return x; }\n"
+                     "export { calc as default };\n"),
+        "widget.js": ("export default class Widget {\n"
+                      "  send() { return 1; }\n}\n"),
+        "nodefault.js": "export function other() { return 1; }\n",
+        "app.js": (
+            'import transform from "./math.js";\n'
+            'import anon from "./anon.js";\n'
+            'import viaIdent from "./ident.js";\n'
+            'import viaBrace from "./brace.js";\n'
+            'import W from "./widget.js";\n'
+            'import missing from "./nodefault.js";\n'
+            "export function run() {\n"
+            "  const w = new W(); w.send();\n"
+            "  return transform(1) + anon(1) + viaIdent(1)\n"
+            "       + viaBrace(1) + missing(1);\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for target in ("math.js::calculate", "anon.js::default",
+                   "ident.js::calc", "brace.js::calc",
+                   "widget.js::Widget.send"):
+        assert ("app.js::run", target, "calls", "app.js") \
+            in edges, edges
+    assert not any(to.startswith("app.js") or "transform" in to
+                   for _f, to, _k, _o in edges), edges
+    assert ("app.js::run", "nodefault.js::default", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+
+
+def test_js_extensionless_imports_enumerate_candidates(tmp_path):
+    """G04: extensionless specifiers resolve to the one
+    eligible indexed file (any extension, or index file);
+    several eligible files is ambiguous_symbol, none is
+    missing_module, and an explicit extension is exact."""
+    _, _, conn = _index_files(tmp_path, {
+        "a/widget.tsx": "export function render() { return 1; }\n",
+        "a/screen.tsx": (
+            'import { render } from "./widget";\n'
+            "export function run() { return render(); }\n"),
+        "b/widget/index.ts":
+            "export function render() { return 1; }\n",
+        "b/screen.js": (
+            'import { render } from "./widget";\n'
+            "export function run() { return render(); }\n"),
+        "c/widget.ts": "export function render() { return 1; }\n",
+        "c/widget.js": "export function render() { return 2; }\n",
+        "c/screen.tsx": (
+            'import { render } from "./widget";\n'
+            "export function run() { return render(); }\n"),
+        "d/screen.tsx": (
+            'import { render } from "./widget";\n'
+            "export function run() { return render(); }\n"),
+        "e/widget.ts": "export function render() { return 1; }\n",
+        "e/screen.ts": (
+            'import { render } from "./widget.js";\n'
+            "export function run() { return render(); }\n"),
+        "f/math.ts":
+            "export default function calculate(x) { return x; }\n",
+        "f/app.js": (
+            'import transform from "./math";\n'
+            "export function run() { return transform(1); }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("a/screen.tsx::run", "a/widget.tsx::render",
+            "calls", "a/screen.tsx") in edges, edges
+    assert ("b/screen.js::run", "b/widget/index.ts::render",
+            "calls", "b/screen.js") in edges, edges
+    assert ("f/app.js::run", "f/math.ts::calculate",
+            "calls", "f/app.js") in edges, edges
+    assert ("c/screen.tsx::run", "c/widget::render", "calls",
+            "ambiguous_symbol", "c/screen.tsx") \
+        in unresolved, unresolved
+    assert ("d/screen.tsx::run", "d/widget::render", "calls",
+            "missing_module", "d/screen.tsx") \
+        in unresolved, unresolved
+    # Explicit .js does not fall back to the .ts source.
+    assert ("e/screen.ts::run", "e/widget.js::render", "calls",
+            "missing_module", "e/screen.ts") \
+        in unresolved, unresolved
+
+
+def test_js_reexports_and_namespace_extensionless(tmp_path):
+    """Re-export chains (named, default-as-named, star) and
+    extensionless namespace imports resolve to the defining
+    symbol; two star sources exporting one name is ambiguous."""
+    _, _, conn = _index_files(tmp_path, {
+        "core.js": ("export function calc(x) { return x; }\n"
+                    "export default function main(x) "
+                    "{ return x; }\n"),
+        "facade.js": 'export { calc } from "./core.js";\n',
+        "facade2.js":
+            'export { default as calc } from "./core.js";\n',
+        "facade3.js": 'export * from "./core.js";\n',
+        "utils.ts": "export function compute() { return 1; }\n",
+        "other.js": "export function calc(x) { return x; }\n",
+        "facade4.js": ('export * from "./core.js";\n'
+                       'export * from "./other.js";\n'),
+        "app.js": (
+            'import { calc } from "./facade.js";\n'
+            'import { calc as calc2 } from "./facade2.js";\n'
+            'import { calc as calc3 } from "./facade3.js";\n'
+            'import { calc as calc4 } from "./facade4.js";\n'
+            'import * as utils from "./utils";\n'
+            "export function run() {\n"
+            "  return calc(1) + calc2(1) + calc3(1)\n"
+            "       + calc4(1) + utils.compute();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "core.js::calc", "calls",
+            "app.js") in edges, edges
+    assert ("app.js::run", "core.js::main", "calls",
+            "app.js") in edges, edges
+    assert ("app.js::run", "utils.ts::compute", "calls",
+            "app.js") in edges, edges
+    assert ("app.js::run", "facade4.js::calc", "calls",
+            "ambiguous_symbol", "app.js") in unresolved, unresolved
+
+
+def test_go_sibling_package_calls(tmp_path):
+    """G05: bare calls, known-type methods, and type-named
+    methods resolve to sibling files of the same package;
+    a different package in the directory, a _test.go-only
+    declaration, and a shadowed name never resolve, and a
+    missing name is recorded missing_symbol (builtins are
+    not recorded, a sibling builtin shadow is)."""
+    _, _, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "server/handler.go": (
+            "package server\n\n"
+            "func Handle() {\n"
+            "    Validate()\n"
+            "    h := &Handler{}\n"
+            "    h.Serve()\n"
+            "    Handler.Serve()\n"
+            "    println(1)\n"
+            "    len(\"x\")\n"
+            "    Missing()\n"
+            "}\n"
+            "func Shadowed() {\n"
+            "    Validate := func() {}\n"
+            "    Validate()\n"
+            "}\n"),
+        "server/validate.go": (
+            "package server\n\n"
+            "func Validate() {}\n"
+            "type Handler struct{}\n"
+            "func (h *Handler) Serve() {}\n"
+            "func len(s string) int { return 0 }\n"),
+        "server/extra_test.go": (
+            "package server\n\nfunc TestOnly() {}\n"),
+        "server/caller.go": (
+            "package server\n\n"
+            "func CallTest() { TestOnly() }\n"),
+        "other/a.go": (
+            "package other\n\nfunc Run() { Validate() }\n"),
+        "other/b.go": (
+            "package different\n\nfunc Validate() {}\n"),
+        "server/generic.go": (
+            "package server\n\n"
+            "type Servicer interface{ Serve() }\n"
+            "func Run[T Servicer](h T) { h.Serve() }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("server/handler.go::Handle",
+            "server/validate.go::Validate", "calls",
+            "server/handler.go") in edges, edges
+    assert ("server/handler.go::Handle",
+            "server/validate.go::Handler::Serve", "calls",
+            "server/handler.go") in edges, edges
+    # Sibling declaration shadowing the builtin resolves.
+    assert ("server/handler.go::Handle",
+            "server/validate.go::len", "calls",
+            "server/handler.go") in edges, edges
+    assert ("server/handler.go::Handle", "Missing", "calls",
+            "missing_symbol", "server/handler.go") \
+        in unresolved, unresolved
+    assert ("server/handler.go::Shadowed", "Validate",
+            "calls", "unknown_receiver", "server/handler.go") \
+        in unresolved, unresolved
+    assert ("server/caller.go::CallTest", "TestOnly", "calls",
+            "missing_symbol", "server/caller.go") \
+        in unresolved, unresolved
+    assert ("other/a.go::Run", "Validate", "calls",
+            "missing_symbol", "other/a.go") in unresolved, \
+        unresolved
+    # A generic type parameter is not a package type: no
+    # sibling lookup, no missing_symbol verdict for type T
+    # (the unknown receiver is noise-gated here because
+    # Serve is not a known declaration in the file).
+    assert not any(frm == "server/generic.go::Run"
+                   for frm, _t, _k, _o in edges), edges
+    assert not any(frm == "server/generic.go::Run"
+                   and reason == "missing_symbol"
+                   for frm, _raw, _k, reason, _o
+                   in unresolved), unresolved
+    # The plain builtin is neither an edge nor unresolved.
+    assert not any(raw == "println"
+                   for _f, raw, _k, _r, _o in unresolved), \
+        unresolved
+
+
+def test_python_reexport_module_level_only(tmp_path):
+    """G10: only module-level imports are re-exports.  Nested
+    (function/class) imports do not redirect another file's
+    reference; a later module-level binding shadows an
+    earlier re-export and vice versa."""
+    _, _, conn = _index_files(tmp_path, {
+        "impl.py": "def calculate():\n    return 1\n",
+        "nested.py": ("def initialize():\n"
+                      "    from impl import calculate\n"
+                      "    return calculate()\n"),
+        "classbody.py": ("class C:\n"
+                         "    from impl import calculate\n"),
+        "facade.py": "from impl import calculate\n",
+        "alias.py": "from impl import calculate as calc\n",
+        "shadowed.py": ("from impl import calculate\n\n"
+                        "def calculate():\n    return 2\n"),
+        "overridden.py": ("def calculate():\n    return 2\n\n"
+                          "from impl import calculate\n"),
+        "app.py": (
+            "from nested import calculate as a\n"
+            "from classbody import calculate as b\n"
+            "from facade import calculate as c\n"
+            "from alias import calc as d\n"
+            "from shadowed import calculate as e\n"
+            "from overridden import calculate as f\n\n"
+            "def run():\n"
+            "    return a() + b() + c() + d() + e() + f()\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # The nested import still resolves inside its own function.
+    assert ("nested.py::initialize", "impl.py::calculate",
+            "calls", "nested.py") in edges, edges
+    assert ("app.py::run", "impl.py::calculate", "calls",
+            "app.py") in edges, edges
+    assert ("app.py::run", "shadowed.py::calculate", "calls",
+            "app.py") in edges, edges
+    assert ("app.py::run", "nested.py::calculate", "calls",
+            "missing_symbol", "app.py") in unresolved, unresolved
+    assert ("app.py::run", "classbody.py::calculate", "calls",
+            "missing_symbol", "app.py") in unresolved, unresolved
+    # overridden.py's import is the final binding, so f()
+    # edges to impl, not to the shadowed local definition:
+    # exactly the impl edge above covers c/d/f, and no edge
+    # to overridden.py::calculate exists.
+    assert not any(to == "overridden.py::calculate"
+                   for _f, to, _k, _o in edges), edges
+
+
+def test_file_blast_seeds_declarations_and_json_full_ids(tmp_path):
+    """C05/C10: blast on a file seeds every declaration in
+    it; JSON hops/callers/show carry canonical full IDs; an
+    unknown blast target is an error, not empty success."""
+    _, _, conn = _index_files(tmp_path, {
+        "lib.py": ("def helper():\n    return 1\n\n"
+                   "def other():\n    return helper()\n"),
+        "app.py": ("from lib import helper\n\n"
+                   "def run():\n    return helper()\n\n"
+                   "def top():\n    return run()\n"),
+    })
+    blast = json.loads(query_blast(conn, "lib.py", hops=2,
+                                   as_json=True))
+    assert blast["target"] == "lib.py::@module", blast
+    assert blast["seed_ids"] == ["lib.py::@module",
+                                  "lib.py::helper",
+                                  "lib.py::other"], blast
+    # Intra-file caller (other) is a seed, not affected.
+    assert blast["hops"] == {"1": ["app.py::run"],
+                              "2": ["app.py::top"]}, blast
+    callers = json.loads(query_callers(conn, "helper",
+                                       as_json=True))
+    assert callers["callers"][0]["callers"] == [
+        "app.py::run", "lib.py::other"], callers
+    shown = json.loads(query_show(conn, "run", as_json=True))
+    assert shown["callers"] == ["app.py::top"], shown
+    assert shown["callees"] == ["lib.py::helper"], shown
+    missing = json.loads(query_blast(conn, "nope.py",
+                                     as_json=True))
+    assert "error" in missing, missing
+    assert "No symbol or file" in query_blast(conn, "nope.py")
+    conn.close()
