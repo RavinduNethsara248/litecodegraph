@@ -1,13 +1,8 @@
 """CLI entry point for litecodegraph.
 
-Usage:
-    codegraph index <dir> [--db PATH] [--force] [--json]
-    codegraph callers <symbol> [--db PATH] [--json]
-    codegraph blast <target> [--hops N] [--db PATH] [--json]
-    codegraph search <query> [--db PATH] [--json]
-    codegraph show <symbol> [--db PATH] [--json] [--max-chars N]
-    codegraph explore [<symbol>] [--question TEXT] [--db PATH] [--json]
-    codegraph stats [--db PATH] [--json]
+Run `codegraph --help` or `python -m litecodegraph --help` to list the
+available commands. Run `codegraph <command> --help` for a command's
+options, or see the CLI reference in README.md for examples.
 """
 
 import argparse

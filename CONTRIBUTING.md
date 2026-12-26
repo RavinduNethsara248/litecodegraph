@@ -45,7 +45,8 @@ The codebase is deliberately compact:
 - `litecodegraph/cli.py` — argparse CLI (`codegraph` entry point)
 - `litecodegraph/mcp.py` — stdio JSON-RPC MCP server (7 tools)
 - `litecodegraph/tests/` — tests plus per-language fixtures
-  (`fixtures/demo`, `demo_golang`, `demo_rust`, `demo_reexport`)
+  (`fixtures/demo`, `demo_golang`, `demo_reexport`, `demo_require`,
+  `demo_rust`)
 
 ## Good first issues
 
