@@ -13159,7 +13159,7 @@ def context_explore(conn: sqlite3.Connection, symbol: Any = None,
     # nulls edges_total (symbol discovery still completes).
     root_ids = [r[0] for r in root_rows]
     root_set = set(root_ids)
-    nodes: dict = {}   # id -> [distance, relation, paths]
+    nodes: dict = {}   # id -> [distance, ordering relation, paths, edge relations]
     traversed_edges: set = set()
     frontier = list(root_ids)
     visited = set(root_ids)
@@ -13216,17 +13216,20 @@ def context_explore(conn: sqlite3.Connection, symbol: Any = None,
                 neighbour = to if relation == "callee" else frm
                 if neighbour in root_set:
                     continue
+                edge_direction = "outgoing" if relation == "callee" else "incoming"
+                edge_relation = (edge_direction, kind)
                 if neighbour in nodes:
                     entry_node = nodes[neighbour]
                     if entry_node[0] == distance:
                         entry_node[2] = min(entry_node[2] + 1, 99)
                         if entry_node[1] != relation:
                             entry_node[1] = "mixed"
+                        entry_node[3].add(edge_relation)
                     continue
                 if len(nodes) >= _TRAVERSAL_CAP:
                     traversal_capped = True
                     continue
-                nodes[neighbour] = [distance, relation, 1]
+                nodes[neighbour] = [distance, relation, 1, {edge_relation}]
                 if neighbour not in visited:
                     visited.add(neighbour)
                     next_frontier.append(neighbour)
@@ -13358,12 +13361,20 @@ def context_explore(conn: sqlite3.Connection, symbol: Any = None,
     packed = 0
     first_block = None
     for sym_id in page_ids:
-        distance, relation, paths = nodes[sym_id]
+        distance, _, paths, edge_relations = nodes[sym_id]
+        relations = [{"direction": d, "kind": k}
+                     for d, k in sorted(edge_relations)]
+        relation = (_explore_relation_label(**relations[0])
+                    if len(relations) == 1 else "mixed")
         block, _ = _symbol_block(
             conn, rows_by_id[sym_id], expected_root,
             with_signature=distance <= 1, cache=cache)
         block.update({"distance": distance, "relation": relation,
                       "paths": paths})
+        # The existing caller/callee values already encode calls and direction.
+        # Include explicit pairs when the label alone cannot carry both.
+        if relation not in ("caller", "callee"):
+            block["relations"] = relations
         if first_block is None:
             first_block = block
         env["symbols"].append(block)
@@ -13647,6 +13658,14 @@ def _render_show_text(env: dict) -> str:
     return "\n".join(lines)
 
 
+def _explore_relation_label(direction: str, kind: str) -> str:
+    if kind == "calls":
+        return "caller" if direction == "incoming" else "callee"
+    if kind == "extends":
+        return "subclass" if direction == "incoming" else "superclass"
+    return f"{direction} {kind}"
+
+
 def _render_explore_text(env: dict) -> str:
     if not env["ok"]:
         return _render_error_text(env)
@@ -13688,8 +13707,10 @@ def _render_explore_text(env: dict) -> str:
             f"Symbols ({coverage['symbols_returned']} of "
             f"{coverage['symbols_total']}):")
         for sym in env["symbols"]:
+            labels = ", ".join(_explore_relation_label(**item)
+                               for item in sym.get("relations", []))
             lines.append(
-                f"  - [{sym['relation']} d{sym['distance']}] "
+                f"  - [{labels or sym['relation']} d{sym['distance']}] "
                 f"{sym['id']} ({sym['location']})")
     if env["unresolved"]:
         lines.append(f"Unresolved references from roots "
