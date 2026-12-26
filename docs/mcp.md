@@ -42,6 +42,10 @@ prepend a warning line when the index is incomplete (or its
 completeness is unknown, for a DB that predates tracking)
 instead of silently answering from a partial graph.
 
+`codegraph_callers` and `codegraph_blast` return `isError: true`
+when the target cannot be found. A known symbol with no callers
+or affected symbols still returns a successful empty result.
+
 A typical agent flow: `codegraph_index` once, then
 `codegraph_explore` with a question (or a symbol) for one-call
 context, `codegraph_show` for one symbol in depth, and

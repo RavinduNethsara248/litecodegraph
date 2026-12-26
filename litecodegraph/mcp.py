@@ -261,9 +261,10 @@ def _handle_tool(name: str, args: dict) -> str:
         if name == "codegraph_search":
             return query_search(conn, args["query"]), False
         if name == "codegraph_callers":
-            return query_callers(conn, args["symbol"]), False
+            return query_callers(conn, args["symbol"], raise_on_missing=True), False
         if name == "codegraph_blast":
-            return query_blast(conn, args["target"], hops=args.get("hops", 2)), False
+            return query_blast(conn, args["target"], hops=args.get("hops", 2),
+                               raise_on_missing=True), False
         if name == "codegraph_stats":
             return query_stats(conn), False
     except Exception as e:
