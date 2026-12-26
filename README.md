@@ -107,7 +107,7 @@ the exact unresolved cases: [docs/languages.md](docs/languages.md).
 | Language | Status | Covers | Known gaps |
 |---|---|---|---|
 | Python | ◐ Partial | functions, classes, methods, imports incl. aliases and `import *` (literal `__all__` honored), attribute calls, AST class bases | dynamic dispatch; conditional/dynamic `__all__`; `from . import submodule` ambiguity |
-| JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports incl. aliases/default/re-exports, extensionless specifiers, top-level relative `require` bindings to ES exports, TSX | bare/external imports recorded unresolved (`external`), type-only imports/exports (incl. TS syntax in `.js`) `missing_symbol`, re-export chains past 100 hops `ambiguous_symbol`; no CommonJS export indexing or heritage edges |
+| JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports incl. aliases/default/re-exports, extensionless specifiers, top-level relative `require` bindings to ES and simple CommonJS exports, TSX | bare/external imports recorded unresolved (`external`), type-only imports/exports (incl. TS syntax in `.js`) `missing_symbol`, re-export chains past 100 hops `ambiguous_symbol`; dynamic/ambiguous CommonJS exports and heritage edges unresolved |
 | Go | ◐ Partial | functions, methods, imports incl. aliases; cross-package and sibling-package calls within the module | external/unresolved imports produce no resolved edge (recorded unresolved with a reason); dot imports, promoted/interface methods unresolved |
 | Rust | ◐ Partial | functions, structs, traits/impls, nested/aliased `use` trees, cross-module calls, local/imported macros | wildcard `use` unresolved; `std`/`core`/`alloc` recorded unresolved (`external`), other external crates/macros produce no resolved edge (`missing_module`) |
 
@@ -201,7 +201,7 @@ Directions, not promises or dates:
 - A published benchmark harness on a pinned corpus, so performance
   numbers can be claimed honestly (none are claimed today).
 - Deeper language coverage within the ◐ Partial honesty rule — e.g.
-  JS/TS CommonJS exports and heritage edges, Rust wildcard `use`.
+  more JS/TS CommonJS export forms and heritage edges, Rust wildcard `use`.
 - A docs site, once the docs outgrow `docs/`.
 
 Deliberately out of scope: embeddings/semantic search (deterministic

@@ -117,16 +117,49 @@ shadowing local binding of that name is `unknown_receiver`.
 Top-level bindings from literal relative `require` calls use the same
 call edges as ES imports: `const ns = require('./lib'); ns.run()`,
 `const {run: f} = require('../lib'); f()`, and `ns.default()` or
-`const f = require('./lib').default; f()`. The target must have a
-matching ES value export. The namespace itself is not a callable
-default. Calls through bare-package bindings are unresolved
+`const f = require('./lib').default; f()`. The target must have a matching
+ES value export or a proven CommonJS export. An ES namespace itself
+is not a callable default. Calls through bare-package bindings are unresolved
 (`external`); dynamic specifiers and rebound bindings give no
 require edge. Directory entry points are not inferred; name the file
 instead (e.g. `./lib/index.js`). An ES export named `"module.exports"`
 overrides the namespace. Require calls through that module, or through an
 uninterpreted escaped export name that might be such an override, stay
-unresolved (including through star re-exports). CommonJS exports
-(`module.exports`, `exports.name`) and heritage edges are not indexed.
+unresolved (including through star re-exports).
+
+Simple top-level CommonJS assignments resolve only when their right-hand
+side is a bare identifier denoting a stable local function or class
+declaration or initialized callable variable. With `module.exports = fn`,
+`const f = require('./lib'); f()` resolves to `fn`; a direct class export
+resolves `new C()` through that binding.
+Neither assignment creates a `.default` property. Explicit
+`exports.run = fn` and `module.exports.run = fn` resolve destructured,
+namespace and property calls, including a property explicitly named
+`default`. The table is used for `require` only; ES import and re-export
+resolution is unchanged.
+
+Limits: computed names, non-addressable right-hand sides, duplicate writes,
+assignments inside control flow, replacing `module.exports` after property
+writes, use of the detached `exports` alias after replacement, other uses
+of the CommonJS wrapper bindings (including shadowing), uncertain
+local bindings and mixed ES/CommonJS files remain unresolved for CommonJS.
+A mutable require namespace that is written to or escapes its caller
+also disables matching CommonJS edges; escaped bindings, direct eval
+and other opaque effects are treated conservatively. Exporters with dynamic/self
+requires, bare package dependencies or other uses of the require wrapper
+(e.g. its cache) are unresolved. Properties explicitly added after a
+direct function export are supported only when the function does not
+escape through its local binding; class property exports after
+replacement, nested member chains and named constructor calls are not
+handled. CommonJS call inference requires regular caller and target files.
+In-root source symlinks still contribute symbols and existing ES exports.
+The nearest `package.json` inside the project must be a readable regular
+file with a missing or `"commonjs"` type; an absent manifest defaults to
+CommonJS. A `"module"` type, unknown type, malformed or unreadable
+manifest, directory or manifest symlink blocks the new edges. Index and
+watch apply these rules when links or package boundaries change. Arbitrary execution, including prototype mutation through other
+modules, package resolution beyond the indexed project, and heritage
+edges are not modeled.
 
 Default imports
 resolve through the target file's export table, never by the

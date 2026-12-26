@@ -13,6 +13,7 @@ import sys
 import os
 import json
 import sqlite3
+import stat
 import hashlib
 import time
 import re
@@ -256,7 +257,7 @@ ID_VERSION = "4"
 # after ID_VERSION reached "4", so pre-#41 DBs would never have
 # gained those edges incrementally).  1 = first persisted marker;
 # every DB built before it exists is treated as older.
-RESOLVER_VERSION = "1"
+RESOLVER_VERSION = "2"
 
 # Synthetic module-level node per file.  `@` cannot appear in an
 # identifier in any supported language, so file::@module can
@@ -2702,6 +2703,7 @@ JS_EXTENSIONS = (".js", ".ts", ".tsx")
 # The export resolver can follow this marker through export * without
 # treating it as a dotted member name or changing ES import resolution.
 _JS_REQUIRE_OVERRIDE = "\x00require-override"
+_JS_REQUIRE_DIRECT = "\x00require-direct"
 
 
 def _js_specifier_base(import_src: str,
@@ -3547,6 +3549,9 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     and not member):
                 return _unresolved_target(raw, "unknown_receiver")
             spec["require"] = True
+            if (mixed_module or unsafe_require_files.intersection(
+                    _js_candidate_files(base, explicit))):
+                spec["commonjs_unsafe"] = True
         return "__js_import__::" + json.dumps(spec, separators=(",", ":"))
 
     def resolve_bare(callee: str, container: tuple = ()) -> Optional[str]:
@@ -3562,7 +3567,9 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             return import_candidate(callee, base, explicit, original,
                                     raw=callee)
         if callee in require_names and callee in namespace_imports:
-            return _unresolved_target(callee, "missing_symbol")
+            base, explicit = namespace_imports[callee]
+            return import_candidate(callee, base, explicit,
+                                    _JS_REQUIRE_DIRECT, raw=callee)
         if callee in type_only_names:
             # Type-space binding only: no value to call.
             return _unresolved_target(callee, "missing_symbol")
@@ -3882,6 +3889,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     # result can be reassigned. Only register stable module-scope bindings.
     require_decls: dict[int, set] = {}
     require_names: set[str] = set()
+    unsafe_require_files: set[str] = set()
+    mixed_module = any(stmt.type in ("import_statement", "export_statement",
+                                    "import_alias")
+                       for stmt in tree.root_node.named_children)
     bindings = []
     for stmt in tree.root_node.named_children:
         alias = stmt.child_by_field_name("declaration") or stmt
@@ -3923,6 +3934,82 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         namespace_imports[name] = (base, explicit)
                     else:
                         imported_names[name] = (base, export, explicit)
+
+    # CommonJS returns mutable objects, unlike ES namespaces. If a
+    # caller writes to or lets a namespace escape, the exported property
+    # may no longer be the original one, also for other require bindings
+    # of the same file. Mark the affected candidates without changing ES
+    # import resolution.
+    if bindings:
+        namespaces = {}
+        all_require_files: set[str] = set()
+        for decl, name, specifier, export in bindings:
+            if not specifier.startswith(("./", "../")):
+                continue
+            spec = _js_specifier_base(specifier, rel_path)
+            if spec is not None:
+                candidates = set(_js_candidate_files(*spec))
+                all_require_files.update(candidates)
+                if export is None:
+                    namespaces.setdefault(name, set()).update(candidates)
+
+        def as_callee(node: Any, parent: Any) -> bool:
+            if parent is None:
+                return False
+            field = ("function" if parent.type == "call_expression"
+                     else "constructor" if parent.type == "new_expression"
+                     else None)
+            child = parent.child_by_field_name(field) if field else None
+            return child is not None and child.id == node.id
+
+        todo = [tree.root_node]
+        while todo:
+            node = todo.pop()
+            todo.extend(node.named_children)
+            if _js_excludes_commonjs(node):
+                unsafe_require_files.update(all_require_files)
+            if node.type not in ("identifier", "shorthand_property_identifier",
+                                 "shorthand_property_identifier_pattern"):
+                continue
+            name = node_text(src, node)
+            if "\\" in name or name == "eval":
+                unsafe_require_files.update(all_require_files)
+            parent = node.parent
+            if name in namespaces:
+                if (parent is not None and parent.id in require_decls
+                        and name in require_decls[parent.id]
+                        and parent.child_by_field_name("name") == node):
+                    continue
+                if as_callee(node, parent):
+                    continue
+                if (parent is not None and parent.type == "member_expression"
+                        and parent.child_by_field_name("object") == node
+                        and as_callee(parent, parent.parent)):
+                    continue
+                unsafe_require_files.update(namespaces[name])
+            if name != "require":
+                continue
+            if not as_callee(node, parent) or parent.type != "call_expression":
+                unsafe_require_files.update(all_require_files)
+                continue
+            args = parent.child_by_field_name("arguments")
+            args = ([n for n in args.named_children if n.type != "comment"]
+                    if args is not None else [])
+            if (len(args) != 1 or args[0].type != "string"
+                    or any(n.type != "string_fragment" for n in args[0].named_children)):
+                unsafe_require_files.update(all_require_files)
+                continue
+            specifier = node_text(src, args[0])[1:-1]
+            if not specifier.startswith(("./", "../")):
+                continue
+            owner = parent.parent
+            if owner is not None and owner.type == "member_expression":
+                owner = owner.parent
+            if owner is not None and owner.id in require_decls:
+                continue
+            spec = _js_specifier_base(specifier, rel_path)
+            if spec is not None:
+                unsafe_require_files.update(_js_candidate_files(*spec))
 
     def _prop_name(node: Any) -> Optional[str]:
         prop = node.child_by_field_name("property") \
@@ -5824,6 +5911,19 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             if callee_id:
                 caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::{MODULE_SENTINEL}"
                 edges.append((caller_id, callee_id, "calls"))
+        elif node.type == "new_expression":
+            ctor = node.child_by_field_name("constructor")
+            if ctor is not None and ctor.type == "identifier":
+                name = node_text(src, ctor)
+                if (name in require_names and name in namespace_imports
+                        and name not in local_bound
+                        and not in_tdz(name, node.start_byte)):
+                    base, explicit = namespace_imports[name]
+                    target = import_candidate(
+                        name, base, explicit, _JS_REQUIRE_DIRECT,
+                        required="construct", raw=f"new {name}")
+                    caller = enclosing or MODULE_SENTINEL
+                    edges.append((f"{rel_path}::{caller}", target, "calls"))
         # Block-scoped declarations (let/const/class/function in
         # a block, switch body, for head, or catch parameter)
         # shadow outer evidence inside the scope and restore it
@@ -9642,10 +9742,203 @@ def resolve_rust_edges(edges: list, symbols_set: set,
         kept.append((frm, to, kind) + rest)
     return kept, dropped
 
+
+def _js_excludes_commonjs(node: Any) -> bool:
+    if node.type == "with_statement":
+        return True
+    if node.type == "meta_property":
+        return node.children[0].type == "import"
+    if node.type != "await_expression" and not (
+            node.type == "for_in_statement" and any(c.type == "await" for c in node.children)):
+        return False
+    # Top-level await implies ESM; await inside an async function does not.
+    while node.parent is not None:
+        node = node.parent
+        if node.type in ("function_declaration", "function_expression", "arrow_function",
+                         "generator_function_declaration", "generator_function", "method_definition"):
+            return False
+    return True
+
+
+def _js_commonjs_exports(src: bytes, root: Any,
+                         rel_path: str) -> Optional[dict]:
+    """Require-only exports from literal, module-scope assignments.
+
+    None means no recognized CommonJS assignment; an empty table means
+    assignments were seen but their effects cannot safely be determined.
+    """
+    def identifier(node: Any, text: str) -> bool:
+        return (node is not None and node.type == "identifier"
+                and node_text(src, node) == text)
+
+    def property_of(node: Any) -> tuple:
+        if node is None or node.type != "member_expression":
+            return None, None
+        prop = node.child_by_field_name("property")
+        if prop is None or prop.type != "property_identifier":
+            return None, None
+        return node.child_by_field_name("object"), node_text(src, prop)
+
+    writes = []
+    receivers = set()
+    for stmt in root.named_children:
+        if stmt.type != "expression_statement":
+            continue
+        expr = next((c for c in stmt.named_children
+                     if c.type == "assignment_expression"), None)
+        if expr is None:
+            continue
+        obj, prop = property_of(expr.child_by_field_name("left"))
+        if identifier(obj, "exports"):
+            key, receiver, alias = prop, obj, True
+        elif prop == "exports" and identifier(obj, "module"):
+            key, receiver, alias = _JS_REQUIRE_DIRECT, obj, False
+        else:
+            base, inner = property_of(obj)
+            if inner != "exports" or not identifier(base, "module"):
+                continue
+            key, receiver, alias = prop, base, False
+        receivers.add(receiver.id)
+        writes.append((key, expr.child_by_field_name("right"),
+                       expr.start_byte, alias))
+    # ES syntax selects the existing namespace, even if a local object
+    # called "module" also has an exports property.
+    if not writes or any(stmt.type in ("import_statement", "export_statement", "import_alias")
+                         for stmt in root.named_children):
+        return None
+    if root.has_error:
+        return {}
+
+    # Only addressable local function/class declarations and initialized
+    # callable variables. Functions declared with a name are hoisted.
+    declarations = {}
+    callable_types = ("function_declaration", "generator_function_declaration",
+                      "function_expression", "generator_function",
+                      "arrow_function", "class_declaration", "class")
+    for stmt in root.named_children:
+        for decl in (stmt.named_children if stmt.type in
+                     ("lexical_declaration", "variable_declaration") else (stmt,)):
+            value = (decl.child_by_field_name("value")
+                     if decl.type == "variable_declarator" else decl)
+            name = decl.child_by_field_name("name")
+            if (value is None or value.type not in callable_types
+                    or name is None
+                    or name.type not in ("identifier", "type_identifier")):
+                continue
+            kind = ("class" if value.type in ("class", "class_declaration")
+                    else "function")
+            ready = (0 if decl.type in ("function_declaration",
+                                        "generator_function_declaration")
+                     else decl.end_byte)
+            declarations[node_text(src, name)] = name.id, kind, ready
+
+    exports = {}
+    bindings = set()
+    direct = None
+    for key, rhs, pos, alias in writes:
+        if (key in exports or "\\" in key or key == "__proto__"
+                or key == _JS_REQUIRE_DIRECT and exports
+                or alias and direct is not None
+                or rhs is None or rhs.type != "identifier"):
+            return {}
+        name = node_text(src, rhs)
+        binding = declarations.get(name)
+        if binding is None or binding[2] > pos:
+            return {}
+        bindings.add(rhs.id)
+        if key == _JS_REQUIRE_DIRECT:
+            direct = name
+        elif direct is not None and (key in ("name", "length", "prototype",
+                                            "caller", "arguments")
+                                     or declarations[direct][1] == "class"):
+            return {}
+        exports[key] = (name, binding[1])
+
+    exported_names = {name for name, _ in exports.values()}
+    bound_ids = {declarations[name][0] for name in exported_names}
+    id_types = ("identifier", "type_identifier",
+                "shorthand_property_identifier",
+                "shorthand_property_identifier_pattern")
+
+    def touches_binding(node: Any) -> bool:
+        if node is None:
+            return False
+        todo = [node]
+        while todo:
+            item = todo.pop()
+            if (item.type in id_types and item.id not in bound_ids
+                    and node_text(src, item) in exported_names):
+                return True
+            todo.extend(item.named_children)
+        return False
+
+    # A reference to the wrapper bindings outside the assignments above
+    # could shadow, rebind, escape or mutate the exports. Do not guess its
+    # effect; the same applies to rebindings of the exported local values.
+    todo = [root]
+    while todo:
+        node = todo.pop()
+        if node.type in id_types:
+            name = node_text(src, node)
+            if ("\\" in name or name == "eval"
+                    or name in ("module", "exports")
+                    and node.id not in receivers):
+                return {}
+            if name == "require":
+                call = node.parent
+                if (call is None or call.type != "call_expression"
+                        or call.child_by_field_name("function") != node):
+                    return {}
+                args = call.child_by_field_name("arguments")
+                args = ([n for n in args.named_children if n.type != "comment"]
+                        if args is not None else [])
+                if (len(args) != 1 or args[0].type != "string"
+                        or any(n.type != "string_fragment" for n in args[0].named_children)):
+                    return {}
+                specifier = node_text(src, args[0])[1:-1]
+                if not specifier.startswith(("./", "../")):
+                    return {}
+                spec = _js_specifier_base(specifier, rel_path)
+                if spec is None or rel_path in _js_candidate_files(*spec):
+                    return {}
+            # Properties on a callable export may also be mutated through
+            # its original binding or an alias.
+            if (direct is not None and len(exports) > 1 and name == direct
+                    and node.id not in bound_ids and node.id not in bindings):
+                return {}
+        # Access to shared prototypes can change which value a property
+        # assignment exposes (for example an inherited, non-writable key).
+        if node.type in ("member_expression", "subscript_expression"):
+            prop = node.child_by_field_name("property") or node.child_by_field_name("index")
+            if prop is not None and node_text(src, prop).strip("'\"") in (
+                    "prototype", "__proto__", "getPrototypeOf", "setPrototypeOf"):
+                return {}
+        if _js_excludes_commonjs(node):
+            return {}
+        fields = ()
+        if node.type in ("variable_declarator", "function_declaration",
+                         "generator_function_declaration", "class_declaration",
+                         "class", "function_expression", "generator_function",
+                         "arrow_function", "method_definition"):
+            fields = ("name", "parameter", "parameters")
+        elif node.type in ("assignment_expression",
+                           "augmented_assignment_expression", "for_in_statement"):
+            fields = ("left",)
+        elif node.type == "update_expression":
+            fields = ("argument",)
+        elif node.type == "catch_clause":
+            fields = ("parameter",)
+        if any(touches_binding(node.child_by_field_name(field)) for field in fields):
+            return {}
+        todo.extend(node.named_children)
+    return exports
+
+
 def _js_exports(code: str, rel_path: str) -> tuple:
     """Export table of one JS/TS file.
 
-    Returns (exports, star_sources, type_star_sources).
+    Returns (exports, star_sources, type_star_sources, commonjs_exports).
+    The last table is used only for require, not for ES imports or re-exports.
     exports maps an exported name to one of:
       ("local", qualified)      defined in this file
       ("reexport", base, explicit, original)
@@ -9691,7 +9984,7 @@ def _js_exports(code: str, rel_path: str) -> tuple:
     src = code.encode("utf-8")
     tree = _parse_js_ts(src, ext)
     if tree is None:
-        return exports, stars, type_stars
+        return exports, stars, type_stars, None
 
     def decl_names(node: Any) -> list:
         names = []
@@ -10015,12 +10308,43 @@ def _js_exports(code: str, rel_path: str) -> tuple:
             for name in decl_names(decl):
                 set_export(name, ("type_only",) if type_decl
                            else ("local", name))
-    return exports, stars, type_stars
+    return exports, stars, type_stars, _js_commonjs_exports(
+        src, tree.root_node, rel_path)
+
+
+def _js_package_type(manifest: Path) -> str:
+    """Classify a package boundary without following manifest links."""
+    try:
+        st = manifest.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return "opaque"
+
+        def open_regular(path, flags):
+            return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0)
+                           | getattr(os, "O_NONBLOCK", 0))
+
+        def invalid_constant(token):
+            raise ValueError(token)  # NaN and Infinity are not JSON numbers.
+
+        with open(manifest, encoding="utf-8", opener=open_regular) as fh:
+            if not os.path.samestat(st, os.fstat(fh.fileno())):
+                return "unreadable"
+
+            package = json.load(fh, parse_constant=invalid_constant)
+    except OSError:
+        return "unreadable"
+    except (ValueError, RecursionError):
+        return "unknown"
+    if not isinstance(package, dict):
+        return "unknown"
+    mode = package.get("type", "commonjs")
+    return mode if mode in ("commonjs", "module") else "unknown"
 
 
 def resolve_js_import_edges(edges: list, symbols_set: set,
-                            files_set: set,
-                            project_dir: str) -> tuple:
+                            files_set: set, project_dir: str,
+                            package_types: Optional[dict] = None,
+                            source_links: Optional[set] = None) -> tuple:
     """Resolve `__js_import__::` placeholders against the project.
 
     Extraction cannot know which file an extensionless
@@ -10083,6 +10407,19 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
                 result = None
         cache[target_file] = result
         return result
+
+    def commonjs_allowed(target_file: str) -> bool:
+        # The nearest package.json in the indexed project controls the
+        # module format. An explicitly ES module or unreadable manifest
+        # cannot establish a CommonJS wrapper.
+        if source_links and Path(target_file).as_posix() in source_links:
+            return False
+        directory = Path(target_file).parent
+        for parent in (directory, *directory.parents):
+            key = parent.as_posix()
+            if key in (package_types or {}):
+                return package_types[key] == "commonjs"
+        return True
 
     def pick_file(base: str, explicit: bool) -> tuple:
         """(file or None, reason or None) for a specifier."""
@@ -10216,7 +10553,7 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
             # star file's by-name fallback.
             return (None, "ambiguous_symbol", True, False,
                     False, False)
-        exports, stars, type_stars = table
+        exports, stars, type_stars, _commonjs = table
         entry = exports.get(name)
         if entry is not None:
             if entry[0] == "local":
@@ -10381,14 +10718,29 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
         no_promote = False
         if target_file is not None:
             try:
-                target, reason, _proven, kind_applies, _t, \
-                    no_promote = resolve_name(
-                        target_file, name, member)
-                if spec.get("require") and target is not None:
-                    if not _proven:
-                        target, reason = None, "missing_symbol"
-                    elif resolve_name(target_file, _JS_REQUIRE_OVERRIDE, None)[2]:
-                        target, reason = None, "unknown_receiver"
+                table = exports_of(target_file) if spec.get("require") else None
+                cjs = table[3] if table is not None else None
+                if cjs is not None:
+                    entry = cjs.get(name)
+                    if (entry is not None and not member
+                            and not spec.get("commonjs_unsafe")
+                            and commonjs_allowed(target_file)
+                            and commonjs_allowed(rest[0] if rest else frm.rpartition("::")[0])
+                            and (entry[1] == "class") == (required == "construct")):
+                        target, reason = f"{target_file}::{entry[0]}", None
+                    else:
+                        reason = "missing_symbol"
+                elif name == _JS_REQUIRE_DIRECT or required == "construct":
+                    reason = "missing_symbol"
+                else:
+                    target, reason, _proven, kind_applies, _t, \
+                        no_promote = resolve_name(
+                            target_file, name, member)
+                    if spec.get("require") and target is not None:
+                        if not _proven:
+                            target, reason = None, "missing_symbol"
+                        elif resolve_name(target_file, _JS_REQUIRE_OVERRIDE, None)[2]:
+                            target, reason = None, "unknown_receiver"
             except RecursionError:
                 # Backstop only (the depth cap should fire
                 # first): a chain deeper than the interpreter
@@ -10938,19 +11290,57 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # project root (not cwd); pass {} to explicitly disable it.
     _IMPORT_MAP = load_import_map(None, project_dir) \
         if import_map is None else import_map
-    # Resolution also depends on go.mod (Go package mapping) and the
-    # import map; if either changes, stored edges may be stale in
-    # ways per-file invalidation cannot see, so force one reindex.
+    # Resolution also depends on go.mod (Go package mapping), the
+    # import map and package.json module types. Changes can stale
+    # stored edges invisibly to per-file invalidation.
     # An unreadable go.mod is not an absent go.mod: it gets its
     # own fingerprint (so a later readable go.mod forces a clean
     # re-resolve) and is reported in result["failed"] with
     # complete=False, with Go cross-package references unresolved rather
     # than suffix-guessed (see resolve_go_edges).
     _go_mod_text, _go_mod_failed = _read_go_mod(project_dir)
+    supported_exts = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
+    # Files that could not be read/stat'd this run.  Their previously
+    # indexed rows are preserved (never purged on a failed read) and
+    # they are surfaced in result["failed"] / result["complete"].
+    failed_reads: list[str] = ["go.mod"] if _go_mod_failed else []
+    walk_errors: list[str] = []
+    py_files: list[str] = []
+    package_types: dict[str, str] = {}
+    source_links: set[str] = set()
+    # Symlink policy (documented in docs/how-it-works.md):
+    # directory symlinks are never followed; a file symlink whose
+    # target resolves inside the project root is indexed under the
+    # link's path; a file symlink resolving outside the root is
+    # neither indexed nor read, and is reported in
+    # result["skipped_outside_root"] (not as a read failure — the
+    # graph is complete for the project as defined by its root).
+    skipped_outside_root: list[str] = []
+    root_resolved = Path(project_dir).resolve()
+    for root, dirs, files in os.walk(
+            project_dir,
+            onerror=lambda e: walk_errors.append(e.filename or str(e))):
+        if "package.json" in files or "package.json" in dirs:
+            package_types[Path(root).relative_to(root_resolved).as_posix()] = (
+                _js_package_type(Path(root) / "package.json"))
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv") and not os.path.islink(os.path.join(root, d))]
+        for f in files:
+            if Path(f).suffix.lower() in supported_exts:
+                full = os.path.join(root, f)
+                if not _within_root(root_resolved, Path(full)):
+                    skipped_outside_root.append(
+                        os.path.relpath(full, project_dir))
+                    continue
+                if Path(f).suffix.lower() in JS_EXTENSIONS and os.path.islink(full):
+                    source_links.add(Path(full).relative_to(root_resolved).as_posix())
+                py_files.append(full)
+
+    # Include the nearest-package map, so adding, editing or deleting
+    # a manifest can never leave previous CommonJS edges in the graph.
     config_fingerprint = hashlib.sha256(json.dumps(
         [_IMPORT_MAP,
          "\0go.mod-unreadable" if _go_mod_failed
-         else (_go_mod_text or "")],
+         else (_go_mod_text or ""), package_types, sorted(source_links)],
         sort_keys=True).encode()).hexdigest()
 
     if not force:
@@ -11005,35 +11395,6 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     else:
         cur.execute("SELECT path, mtime, hash FROM files")
         existing = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
-
-    supported_exts = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
-    # Files that could not be read/stat'd this run.  Their previously
-    # indexed rows are preserved (never purged on a failed read) and
-    # they are surfaced in result["failed"] / result["complete"].
-    failed_reads: list[str] = ["go.mod"] if _go_mod_failed else []
-    walk_errors: list[str] = []
-    py_files: list[str] = []
-    # Symlink policy (documented in docs/how-it-works.md):
-    # directory symlinks are never followed; a file symlink whose
-    # target resolves inside the project root is indexed under the
-    # link's path; a file symlink resolving outside the root is
-    # neither indexed nor read, and is reported in
-    # result["skipped_outside_root"] (not as a read failure — the
-    # graph is complete for the project as defined by its root).
-    skipped_outside_root: list[str] = []
-    root_resolved = Path(project_dir).resolve()
-    for root, dirs, files in os.walk(
-            project_dir,
-            onerror=lambda e: walk_errors.append(e.filename or str(e))):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv") and not os.path.islink(os.path.join(root, d))]
-        for f in files:
-            if Path(f).suffix.lower() in supported_exts:
-                full = os.path.join(root, f)
-                if not _within_root(root_resolved, Path(full)):
-                    skipped_outside_root.append(
-                        os.path.relpath(full, project_dir))
-                    continue
-                py_files.append(full)
 
     _REEXPORTS = {}
     _WILDCARD_IMPORTS = {}
@@ -11251,7 +11612,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         "SELECT path FROM files")}
     files_set.update(rel for rel, *_rest in all_files)
     all_edges, js_imports_resolved = resolve_js_import_edges(
-        all_edges, symbols_set, files_set, project_dir)
+        all_edges, symbols_set, files_set, project_dir, package_types, source_links)
     all_edges, js_members_demoted = resolve_js_member_edges(
         all_edges, symbols_set, project_dir)
 
@@ -13905,8 +14266,8 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     incremental index when contents change.  Snapshots hash file
     contents (plus mtime_ns/size), so watch has the same freshness
     guarantee as `index`: a same-size edit with a preserved mtime is
-    still detected.  Root `go.mod` / `.litecodegraph.json` are
-    watched too, since they steer resolution.  Returns the number
+    still detected.  Root `go.mod` / `.litecodegraph.json` and project
+    `package.json` boundaries are watched too, since they steer resolution.  Returns the number
     of reindexes.
     """
     import time as _time
@@ -13924,6 +14285,9 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
             # Same symlink policy as indexing: directory symlinks
             # are never followed, and files resolving outside the
             # project root are neither hashed nor read.
+            if "package.json" in files or "package.json" in dirs:
+                manifest = Path(root) / "package.json"
+                snap[os.path.relpath(manifest, project_dir)] = _js_package_type(manifest)
             dirs[:] = [d for d in dirs if not d.startswith(".")
                       and d not in ("__pycache__", "node_modules", "venv", ".venv")
                       and not os.path.islink(os.path.join(root, d))]
@@ -13944,7 +14308,8 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
                     # previously present file registers as changed
                     # and the reindex reports it via result["failed"].
                     continue
-                snap[rel] = (st.st_mtime_ns, st.st_size, digest)
+                snap[rel] = (st.st_mtime_ns, st.st_size, digest,
+                             Path(f).suffix.lower() in JS_EXTENSIONS and os.path.islink(full))
         return snap
 
     # Baseline BEFORE the initial index, then re-check: a change

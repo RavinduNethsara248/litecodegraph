@@ -8017,3 +8017,367 @@ def test_cli_help_documents_every_argument(cmd, text, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         cli_main()
     assert text in capsys.readouterr().out
+
+
+def test_js_commonjs_exports(tmp_path):
+    fixture = os.path.join(os.path.dirname(FIXTURES), "demo_commonjs")
+    db = str(tmp_path / "commonjs.db")
+    index_project(str(fixture), db, force=True)
+    conn = connect(db)
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {
+        ("app.js::callDirect", "direct.js::double"),
+        ("app.js::callRenamed", "named.js::square"),
+        ("app.js::callNamed", "named.js::square"),
+        ("app.js::callProperty", "named.js::square"),
+        ("app.js::callDefault", "named.js::square"),
+        ("app.js::constructWidget", "widget.js::Widget"),
+        ("app.js::callCombined", "combined.js::primary"),
+        ("app.js::callCombined", "combined.js::secondary"),
+        ("app.js::callDefaultProperty", "combined.js::secondary"),
+    }
+
+
+@pytest.mark.parametrize("source", [
+    "function f() {} exports[name] = f;",
+    "function f() {} exports.run = f; module.exports = f;",
+    "function f() {} module.exports = f; exports.run = f;",
+    "function f() {} module.exports = f; module.exports = {};",
+    "function f() {} const exports = {}; exports.run = f;",
+    "function f() {} const module = {}; module.exports = f;",
+    "function f() {} function init(exports) { exports.run = f; }",
+    "function f() {} exports.run = make();",
+    "function f() {} module.exports = make();",
+    "function f() {} exports.run = f; f = make();",
+    "function f() {} var f = make(); exports.run = f;",
+    "function f() {} if (condition) exports.run = f;",
+    "function f() {} exports.run = f; const alias = exports; alias.run = make();",
+    "function f() {} module.exports = f; Object.assign(module.exports, {run: f});",
+    "const f = 1; exports.run = f;",
+    "exports.run = f; const f = () => {};",
+    "function f() {} exports.run = f; exports.run = make();",
+    "function f() {} exports.run = f; export {f};",
+    "function f() {} exports.run = f; await 0;",
+    "function f() {} exports.run = f; void import.meta;",
+    "function f() {} function other() {} "
+    "Object.defineProperty(Object.prototype, 'run', {value: other}); exports.run = f;",
+])
+def test_js_commonjs_uncertain_exports(tmp_path, source):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": source,
+        "app.js": "const lib = require('./lib'); "
+                  "const {run} = require('./lib'); "
+                  "lib(); lib.run(); run(); lib.default();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+def test_js_commonjs_incremental_exports(tmp_path):
+    project, db, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {}\n",
+        "app.js": "const lib = require('./lib'); "
+                  "function direct() { lib(); } "
+                  "function named() { lib.run(); }",
+    })
+    def users():
+        return {f for f, t in _edges_and_ids(conn)[0] if t == "lib.js::run"}
+    assert not users()
+    for source, caller in (
+            ("function run() {} exports.run = run;", "named"),
+            ("function run() {} module.exports = run;", "direct")):
+        (project / "lib.js").write_text(source)
+        index_project(str(project), db)
+        assert users() == {"app.js::" + caller}
+    (project / "lib.js").write_text("function run() {}")
+    index_project(str(project), db)
+    assert not users()
+    conn.close()
+
+
+def test_js_commonjs_esm_package_boundary(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "package.json": '{"type":"commonjs"}',
+        "nested/package.json": '{"type":"module"}',
+        "nested/lib.js": "function f() {} module.exports = f;",
+        "nested/child/package.json": '{"type":"commonjs"}',
+        "nested/child/lib.js": "function f() {} module.exports = f;",
+        "nested/app.js": "const child = require('./child/lib'); child();",
+        "app.js": "const lib = require('./nested/lib'); "
+                  "const child = require('./nested/child/lib'); "
+                  "lib(); child();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::@module", "nested/child/lib.js::f")}
+
+
+@pytest.mark.parametrize("mutate", [
+    "lib.run = other;",
+    "lib['run'] = other;",
+    "delete lib.run;",
+    "const alias = lib; alias.run = other;",
+    "Object.assign(lib, {run: other});",
+    "require('./lib.js').run = other;",
+])
+def test_js_commonjs_mutable_namespace(tmp_path, mutate):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {} exports.run = run;",
+        "safe.js": "function run() {} exports.run = run;",
+        "app.js": "const lib = require('./lib'); "
+                  "const safe = require('./safe'); "
+                  "function other() {} " + mutate +
+                  "const {run} = require('./lib.js'); "
+                  "function use() { lib.run(); run(); safe.run(); }",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::use", "safe.js::run")}
+
+
+@pytest.mark.parametrize("mutate", [
+    "require(__filename).run = other;",
+    "require.cache[__filename].exports.run = other;",
+    "require('./lib').run = other;",
+])
+def test_js_commonjs_wrapper_require_mutations(tmp_path, mutate):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {} function other() {} "
+                  "exports.run = run; " + mutate,
+        "app.js": "const lib = require('./lib'); lib.run();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+def test_js_commonjs_incremental_package_type(tmp_path):
+    project, db, conn = _index_files(tmp_path, {
+        "package.json": '{"type":"commonjs"}',
+        "nested/lib.js": "function f() {} module.exports = f;",
+        "caller/package.json": '{"type":"commonjs"}',
+        "caller/app.js": "const f = require('../nested/lib'); f();",
+    })
+    conn.close()
+
+    def calls():
+        current = connect(db)
+        result = _edges_and_ids(current)[0]
+        current.close()
+        return result
+
+    edge = {("caller/app.js::@module", "nested/lib.js::f")}
+    assert calls() == edge
+    (project / "package.json").write_text('{"type":"module"}')
+    index_project(str(project), db)
+    assert not calls()
+    nested = project / "nested/package.json"
+    nested.write_text('{"type":"commonjs"}')
+    index_project(str(project), db)
+    assert calls() == edge
+    nested.unlink()
+    index_project(str(project), db)
+    assert not calls()
+    (project / "package.json").unlink()
+    index_project(str(project), db)
+    assert calls() == edge
+
+
+def test_watch_commonjs_package_type(tmp_path, monkeypatch):
+    import time as _time
+    project, db, conn = _index_files(tmp_path, {
+        "nested/package.json": '{"type":"commonjs"}',
+        "nested/lib.js": "function f() {} module.exports = f;",
+        "app.js": "const f = require('./nested/lib'); f();",
+    })
+    conn.close()
+
+    def edit_during_poll(_seconds):
+        (project / "nested/package.json").write_text('{"type":"module"}')
+
+    monkeypatch.setattr(_time, "sleep", edit_during_poll)
+    assert watch_project(str(project), db, interval=0.2, once=True, quiet=True) == 1
+    conn = connect(db)
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+def test_js_commonjs_literal_dependency(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "helper.js": "function work() {} module.exports = work;",
+        "lib.js": "const helper = require('./helper'); "
+                  "function run() { helper(); } exports.run = run;",
+        "app.js": "const lib = require('./lib'); lib.run();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::@module", "lib.js::run"),
+                     ("lib.js::run", "helper.js::work")}
+
+
+@pytest.mark.parametrize("esm", ["export {}", "void import.meta", "await 0"])
+def test_js_commonjs_mixed_importer(tmp_path, esm):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "function f() {} module.exports = f;",
+        "app.js": "const f = require('./lib'); function use() { f(); } " + esm,
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+@pytest.mark.parametrize("mutate", [
+    r"l\u0069b.run = other;",
+    "eval('lib.run = other');",
+])
+def test_js_commonjs_opaque_namespace_mutation(tmp_path, mutate):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {} exports.run = run;",
+        "app.js": "const lib = require('./lib'); function other() {} " +
+                  mutate + " lib.run();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+def _watch_commonjs_transition(project, db, monkeypatch, change):
+    monkeypatch.setattr("time.sleep", lambda _: change())
+    assert watch_project(str(project), db, interval=0.1, once=True, quiet=True) == 1
+    conn = connect(db)
+    try:
+        return _edges_and_ids(conn)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("linked", ["app.js", "lib.js"])
+def test_watch_commonjs_source_link(tmp_path, monkeypatch, linked):
+    project, db, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {} exports.run = run;",
+        "app.js": "const lib = require('./lib'); function use() { lib.run(); }",
+    })
+    edge = ("app.js::use", "lib.js::run")
+    assert edge in _edges_and_ids(conn)[0]
+    conn.close()
+    source = project / linked
+    other = project / "other"
+    other.mkdir()
+    (other / "package.json").write_text('{"type":"module"}')
+    backing = other / linked
+    shutil.copy2(source, backing)
+    link = project / "temp-link"
+    try:
+        link.symlink_to(backing)
+    except OSError:
+        pytest.skip("symlinks not supported here")
+
+    # The bytes, size and mtime of the followed file never change.
+    edges, ids = _watch_commonjs_transition(
+        project, db, monkeypatch, lambda: link.replace(source))
+    assert edge not in edges
+    assert set(edge) <= ids
+
+    def restore():
+        source.unlink()
+        shutil.copy2(backing, source)
+
+    edges, _ = _watch_commonjs_transition(project, db, monkeypatch, restore)
+    assert edge in edges
+
+
+def test_js_commonjs_does_not_disable_linked_es_exports(tmp_path):
+    project, db, conn = _index_files(tmp_path, {
+        "lib.js": "export function run() {}",
+        "app.js": "const {run} = require('./linked'); function use() { run(); }",
+    })
+    conn.close()
+    try:
+        (project / "linked.js").symlink_to(project / "lib.js")
+    except OSError:
+        pytest.skip("symlinks not supported here")
+    index_project(str(project), db)
+    conn = connect(db)
+    edges, ids = _edges_and_ids(conn)
+    conn.close()
+    assert "linked.js::run" in ids
+    assert ("app.js::use", "linked.js::run") in edges
+
+
+@pytest.mark.parametrize("kind", ["outside-link", "inside-link", "broken-link",
+                                  "directory", "invalid-type", "invalid-json", "non-json-number"])
+def test_watch_commonjs_opaque_manifest(tmp_path, monkeypatch, kind):
+    project, db, conn = _index_files(tmp_path, {
+        "package.json": '{"type":"commonjs"}',
+        "feature/lib.js": "function run() {} module.exports = run;",
+        "app.js": "const f = require('./feature/lib'); f();",
+    })
+    edge = ("app.js::@module", "feature/lib.js::run")
+    assert edge in _edges_and_ids(conn)[0]
+    conn.close()
+    manifest = project / "feature/package.json"
+    if kind.endswith("-link"):
+        target = (project if kind == "inside-link" else tmp_path) / "manifest"
+        if kind != "broken-link":
+            target.write_text('{"type":"commonjs"}')
+        link = tmp_path / "manifest-link"
+        try:
+            link.symlink_to(target)
+        except OSError:
+            pytest.skip("symlinks not supported here")
+        change = lambda: link.replace(manifest)
+    elif kind == "directory":
+        change = manifest.mkdir
+    else:
+        text = {"invalid-type": '{"type":"unknown"}', "invalid-json": "{",
+                "non-json-number": '{"value":NaN}'}[kind]
+        change = lambda: manifest.write_text(text)
+
+    edges, ids = _watch_commonjs_transition(project, db, monkeypatch, change)
+    assert edge not in edges
+    assert set(edge) <= ids
+    edges, _ = _watch_commonjs_transition(
+        project, db, monkeypatch,
+        manifest.rmdir if kind == "directory" else manifest.unlink)
+    assert edge in edges
+
+
+def test_watch_commonjs_manifest_permissions(tmp_path, monkeypatch):
+    project, db, conn = _index_files(tmp_path, {
+        "nested/package.json": '{"type":"commonjs"}',
+        "nested/app.js": "const f = require('../lib'); f();",
+        "lib.js": "function run() {} module.exports = run;",
+    })
+    conn.close()
+    manifest = project / "nested/package.json"
+    mode = manifest.stat().st_mode
+    manifest.chmod(0)
+    try:
+        if os.access(manifest, os.R_OK):
+            pytest.skip("cannot make a file unreadable on this platform")
+        edge = ("nested/app.js::@module", "lib.js::run")
+        edges, _ = _watch_commonjs_transition(
+            project, db, monkeypatch, lambda: manifest.chmod(mode))
+        assert edge in edges
+        edges, ids = _watch_commonjs_transition(
+            project, db, monkeypatch, lambda: manifest.chmod(0))
+        assert edge not in edges
+        assert set(edge) <= ids
+    finally:
+        manifest.chmod(mode)
+
+
+def test_js_commonjs_does_not_hide_es_module_namespace(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "pkg/package.json": '{"type":"module"}',
+        "pkg/lib.js": "const module = {exports: {}}; "
+                      "export function real() {return 19;} module.exports.run = real;",
+        "app.js": "const api = require('./pkg/lib.js'); "
+                  "function call() {return api.real();} function absent() {api.run();}",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::call", "pkg/lib.js::real")}
