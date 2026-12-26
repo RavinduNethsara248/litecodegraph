@@ -28,7 +28,18 @@ impl file — not the type's file). Purging on reindex/delete is
 owner-driven: deleting or reindexing one file never deletes
 incoming edges owned by other files; if their target vanished
 they are demoted to `unresolved_edges` with the owner preserved,
-and promoted back if the target reappears. Endpoint foreign keys
+and promoted back if the target reappears. Promotion is narrow:
+only a `missing_module`/`missing_symbol` row whose raw target
+was emitted as a concrete candidate symbol ID (candidate
+provenance, stored in `unresolved_edges.promotable`) can
+promote. `external`, `ambiguous_symbol`, `unknown_receiver`,
+and `incomplete_index` rows — and missing rows that only carry
+a raw spelling — never promote, even when the spelling
+coincides with an existing symbol ID (an external Go import
+path `utils.go` beside a local `utils.go::Compute` stays
+unresolved external). Rows in DBs predating the provenance
+column default to never-promote until their owner is
+re-resolved by dependency invalidation or a reindex. Endpoint foreign keys
 are deferred `NO ACTION` (not `CASCADE`) for exactly this
 reason; the indexer revalidates stored edges before commit and
 the FK check at commit is the backstop.
@@ -285,7 +296,11 @@ edit/delete/rename/recreate sequence; that is evidence for the
 covered constructs (including extensionless JS/TS imports,
 JS/Python re-export facades, and Go sibling-package and
 module-root calls), not a universal guarantee, so use
-`--force` for a from-scratch rebuild when in doubt.
+`--force` for a from-scratch rebuild when in doubt. JS/TS
+dependency specifiers (imports, re-exports, literal
+`require`/`import()`) are read from the syntax tree, so legal
+trivia such as a comment between `from` and the specifier
+cannot hide a facade's dependency on its target.
 
 Symlinks: directory symlinks are never followed. A file symlink
 whose target resolves inside the project root is indexed under

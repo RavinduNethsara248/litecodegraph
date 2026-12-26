@@ -204,6 +204,15 @@ CREATE TABLE IF NOT EXISTS unresolved_edges (
     kind       TEXT NOT NULL,
     reason     TEXT NOT NULL,
     owner_file TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+    -- Candidate provenance for stored-edge promotion: 1 only
+    -- when raw_target is a concrete candidate symbol ID the
+    -- resolver/demotion emitted as such (see
+    -- _split_candidate), never for a raw spelling that merely
+    -- looks like a symbol ID (external import paths, type-only
+    -- or unknown-receiver spellings).  Rows predating this
+    -- column default to 0 and are never promoted; dependency
+    -- invalidation re-resolves their owners instead.
+    promotable INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (from_id, raw_target, kind, reason, owner_file)
 );
 CREATE INDEX IF NOT EXISTS idx_edges_to   ON edges(to_id);
@@ -264,7 +273,36 @@ MODULE_SENTINEL = "@module"
 # JSON {"raw": spelling-or-candidate, "reason": ...} and the
 # validate-then-split step at insert turns it into an
 # unresolved_edges row.  Placeholders are never stored in edges.
+# "promotable": true is candidate provenance: the emitter asserts
+# raw is a concrete candidate symbol ID (not a spelling), so a
+# missing_module/missing_symbol row may later promote when that
+# exact symbol appears.  Without it a row never promotes, even
+# when its raw spelling coincides with an existing symbol ID
+# (e.g. a Go external import path "utils.go" beside a local
+# utils.go::Compute) — spelling coincidence is not evidence.
 UNRESOLVED_PREFIX = "__unresolved__::"
+
+# Reasons eligible for promotion, given candidate provenance.
+# external / ambiguous_symbol / unknown_receiver /
+# incomplete_index rows never promote: the resolver already
+# decided the target is outside the project, not unique, not
+# established, or not decidable from the available config.
+_PROMOTABLE_REASONS = ("missing_module", "missing_symbol")
+_CANDIDATE_EXTENSIONS = (".py", ".js", ".ts", ".tsx", ".go", ".rs")
+
+
+def _is_candidate_id(raw: str) -> bool:
+    """True when raw has concrete symbol-ID shape file::Qualified.
+
+    Shape alone is not provenance (an external import path can
+    have this shape); it is only a necessary condition checked
+    alongside the promotable flag, so a flagged spelling such as
+    a bare name can never promote either.
+    """
+    file, sep, qualified = raw.partition("::")
+    return bool(sep and qualified
+                and file.endswith(_CANDIDATE_EXTENSIONS)
+                and not raw.startswith(UNRESOLVED_PREFIX))
 
 # unresolved_edges.reason taxonomy (stable, machine-readable):
 #   external          target is known to be outside the project
@@ -308,21 +346,52 @@ def _merge_scoped_bound(outer: set, inner: set,
     outer |= inner - declared
 
 
-def _unresolved_target(raw: str, reason: str) -> str:
+def _unresolved_target(raw: str, reason: str,
+                       promotable: bool = False) -> str:
+    spec = {"raw": raw, "reason": reason}
+    # Only an eligible reason with candidate-ID shape can carry
+    # provenance; flagging anything else is a no-op here and in
+    # _promotable_flag, so no emitter can widen promotion.
+    if promotable and reason in _PROMOTABLE_REASONS and \
+            _is_candidate_id(raw):
+        spec["promotable"] = True
     return UNRESOLVED_PREFIX + json.dumps(
-        {"raw": raw, "reason": reason}, separators=(",", ":"))
+        spec, separators=(",", ":"))
 
 
 def _parse_unresolved_target(to_id: str) -> Optional[tuple]:
+    """(raw, reason, promotable) or None for a concrete ID."""
     if not to_id.startswith(UNRESOLVED_PREFIX):
         return None
     try:
         spec = json.loads(to_id[len(UNRESOLVED_PREFIX):])
     except ValueError:
-        return (to_id, "missing_symbol")
+        return (to_id, "missing_symbol", False)
     if isinstance(spec, dict) and isinstance(spec.get("raw"), str):
-        return (spec["raw"], str(spec.get("reason") or "missing_symbol"))
-    return (to_id, "missing_symbol")
+        return (spec["raw"],
+                str(spec.get("reason") or "missing_symbol"),
+                spec.get("promotable") is True)
+    return (to_id, "missing_symbol", False)
+
+
+def _promotable_flag(raw: str, reason: str,
+                     candidate_provenance: bool) -> int:
+    """Stored promotable value: provenance + eligible reason
+    + candidate-ID shape, all three required."""
+    return int(bool(candidate_provenance)
+               and reason in _PROMOTABLE_REASONS
+               and _is_candidate_id(raw))
+
+
+def _merge_unresolved(rows: dict, row: tuple) -> None:
+    """Insert an unresolved row keyed by its primary key,
+    merging promotable by OR: if any provenance for the same
+    stored row is a concrete candidate, that reference is
+    legitimately promotable."""
+    key = row[:5]
+    existing = rows.get(key)
+    if existing is None or (row[5] and not existing[5]):
+        rows[key] = row
 
 
 def _classify_missing(raw_target: str, files_set: set) -> str:
@@ -355,19 +424,30 @@ def _split_candidate(frm: str, to: str, kind: str, owner: str,
     """Validate one candidate reference.
 
     Returns ("edge", (from, to, kind, owner)) when both endpoints
-    exist, else ("unresolved", (from, raw, kind, reason, owner)).
+    exist, else ("unresolved",
+    (from, raw, kind, reason, owner, promotable)).
     This is the single gate every stored edge passes through.
+
+    A concrete candidate ID whose endpoint is missing carries
+    candidate provenance by construction (the extractor/resolver
+    emitted that exact ID, or it is a demoted stored edge), so
+    its missing_module/missing_symbol row is promotable.  A
+    placeholder row is promotable only when its emitter flagged
+    candidate provenance; a raw spelling is not.
     """
     parsed = _parse_unresolved_target(to)
     if parsed is not None:
-        raw, reason = parsed
-        return ("unresolved", (frm, raw, kind, reason, owner))
+        raw, reason, promotable = parsed
+        return ("unresolved",
+                (frm, raw, kind, reason, owner,
+                 _promotable_flag(raw, reason, promotable)))
     if frm in symbols_set and to in symbols_set:
         return ("edge", (frm, to, kind, owner))
     missing = to if frm in symbols_set else frm
+    reason = _classify_missing(missing, files_set)
     return ("unresolved",
-            (frm, to, kind, _classify_missing(missing, files_set),
-             owner))
+            (frm, to, kind, reason, owner,
+             _promotable_flag(to, reason, True)))
 
 
 def _codegraph_dir() -> str:
@@ -461,8 +541,9 @@ def _migrate_legacy_schema(conn: sqlite3.Connection, tables: set) -> None:
         "edges", ["from_id", "to_id", "kind"]) if r[0] and r[1] and r[2]]
     old_unresolved = [r for r in rows(
         "unresolved_edges",
-        ["from_id", "raw_target", "kind", "reason", "owner_file"])
-        if all(r)]
+        ["from_id", "raw_target", "kind", "reason", "owner_file",
+         "promotable"])
+        if all(r[:5])]
 
     files = {r[0]: r for r in file_rows}
     # Preserve symbols whose file row is missing (crafted/partial
@@ -490,10 +571,12 @@ def _migrate_legacy_schema(conn: sqlite3.Connection, tables: set) -> None:
 
     new_edges: dict = {}
     new_unresolved: dict = {}
-    for frm, raw, kind, reason, owner in old_unresolved:
+    for frm, raw, kind, reason, owner, promotable in old_unresolved:
         if owner in files_set:
-            row = (remap(frm), remap(raw), kind, reason, owner)
-            new_unresolved[row] = row
+            raw = remap(raw)
+            _merge_unresolved(new_unresolved, (
+                remap(frm), raw, kind, reason, owner,
+                _promotable_flag(raw, reason, bool(promotable))))
     dropped = 0
     for frm, to, kind in edge_rows:
         frm, to = remap(frm), remap(to)
@@ -503,7 +586,10 @@ def _migrate_legacy_schema(conn: sqlite3.Connection, tables: set) -> None:
             continue
         outcome, row = _split_candidate(
             frm, to, kind, owner, symbols_set, files_set)
-        (new_edges if outcome == "edge" else new_unresolved)[row] = row
+        if outcome == "edge":
+            new_edges[row] = row
+        else:
+            _merge_unresolved(new_unresolved, row)
 
     conn.execute("PRAGMA foreign_keys = OFF")
     try:
@@ -532,6 +618,7 @@ CREATE TABLE unresolved_edges_new (
     kind TEXT NOT NULL, reason TEXT NOT NULL,
     owner_file TEXT NOT NULL REFERENCES files_new(path)
         ON DELETE CASCADE,
+    promotable INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (from_id, raw_target, kind, reason, owner_file));
 """).split(";"):
             if _ddl.strip():
@@ -543,7 +630,7 @@ CREATE TABLE unresolved_edges_new (
         conn.executemany("INSERT INTO edges_new VALUES (?,?,?,?)",
                          sorted(new_edges.values()))
         conn.executemany(
-            "INSERT INTO unresolved_edges_new VALUES (?,?,?,?,?)",
+            "INSERT INTO unresolved_edges_new VALUES (?,?,?,?,?,?)",
             sorted(new_unresolved.values()))
         for table in ("edges", "unresolved_edges", "symbols", "files"):
             if table in tables:
@@ -602,6 +689,17 @@ def connect(db_path: str) -> sqlite3.Connection:
                 not _is_current_schema(conn, tables):
             _migrate_legacy_schema(conn, tables)
         conn.executescript(SCHEMA)
+        # A current-schema DB predating candidate provenance has
+        # no promotable column (CREATE TABLE IF NOT EXISTS does
+        # not add one); existing rows default to 0, never
+        # promoted, until their owners are re-resolved.
+        unresolved_cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(unresolved_edges)")}
+        if unresolved_cols and "promotable" not in unresolved_cols:
+            conn.execute(
+                "ALTER TABLE unresolved_edges ADD COLUMN "
+                "promotable INTEGER NOT NULL DEFAULT 0")
+            conn.commit()
         conn.execute("PRAGMA foreign_keys = ON")
     except BaseException:
         conn.close()
@@ -8626,10 +8724,13 @@ def resolve_reexport_edges(symbols_set: set, edges: list,
             # The import is the final module binding but its
             # target is missing: unresolved, never an edge to
             # the shadowed local definition.
+            # new_target is the concrete candidate the re-export
+            # table denotes: candidate provenance.
             edges[i] = (frm, _unresolved_target(
                 new_target,
                 _classify_missing(new_target,
-                                  files_set or set())),
+                                  files_set or set()),
+                promotable=True),
                 kind) + tuple(edge[3:])
     return redirected
 
@@ -9209,6 +9310,7 @@ def resolve_go_edges(edges: list, symbols_set: set,
                 continue
             candidates = sibling_candidates(
                 caller_file, spec.get("package"), qualified)
+            candidate_raw = False
             if spec.get("shadowed"):
                 # A local binding shadows the sibling
                 # declaration: recorded, never an edge to it.
@@ -9245,6 +9347,7 @@ def resolve_go_edges(edges: list, symbols_set: set,
                         # the method appears.
                         raw = (f"{type_candidates[0].partition('::')[0]}"
                                f"::{qualified}")
+                        candidate_raw = True
                 if fallback == "drop":
                     continue
                 if fallback not in ("missing_symbol",
@@ -9252,7 +9355,8 @@ def resolve_go_edges(edges: list, symbols_set: set,
                                     "unknown_receiver"):
                     fallback = "missing_symbol"
                 kept.append((frm, _unresolved_target(
-                    raw, fallback), kind) + rest)
+                    raw, fallback,
+                    promotable=candidate_raw), kind) + rest)
             continue
         if kind != "calls" or \
                 not to.startswith("__go_import__::") or \
@@ -9497,7 +9601,8 @@ def resolve_rust_edges(edges: list, symbols_set: set,
                 raw_to = trait_candidates[0] if trait_candidates else to
                 kept.append((raw_from, _unresolved_target(
                     raw_to,
-                    _classify_missing(raw_from, files_set)),
+                    _classify_missing(raw_from, files_set),
+                    promotable=True),
                     kind) + rest)
                 continue
             frm = chosen_from
@@ -9520,9 +9625,12 @@ def resolve_rust_edges(edges: list, symbols_set: set,
                 # No candidate exists (external crate/macro or
                 # missing module/symbol): unresolved, not stored
                 # as a phantom edge and not silently dropped.
+                # candidates[0] is a concrete candidate ID from
+                # the prioritised candidate list: provenance.
                 kept.append((frm, _unresolved_target(
                     candidates[0],
-                    _classify_missing(candidates[0], files_set)),
+                    _classify_missing(candidates[0], files_set),
+                    promotable=True),
                     kind) + rest)
             continue
         if caller_file.endswith(".rs") and (
@@ -9531,7 +9639,8 @@ def resolve_rust_edges(edges: list, symbols_set: set,
             dropped += 1
             missing = to if frm in symbols_set else frm
             kept.append((frm, _unresolved_target(
-                to, _classify_missing(missing, files_set)),
+                to, _classify_missing(missing, files_set),
+                promotable=True),
                 kind) + rest)
             continue
         kept.append((frm, to, kind) + rest)
@@ -10317,8 +10426,16 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
                 # — a concrete raw would promote straight
                 # back into the fabricated edge.
                 raw_target = raw or qualified_guess
+            # Candidate provenance only when the raw kept the
+            # concrete explicit-specifier candidate form (not
+            # munged back to the call-site spelling above, and
+            # not an extensionless base that could coincide
+            # with a symbol ID by spelling).
             out.append((frm, _unresolved_target(
-                raw_target, reason or "missing_symbol"),
+                raw_target, reason or "missing_symbol",
+                promotable=(
+                    raw_target == f"{base}::{qualified_guess}"
+                    and base.endswith(JS_EXTENSIONS))),
                 kind) + rest)
             continue
         resolved += 1
@@ -10443,6 +10560,68 @@ def resolve_js_member_edges(edges: list, symbols_set: set,
                     continue
         out.append((frm, target, kind) + tuple(edge[3:]))
     return out, demoted
+
+
+def _js_syntax_specifiers(code: str, rel_path: str) -> list:
+    """Module specifiers in JS/TS source, from the syntax tree.
+
+    Import statements (including side-effect and type-only),
+    export-from re-exports (named, star, namespace, type-only),
+    `import x = require(...)`, literal `require(...)` calls, and
+    literal dynamic `import(...)` calls.  Reading the tree —
+    never a regex over the text — means a comment between
+    `from` and the specifier (`export {calc} from /*c*/
+    "./core.js"`), or any other legal trivia, cannot hide a
+    dependency, and a specifier-shaped string or comment cannot
+    invent one.  Specifiers are returned raw (quotes stripped,
+    matching how the resolver reads them); mapping them to
+    candidate files is _js_specifier_base/_js_candidate_files,
+    shared with resolution.
+    """
+    ext = Path(rel_path).suffix.lower()
+    if ext not in JS_EXTENSIONS:
+        ext = ".js"
+    src = code.encode("utf-8")
+    tree = _parse_js_ts(src, ext)
+    if tree is None:
+        return []
+    specifiers: list = []
+
+    def literal(node: Any) -> Optional[str]:
+        if node is None or node.type != "string":
+            return None
+        text = node_text(src, node)
+        if len(text) >= 2 and text[0] in ('"', "'") and \
+                text[-1] == text[0]:
+            return text[1:-1]
+        return None
+
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.type in ("import_statement", "export_statement",
+                         "import_require_clause"):
+            spec = literal(node.child_by_field_name("source"))
+            if spec is not None:
+                specifiers.append(spec)
+        elif node.type == "call_expression":
+            fn = node.child_by_field_name("function")
+            is_require = fn is not None and \
+                fn.type == "identifier" and \
+                node_text(src, fn) == "require"
+            is_dynamic_import = fn is not None and \
+                fn.type == "import"
+            if is_require or is_dynamic_import:
+                args = node.child_by_field_name("arguments")
+                if args is not None:
+                    named = [c for c in args.named_children
+                             if c.type != "comment"]
+                    if named:
+                        spec = literal(named[0])
+                        if spec is not None:
+                            specifiers.append(spec)
+        stack.extend(node.children)
+    return specifiers
 
 
 def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
@@ -10640,21 +10819,23 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
             if target_file != rel_posix:
                 deps.add(target_file)
         # Import/re-export specifiers with no call edge still make
-        # this file's resolution depend on the target file.
-        file_dir = posixpath.dirname(rel_posix)
-        for m in re.finditer(
-                r"""(?:from\s+|import\s*\(?\s*|require\s*\(\s*)"""
-                r"""['"](\.[^'"]+)['"]""", code):
-            spec = m.group(1)
-            joined = posixpath.normpath(
-                posixpath.join(file_dir, spec)) if file_dir else \
-                posixpath.normpath(spec)
-            if joined.startswith("../"):
-                continue
-            deps.add(joined)
-            for ext in (".js", ".ts", ".tsx"):
-                deps.add(joined + ext)
-                deps.add(joined + "/index" + ext)
+        # this file's resolution depend on the target file (a
+        # re-export facade has no edge of its own, but its
+        # importers resolve through it).  Specifiers come from
+        # the syntax tree, so comment-separated forms
+        # (`export {calc} from /*c*/ "./core.js"`) are found
+        # exactly like plain ones, and candidate files use the
+        # same specifier model as resolution (explicit vs
+        # extensionless, import map included).
+        for specifier in _js_syntax_specifiers(code, rel_path):
+            resolved = _js_specifier_base(specifier, rel_path)
+            if resolved is None:
+                continue  # bare/external specifier: no local file
+            base, explicit = resolved
+            for cand in _js_candidate_files(base, explicit):
+                if cand != rel_posix and \
+                        not cand.startswith("../"):
+                    deps.add(cand)
         return deps
     return deps
 
@@ -10667,15 +10848,21 @@ def _revalidate_stored_edges(cur) -> tuple:
     backstop).  An edge whose endpoint was deleted/renamed in
     another file is demoted to unresolved_edges with its owner
     preserved — deleting/reindexing one file never silently
-    destroys another file's facts.  An unresolved row whose
-    concrete raw_target (and from_id) now exists is promoted
-    back to an edge, so a target appearing later resolves even
-    when dependency invalidation did not re-extract the owner.
-    unknown_receiver/ambiguous rows never promote: their raw
-    spelling is not a symbol ID and uniqueness is not evidence.
+    destroys another file's facts.  An unresolved row is promoted
+    back to an edge only when it is eligible on all three counts:
+    reason missing_module/missing_symbol, candidate provenance
+    (promotable=1: the raw_target was emitted as a concrete
+    candidate symbol ID, not a spelling), and that exact symbol
+    (in the file its ID names) plus from_id now exist — so a
+    target appearing later resolves even when dependency
+    invalidation did not re-extract the owner, while an
+    external/ambiguous/unknown_receiver/incomplete_index row
+    never promotes by raw-spelling coincidence with a symbol ID.
     Returns (demoted, promoted).
     """
-    symbols_set = {r[0] for r in cur.execute("SELECT id FROM symbols")}
+    symbol_files = {r[0]: r[1] for r in cur.execute(
+        "SELECT id, file FROM symbols")}
+    symbols_set = set(symbol_files)
     files_set = {r[0] for r in cur.execute("SELECT path FROM files")}
     demoted = 0
     for frm, to, kind, owner in cur.execute(
@@ -10686,22 +10873,30 @@ def _revalidate_stored_edges(cur) -> tuple:
         outcome, row = _split_candidate(
             frm, to, kind, owner, symbols_set, files_set)
         assert outcome == "unresolved"
+        # A demoted edge re-entering unresolved may meet an
+        # existing non-promotable row with the same key; the
+        # demotion is candidate provenance, so merge by OR
+        # instead of INSERT OR IGNORE keeping promotable=0.
         cur.execute(
-            "INSERT OR IGNORE INTO unresolved_edges "
-            "(from_id, raw_target, kind, reason, owner_file) "
-            "VALUES (?,?,?,?,?)", row)
+            "INSERT INTO unresolved_edges "
+            "(from_id, raw_target, kind, reason, owner_file, "
+            "promotable) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(from_id, raw_target, kind, reason, "
+            "owner_file) DO UPDATE SET promotable = "
+            "MAX(promotable, excluded.promotable)", row)
         cur.execute(
             "DELETE FROM edges WHERE from_id = ? AND to_id = ? "
             "AND kind = ? AND owner_file = ?", (frm, to, kind, owner))
         demoted += 1
     promoted = 0
-    for frm, raw, kind, reason, owner in cur.execute(
-            "SELECT from_id, raw_target, kind, reason, owner_file "
-            "FROM unresolved_edges").fetchall():
-        if reason not in ("missing_module", "missing_symbol",
-                          "external"):
+    for frm, raw, kind, reason, owner, promotable in cur.execute(
+            "SELECT from_id, raw_target, kind, reason, owner_file, "
+            "promotable FROM unresolved_edges").fetchall():
+        if reason not in _PROMOTABLE_REASONS or not promotable:
             continue
-        if frm in symbols_set and raw in symbols_set:
+        if frm in symbols_set and raw in symbols_set and \
+                symbol_files[raw] == raw.partition("::")[0] and \
+                raw.partition("::")[0] in files_set:
             cur.execute(
                 "INSERT OR IGNORE INTO edges "
                 "(from_id, to_id, kind, owner_file) VALUES (?,?,?,?)",
@@ -11092,17 +11287,25 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     for frm, to, kind, owner in all_edges:
         outcome, row = _split_candidate(
             frm, to, kind, owner, symbols_set, files_set)
-        (resolved_edges if outcome == "edge"
-         else unresolved_rows)[row] = row
+        if outcome == "edge":
+            resolved_edges[row] = row
+        else:
+            _merge_unresolved(unresolved_rows, row)
     cur.executemany(
         "INSERT OR IGNORE INTO edges "
         "(from_id, to_id, kind, owner_file) VALUES (?,?,?,?)",
         sorted(resolved_edges.values()),
     )
+    # ON CONFLICT merge, not INSERT OR IGNORE: a fresh candidate-
+    # provenance row must upgrade a stored non-promotable row
+    # with the same key (and vice versa never downgrade).
     cur.executemany(
-        "INSERT OR IGNORE INTO unresolved_edges "
-        "(from_id, raw_target, kind, reason, owner_file) "
-        "VALUES (?,?,?,?,?)",
+        "INSERT INTO unresolved_edges "
+        "(from_id, raw_target, kind, reason, owner_file, "
+        "promotable) VALUES (?,?,?,?,?,?) "
+        "ON CONFLICT(from_id, raw_target, kind, reason, "
+        "owner_file) DO UPDATE SET promotable = "
+        "MAX(promotable, excluded.promotable)",
         sorted(unresolved_rows.values()),
     )
     # Stored rows from unchanged owners: demote edges whose
@@ -11945,7 +12148,8 @@ def _graph_generation(cur, complete: bool, failed: list) -> str:
         ("edges", "SELECT from_id, to_id, kind, owner_file FROM "
                   "edges ORDER BY from_id, to_id, kind, owner_file"),
         ("unresolved", "SELECT from_id, raw_target, kind, reason, "
-                       "owner_file FROM unresolved_edges ORDER BY "
+                       "owner_file, promotable FROM "
+                       "unresolved_edges ORDER BY "
                        "from_id, raw_target, kind, reason, owner_file"),
     ):
         h.update(f"[{table}]\n".encode())

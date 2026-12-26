@@ -3038,6 +3038,99 @@ def test_go_external_and_ambiguous_package_unresolved(tmp_path):
     assert not any(f == "main.go::main" for f, _t, _k, _o in edges)
 
 
+def test_go_external_spelling_collision_never_promotes(tmp_path):
+    """G01: a Go external import path that spells a local symbol
+    ID (`import ext "utils.go"` beside a local utils.go::Compute)
+    is unresolved external and must never promote into a
+    fabricated edge, same-run or later.  The same holds for
+    stored ambiguous/unknown_receiver/incomplete_index rows and
+    for missing_* rows without candidate provenance, whatever
+    their raw spelling coincides with; a missing_* row with
+    candidate provenance for the same raw does promote."""
+    proj, db, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "utils.go": "package utils\n\n"
+                    "func Compute() int { return 1 }\n",
+        "main.go": (
+            "package main\n\n"
+            'import ext "utils.go"\n\n'
+            "func main() { ext.Compute() }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    promotable = conn.execute(
+        "SELECT promotable FROM unresolved_edges").fetchall()
+    _assert_no_dangling(conn)
+    assert not any(t == "utils.go::Compute"
+                   for _f, t, _k, _o in edges), edges
+    assert ("main.go::main", "utils.go::Compute", "calls",
+            "external", "main.go") in unresolved, unresolved
+    assert promotable == [(0,)], promotable
+    # Stored rows for every never-promote reason, plus missing_*
+    # without candidate provenance, all spelling the existing
+    # symbol ID: a reindex must leave every one unresolved.
+    for reason in ("ambiguous_symbol", "unknown_receiver",
+                   "incomplete_index", "missing_module",
+                   "missing_symbol"):
+        conn.execute(
+            "INSERT INTO unresolved_edges (from_id, raw_target, "
+            "kind, reason, owner_file, promotable) "
+            "VALUES ('main.go::main', 'utils.go::Compute', "
+            "'calls', ?, 'main.go', 0)", (reason,))
+    # Positive control: same raw, eligible reason, candidate
+    # provenance (a different kind, so it is a distinct row).
+    conn.execute(
+        "INSERT INTO unresolved_edges (from_id, raw_target, "
+        "kind, reason, owner_file, promotable) "
+        "VALUES ('main.go::main', 'utils.go::Compute', "
+        "'extends', 'missing_symbol', 'main.go', 1)")
+    conn.commit(); conn.close()
+    result = index_project(str(proj), db)
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert result["unresolved_promoted"] == 1, result
+    assert ("main.go::main", "utils.go::Compute", "extends",
+            "main.go") in edges, edges
+    assert not any(k == "calls" for _f, _t, k, _o in edges), edges
+    for reason in ("external", "ambiguous_symbol",
+                   "unknown_receiver", "incomplete_index",
+                   "missing_module", "missing_symbol"):
+        assert ("main.go::main", "utils.go::Compute", "calls",
+                reason, "main.go") in unresolved, unresolved
+
+
+def test_missing_candidate_promotes_when_target_appears(tmp_path):
+    """Legitimate restoration still promotes: an explicit JS
+    import of a missing file stores a missing_module row with
+    candidate provenance (core.js::calc); when core.js appears
+    and dependency invalidation is prevented, promotion — not
+    re-extraction of the importer — restores the edge."""
+    proj, db, conn = _index_files(tmp_path, {
+        "app.js": ('import { calc } from "./core.js";\n'
+                   "export function run() { return calc(); }\n"),
+    })
+    rows = conn.execute(
+        "SELECT raw_target, reason, promotable "
+        "FROM unresolved_edges").fetchall()
+    assert rows == [("core.js::calc", "missing_module", 1)], rows
+    conn.execute("UPDATE meta SET value = '[]' "
+                 "WHERE key = 'deps:app.js'")
+    conn.commit(); conn.close()
+    (proj / "core.js").write_text(
+        "export function calc() { return 1; }\n")
+    result = index_project(str(proj), db)
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert result["indexed"] == 1, result  # core.js only
+    assert result["unresolved_promoted"] == 1, result
+    assert ("app.js::run", "core.js::calc", "calls",
+            "app.js") in edges, edges
+    assert unresolved == set(), unresolved
+
+
 def _graph_tables(db_path):
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -3057,6 +3150,60 @@ def _graph_tables(db_path):
         }
     finally:
         conn.close()
+
+
+def test_comment_separated_reexport_invalidates_facade(tmp_path):
+    """R02: re-export dependency discovery comes from the syntax
+    tree, not a regex requiring `from\\s+`.  A comment between
+    `from` and the specifier (`export {calc} from /*c*/
+    "./core.js"`, named and star forms) still records the
+    facade's dependency on core.js, so retargeting core.js
+    invalidates the facades and their importers transitively
+    and incremental tables equal a force index.  (With the old
+    regex the facades had no deps and kept stale edges to the
+    previous implementation.)"""
+    proj, db, conn = _index_files(tmp_path, {
+        "impl1.js": "export function calc() { return 1; }\n",
+        "impl2.js": "export function calc() { return 2; }\n",
+        "core.js": 'export { calc } from "./impl1.js";\n',
+        "facade.js": ('export { calc } from /* comment */ '
+                      '"./core.js";\n'),
+        "barrel.js": 'export * from /*c*/ "./core.js";\n',
+        "app.js": ('import { calc } from "./facade.js";\n'
+                   "export function run() { return calc(); }\n"),
+        "app2.js": ('import { calc } from "./barrel.js";\n'
+                    "export function run2() { return calc(); }\n"),
+    })
+    deps = dict(conn.execute(
+        "SELECT key, value FROM meta WHERE key IN "
+        "('deps:facade.js', 'deps:barrel.js')").fetchall())
+    edges = _all_edges(conn)
+    conn.close()
+    assert json.loads(deps["deps:facade.js"]) == ["core.js"], deps
+    assert json.loads(deps["deps:barrel.js"]) == ["core.js"], deps
+    assert ("app.js::run", "impl1.js::calc", "calls",
+            "app.js") in edges, edges
+    assert ("app2.js::run2", "impl1.js::calc", "calls",
+            "app2.js") in edges, edges
+    # Retarget the re-export chain; neither facade nor importer
+    # changes, so only dependency invalidation can move them.
+    (proj / "core.js").write_text(
+        'export { calc } from "./impl2.js";\n')
+    result = index_project(str(proj), db)
+    assert result["invalidated"] >= 4, result
+    conn = connect(db)
+    edges = _all_edges(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "impl2.js::calc", "calls",
+            "app.js") in edges, edges
+    assert ("app2.js::run2", "impl2.js::calc", "calls",
+            "app2.js") in edges, edges
+    assert not any(t == "impl1.js::calc"
+                   for _f, t, _k, _o in edges), edges
+    force_db = str(tmp_path / "force.db")
+    index_project(str(proj), force_db, force=True)
+    assert _graph_tables(db) == _graph_tables(force_db)
 
 
 def test_incremental_equals_force_across_edit_sequence(tmp_path):
