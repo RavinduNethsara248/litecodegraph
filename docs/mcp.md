@@ -23,7 +23,7 @@ python -m litecodegraph.mcp
 | `codegraph_callers` | `symbol` (required), `db` | All symbols that call the given symbol. Accepts a bare name, a qualified name (`Class.method`), or a full ID (`file.py::Class.method`); an ambiguous bare name reports all candidates with callers per candidate. |
 | `codegraph_blast` | `target` (required), `hops` (default 2), `db` | N-hop blast radius: which symbols are affected by changes to a symbol (or file path). An ambiguous bare name reports candidates instead of picking one. |
 | `codegraph_show` | `symbol` (required), `max_chars`, `limit`, `max_source_lines`, `include_source`, `include_callers`, `include_callees`, `include_unresolved`, `cursor`, `db` | One-call structured context (schema_version 1 envelope, JSON text): signature, numbered source window, callers/callees/extends/unresolved with full IDs and `file:line`, packed whole within `max_chars` of serialized JSON. Ambiguity returns an `AMBIGUOUS_SYMBOL` error with candidates. |
-| `codegraph_explore` | exactly one of `symbol` / `question`, `direction`, `depth`, `max_chars`, `max_symbols`, `max_roots`, `source`, `max_source_lines`, `include_unresolved`, `cursor`, `db` | One-call budgeted exploration (same envelope): symbol entry, or question entry (keywords → ranked candidate roots → multi-root breadth-first callers/callees). Candidates are proposals with scores, never identity claims. |
+| `codegraph_explore` | exactly one of `symbol` / `question`, `direction`, `depth`, `max_chars`, `max_symbols`, `max_roots`, `source`, `max_source_lines`, `include_unresolved`, `cursor`, `db` | One-call budgeted exploration (same envelope): symbol entry, or question entry (keywords → ranked candidate roots → multi-root breadth-first neighbours). Candidates are proposals with scores, never identity claims. |
 | `codegraph_stats` | `db` | Index statistics: files, symbols, resolved edges, unresolved reference count, per-kind edge counts, project root, last-indexed time. |
 
 For the query tools, omitting `db` resolves the DB bound to the server
@@ -95,7 +95,14 @@ JSON envelope (`schema_version: 1`) as the tool text, with
   `candidates` (question entry: ranked proposals with
   `score`, `matched_keywords`, `is_root`), `symbols`
   (distance, relation, path count; signatures for direct
-  neighbours), `edges`, and `unresolved`.
+  neighbours), `edges`, and `unresolved`. A `caller` is an
+  incoming `calls` edge and a `callee` is an outgoing `calls`
+  edge. Inheritance uses `subclass` or `superclass`. Other
+  single relations use their direction and kind as the label.
+  Entries with a non-call edge or multiple relationships
+  include `relations`, a list of distinct `{direction, kind}`
+  pairs from shortest paths. An entry with more than one
+  pair has `relation: "mixed"`.
 - Errors: `ok: false`, `error.code` one of
   `INVALID_ARGUMENT` (including unknown arguments — they are
   rejected, never ignored), `SYMBOL_NOT_FOUND`,

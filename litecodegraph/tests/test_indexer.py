@@ -6991,6 +6991,69 @@ def test_show_explore_incomplete_index_signalled(tmp_path):
     conn.close()
 
 
+def test_explore_distinguishes_calls_from_inheritance(tmp_path, monkeypatch):
+    (tmp_path / "demo.py").write_text(
+        "class Base: pass\n"
+        "class Child(Base): pass\n"
+        "def build(): return Base()\n"
+    )
+    db_path = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db_path)
+    monkeypatch.chdir(tmp_path)
+    conn = connect_readonly(db_path)
+    try:
+        env = json.loads(query_explore(conn, "Base", as_json=True, depth=1))
+        neighbours = {sym["id"]: sym for sym in env["symbols"]}
+        child = neighbours["demo.py::Child"]
+        assert child["relation"] == "subclass"
+        assert child["relations"] == [{"direction": "incoming", "kind": "extends"}]
+        build = neighbours["demo.py::build"]
+        assert build["relation"] == "caller"
+        callers = json.loads(query_callers(conn, "Base", as_json=True))
+        assert {sym["id"] for sym in env["symbols"] if sym["relation"] == "caller"} == \
+            set(callers["callers"][0]["callers"]) == {"demo.py::build"}
+        text = query_explore(conn, "Base", depth=1)
+        assert "[subclass d1] demo.py::Child" in text
+        assert "[caller d1] demo.py::build" in text
+
+        env = json.loads(query_explore(conn, "Child", as_json=True, depth=1))
+        base, = env["symbols"]
+        assert base["id"] == "demo.py::Base"
+        assert base["relation"] == "superclass"
+        assert base["relations"] == [{"direction": "outgoing", "kind": "extends"}]
+        assert "[superclass d1] demo.py::Base" in query_explore(conn, "Child", depth=1)
+    finally:
+        conn.close()
+
+
+def test_explore_keeps_multiple_kinds_for_the_same_neighbour(tmp_path):
+    (tmp_path / "demo.py").write_text(
+        "class Base: pass\nclass Child(Base): pass\n")
+    db_path = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db_path)
+    conn = connect(db_path)
+    try:
+        conn.execute("INSERT INTO edges VALUES (?, ?, ?, ?)",
+                     ("demo.py::Child", "demo.py::Base", "implements", "demo.py"))
+        conn.commit()
+
+        env = json.loads(query_explore(conn, "Base", as_json=True, depth=1))
+        child, = env["symbols"]
+        assert child["id"] == "demo.py::Child"
+        assert child["relation"] == "mixed"
+        assert child["paths"] == 2
+        assert child["relations"] == [
+            {"direction": "incoming", "kind": "extends"},
+            {"direction": "incoming", "kind": "implements"},
+        ]
+        assert env["coverage"]["symbols_total"] == 1
+        assert env["coverage"]["edges_total"] == 2
+        assert "[subclass, incoming implements d1] demo.py::Child" in \
+            query_explore(conn, "Base", depth=1)
+    finally:
+        conn.close()
+
+
 def test_mcp_show_explore_tools(tmp_path, monkeypatch):
     import litecodegraph.mcp as mcp
     proj, db, conn = _hub_project(tmp_path, n_callers=2)
