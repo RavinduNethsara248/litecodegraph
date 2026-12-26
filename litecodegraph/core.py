@@ -2,13 +2,9 @@
 """
 litecodegraph — Local SQLite code-graph indexer and query tool for AI agents.
 
-Usage:
-  python -m codegraph index <project_dir> [--db <path>] [--force] [--json]
-  python -m codegraph callers <symbol> [--db <path>] [--json]
-  python -m codegraph blast <target> [--hops N] [--db <path>] [--json]
-  python -m codegraph search <query> [--db <path>] [--json]
-  python -m codegraph show <symbol> [--db <path>] [--json]
-  python -m codegraph stats [--db <path>] [--json]
+For the command-line interface, run `codegraph --help` or
+`python -m litecodegraph --help`. Use `codegraph <command> --help` for
+options and see the CLI reference in README.md for examples.
 """
 from __future__ import annotations
 
