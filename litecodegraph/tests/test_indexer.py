@@ -5530,3 +5530,216 @@ def test_js_conditional_and_logical_uncertain_bindings(tmp_path):
             ("definite.js::@module", "definite.js::W.stat")):
         assert (frm, target, "calls", "definite.js") \
             in edges, edges
+
+
+def test_js_tdz_round8_escape_and_copy_forms(tmp_path):
+    """Round-8 mainstream forms: assignment/logical chains,
+    known copy APIs, container escape to unknown code,
+    synchronous callback parameters, constant-folded
+    computed keys, classes in containers, entries/await/
+    parameter-default extraction, and setter-via-assign
+    all invoke the stored callable before `Widget`
+    initializes, so `Widget.stat` is unresolved with no
+    fabricated edge.  Known-async callbacks, collection
+    constructors, generator methods, shadowing, and
+    definite ternary/logical-then-definite bindings
+    resolve."""
+    arrow = "() => Widget.stat()"
+    suffix = (
+        "class Widget { static stat() { return 1; } }\n"
+        "const later = () => Widget.stat();\n")
+    immediate = {
+        "assign_chain.js":
+            f"let g, h; g = h = {arrow}; g();\n",
+        "logical_chain.js":
+            f"let g, h; g ||= h ||= {arrow}; g();\n",
+        "assign_api.js":
+            f"const o = {{f: {arrow}}};\n"
+            "Object.assign({}, o).f();\n",
+        "assign_stored.js":
+            f"const o = {{f: {arrow}}};\n"
+            "const p = Object.assign({}, o); p.f();\n",
+        "array_from.js":
+            f"Array.from([{arrow}])[0]();\n",
+        "values.js":
+            f"const o = {{f: {arrow}}};\n"
+            "Object.values(o)[0]();\n",
+        "reflect_get.js":
+            f"const o = {{f: {arrow}}};\n"
+            "Reflect.get(o, 'f')();\n",
+        "reflect_stored.js":
+            f"const o = {{f: {arrow}}};\n"
+            "const h = Reflect.get(o, 'f'); h();\n",
+        "escape_obj.js":
+            f"const o = {{f: {arrow}}}; foo(o);\n",
+        "escape_arr.js":
+            f"const arr = [{arrow}]; foo(arr);\n",
+        "return_escape.js":
+            f"const o = {{f: {arrow}}};\n"
+            "function make() { return o; }\n"
+            "const p = make(); p.f();\n",
+        "yield_escape.js":
+            f"const o = {{f: {arrow}}};\n"
+            "function* gen() { yield o; }\n"
+            "gen().next();\n",
+        "throw_escape.js":
+            f"const o = {{f: {arrow}}};\n"
+            "try { throw o; } catch (e) {}\n",
+        "decorator.ts":
+            f"const o = {{f: {arrow}}};\n"
+            "class C { @foo(o) m() {} }\n",
+        "iife_return.js":
+            f"const o = {{f: {arrow}}};\n"
+            "(() => o)().f();\n",
+        "foreach_destructure.js":
+            f"const xs = [{{f: {arrow}}}];\n"
+            "xs.forEach(({f}) => f());\n",
+        "foreach_element.js":
+            f"const arr = [{arrow}];\n"
+            "arr.forEach(x => x());\n",
+        "computed_const.js":
+            "const k = 'f';\n"
+            f"const o = {{[k]: {arrow}}}; o.f();\n",
+        "computed_template.js":
+            f"const o = {{[`f`]: {arrow}}}; o.f();\n",
+        "computed_destructure.js":
+            "const k = 'f';\n"
+            f"const o = {{f: {arrow}}};\n"
+            "const {[k]: g} = o; g();\n",
+        "dynamic_key.js":
+            "const dyn = foo();\n"
+            f"const o = {{[dyn]: {arrow}}}; o.f();\n",
+        "class_in_array.js":
+            "const arr = [class { static f() "
+            "{ Widget.stat(); } }];\narr[0].f();\n",
+        "class_in_object.js":
+            "const o = {A: class { static f() "
+            "{ Widget.stat(); } }};\no.A.f();\n",
+        "entries_for_of.js":
+            f"const o = {{f: {arrow}}};\n"
+            "for (const [k, f] of Object.entries(o)) f();\n",
+        "await_alias.ts":
+            f"const g = {arrow};\n"
+            "const h = await g; h();\n",
+        "param_default.js":
+            f"function run({{f}} = {{f: {arrow}}}) "
+            "{ f(); }\nrun();\n",
+        "setter_assign.js":
+            "const s = {set x(v) { Widget.stat(); }};\n"
+            "Object.assign(s, {x: 1});\n",
+        "deep_copy.js":
+            f"const o = {{a: {{b: {{c: {{f: {arrow}}}}}}}}};\n"
+            "const p = Object.assign({}, o);\n"
+            "p.a.b.c.f();\n",
+        "long_alias.js":
+            f"const a0 = {arrow};\n" + "".join(
+                f"const a{i} = a{i - 1};\n"
+                for i in range(1, 21)) + "a20();\n",
+        "block_local.js":
+            f"const o = {{f: {arrow}}};\n"
+            "{ const {f} = o; f(); }\n",
+    }
+    deferred = {
+        "promise_then.js":
+            f"const xs = [{{f: {arrow}}}];\n"
+            "Promise.resolve(xs[0]).then(({f}) => f());\n",
+        "set_timeout.js":
+            f"setTimeout({arrow}, 0);\n",
+        "map_store.js":
+            f"const m = new Map([['f', {arrow}]]);\n",
+        "generator_method.js":
+            "class A { static *gen() "
+            "{ Widget.stat(); } }\nA.gen();\n",
+        "async_generator_method.js":
+            "class A { static async *gen() "
+            "{ Widget.stat(); } }\nA.gen();\n",
+        "shadow.js":
+            f"const g = {arrow};\n"
+            "function d() { const g = () => 1; g(); }\n"
+            "d();\n",
+        "ternary_definite.js":
+            f"const g = c ? {arrow} : {arrow};\n"
+            "function d() { g(); }\n",
+        "logical_then_definite.js":
+            f"let g = 1; g ||= () => 1; g = {arrow};\n"
+            "function d() { g(); }\n",
+        "known_local_container.js":
+            f"const o = {{f: {arrow}}};\n"
+            "function take(x) { return 1; }\ntake(o);\n",
+        "copy_deferred.js":
+            f"const o = {{f: {arrow}}};\n"
+            "function d() { const p = "
+            "Object.assign({}, o); p.f(); }\n",
+        "for_of_element.js":
+            f"const arr = [{arrow}];\n"
+            "function d() { for (const f of arr) f(); }\n",
+        "extracted_class.js":
+            "const o = {A: class { static f() "
+            "{ Widget.stat(); } }};\n"
+            "const {A} = o;\nfunction d() { A.f(); }\n",
+    }
+    files = {name: body + suffix
+             for name, body in immediate.items()}
+    files.update({name: body + suffix
+                  for name, body in deferred.items()})
+    # Member-logical conservative loss: the member call is
+    # unresolved, never a fabricated edge.
+    files["member_logical.js"] = (
+        f"const o = {{}}; o.f ||= {arrow};\n"
+        "function d() { o.f(); }\n" + suffix)
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for owner in immediate:
+        assert any(
+            r == "Widget.stat"
+            and rs == "unknown_receiver" and o == owner
+            for _frm, r, _k, rs, o in unresolved), \
+            (owner, unresolved)
+        widget_edges = [
+            frm for frm, t, _k, o in edges
+            if o == owner and t == f"{owner}::Widget.stat"]
+        assert widget_edges == [f"{owner}::later"], \
+            (owner, edges)
+    for owner in deferred:
+        assert not any(
+            r == "Widget.stat" and o == owner
+            for _frm, r, _k, _rs, o in unresolved), \
+            (owner, unresolved)
+        assert any(
+            t == f"{owner}::Widget.stat" and o == owner
+            and frm != f"{owner}::later"
+            for frm, t, _k, o in edges), (owner, edges)
+    # Dynamic-key and block-local calls are recorded
+    # unresolved, not silently dropped.
+    assert any(r == "o.f" and o == "dynamic_key.js"
+               for _frm, r, _k, _rs, o in unresolved), \
+        unresolved
+    assert any(r == "f" and o == "block_local.js"
+               for _frm, r, _k, _rs, o in unresolved), \
+        unresolved
+    # Inner shadowed `g` does not resolve to the outer `g`.
+    assert any(r == "g" and o == "shadow.js"
+               for _frm, r, _k, _rs, o in unresolved), \
+        unresolved
+    assert not any(
+        t == "shadow.js::g" and o == "shadow.js"
+        for _frm, t, _k, o in edges), edges
+    # Ternary-definite and logical-then-definite resolve.
+    assert ("ternary_definite.js::d",
+            "ternary_definite.js::g", "calls",
+            "ternary_definite.js") in edges, edges
+    assert ("logical_then_definite.js::d",
+            "logical_then_definite.js::g", "calls",
+            "logical_then_definite.js") in edges, edges
+    # Conservative losses stay unresolved, not fabricated.
+    assert any(r == "o.f" and o == "member_logical.js"
+               for _frm, r, _k, _rs, o in unresolved), \
+        unresolved
+    assert any(r == "f" and o == "for_of_element.js"
+               for _frm, r, _k, _rs, o in unresolved), \
+        unresolved
+    assert any(r == "A.f" and o == "extracted_class.js"
+               for _frm, r, _k, _rs, o in unresolved), \
+        unresolved

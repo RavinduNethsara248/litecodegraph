@@ -146,16 +146,39 @@ that point (`Widget.stat(); class Widget {...}`,
 before the class, a static block or static field
 referencing a later class) does not resolve through the
 later binding, while deferred bodies, after-assignment
-uses, and hoisted-function bare calls still do. An
-arrow/function invoked immediately in an immediate
-context in any form — `.call`/`.apply`/`.bind()`,
-`Reflect.apply`, array/object extraction,
-comma/conditional/logical, generator `.next()`,
-static-field/block forms, stored-then-called forms, or
-passed to an unknown callee that may invoke it
-synchronously — executes then, so a TDZ use inside it is
-`unknown_receiver`; stored-but-not-yet-called bodies
-remain deferred. A
+uses, and hoisted-function bare calls still do. TDZ
+tracking follows stored callables through the forms it
+models: `.call`/`.apply`/`.bind()`, `Reflect.apply`/
+`Reflect.get`, array/object extraction and destructuring,
+comma/conditional/logical and assignment chains,
+generator `.next()`, static-field/block forms,
+stored-then-called forms, known copy APIs
+(`Object.assign`/`values`/`entries`, `Array.from`),
+synchronous callback parameters (`forEach` and friends),
+constant-folded computed keys, classes stored in
+containers, and container escape to unknown code (a
+stored container passed, returned, yielded, thrown, or
+decorated through unknown code may have its members
+invoked synchronously, so they count as invoked at the
+escape point; known constructors such as `new Map(...)`
+store members without invoking them). A callable invoked
+through a modelled form in an immediate context executes
+then, so a TDZ use inside it is `unknown_receiver`;
+stored-but-not-yet-called bodies remain deferred, and
+known-async callbacks (`Promise.then`/`catch`/`finally`,
+timers, `queueMicrotask`) execute after module
+evaluation, so their module-binding uses resolve.
+Generator and async-generator methods likewise do not
+execute at iterator creation. A name bound only
+conditionally, or by a logical assignment that may never
+store the callable, is not a definite callable/class:
+its uses are unresolved until an unconditional binding
+supersedes it. Out of scope for TDZ tracking: `Proxy`,
+`eval`, `with`, the `Function` constructor, dynamic
+`import()`, truly dynamic computed keys (member calls on
+such containers are recorded unresolved conservatively),
+custom synchronous thenables, and cyclic-import TDZ
+across modules. A
 closure's inherited evidence is likewise invalidated if the
 name is rebound (assignment-form or `var`) after the
 closure is created.

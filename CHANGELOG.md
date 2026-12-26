@@ -144,12 +144,39 @@ All notable changes to litecodegraph. Format follows
   and hoisted-function bare calls still do. Immediacy
   detection for TDZ is broadened conservatively: an
   arrow/function invoked immediately in an immediate context
-  in any form — `.call`/`.apply`/`.bind()`, `Reflect.apply`,
-  array/object extraction, comma/conditional/logical,
-  generator `.next()`, static-field/block forms,
-  stored-then-called forms, and unknown-callee callbacks —
-  executes then, so its TDZ use is `unknown_receiver`, while
-  stored-but-not-yet-called controls still resolve.
+  through a modelled form — `.call`/`.apply`/`.bind()`,
+  `Reflect.apply`, array/object extraction,
+  comma/conditional/logical, generator `.next()`,
+  static-field/block forms, stored-then-called forms, and
+  unknown-callee callbacks — executes then, so its TDZ use
+  is `unknown_receiver`, while stored-but-not-yet-called
+  controls still resolve.
+- **JS TDZ tracking scope, rounds 6–8**: conditional-only
+  and logical-uncertain bindings (`if (c) { var f = ... }`,
+  `let g = 1; g ||= arrow`) are unresolved, immediate or
+  deferred, until an unconditional (or definite logical)
+  binding supersedes them; ternary-definite and
+  logical-then-definite bindings resolve. Stored-callable
+  tracking now also follows assignment/logical chains,
+  known copy APIs (`Object.assign`/`values`/`entries`,
+  `Array.from`, `Reflect.get`), synchronous callback
+  parameters, constant-folded computed keys, classes in
+  containers, `Object.entries` pair destructuring, await
+  aliases, parameter-default destructuring, setters via
+  `Object.assign`, and container escape to unknown code
+  (passed/returned/yielded/thrown/decorated containers may
+  have members invoked synchronously; known constructors
+  such as `new Map(...)` store without invoking).
+  Known-async callbacks (`Promise.then`, timers) execute
+  after module evaluation and resolve; generator methods
+  do not execute at iterator creation; inner shadowed
+  names never mark outer callables invoked; block-local
+  extractions are recorded unresolved rather than dropped.
+  Propagation caps fail unresolved rather than fabricate.
+  Out of scope: `Proxy`, `eval`, `with`, `Function`,
+  dynamic `import()`, truly dynamic computed keys
+  (conservative unresolved), custom synchronous thenables,
+  and cyclic-import TDZ.
 - **Incremental == force differential test**: a multi-language
   fixture is edited/deleted/renamed/recreated step by step and
   the incremental `symbols`/`edges`/`unresolved_edges`/`files`
