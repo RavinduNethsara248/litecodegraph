@@ -166,7 +166,7 @@ def test_go_cross_package_call():
     """Go: utils.Compute() resolves via the package index to the real
     symbol in utils/utils.go (valid layout: go.mod module demo,
     package utils in its own directory) — never a phantom
-    demo/utils::Compute ID, and fmt.Println gets no fabricated edge."""
+    demo/utils::Compute ID, and fmt.Println gets no edge."""
     db = tempfile.mktemp(suffix=".db")
     index_project(GO_FIXTURES, db, force=True)
     conn = connect(db)
@@ -474,7 +474,7 @@ def test_python_same_named_methods_are_distinct_symbols():
     assert ("mod.py::A.go", "mod.py::A.run") in edges, edges
     assert ("mod.py::B.go", "mod.py::B.run") in edges, edges
     assert ("mod.py::use_a", "mod.py::A.run") in edges, edges
-    # Unknown receiver + ambiguous method name: no fabricated edge.
+    # Unknown receiver + ambiguous method name: no edge.
     assert not any(f == "mod.py::mystery" for f, _ in edges), edges
 
 
@@ -1042,7 +1042,7 @@ def test_js_named_import_alias_targets_original(tmp_path):
 
 def test_js_bare_imports_create_no_phantom_edges(tmp_path):
     """Bare specifiers are external/unresolved: no react.js::React or
-    react::useState fabricated edges."""
+    react::useState phantom edges."""
     proj = tmp_path / "proj"; proj.mkdir()
     (proj / "app.js").write_text(
         "import React, { useState } from 'react';\n"
@@ -1229,7 +1229,7 @@ def test_rust_nested_use_tree_produces_edges(tmp_path):
 
 def test_rust_wildcard_use_is_unresolved(tmp_path):
     """use helper::* binds names one file cannot enumerate: square()
-    through it gets no fabricated edge."""
+    through it gets no edge."""
     _, _, conn = _index_files(tmp_path, {
         "helper.rs": "pub fn square(n: i32) -> i32 { n * n }\n",
         "main.rs": "use helper::*;\nfn main() { square(1); }\n",
@@ -1242,7 +1242,7 @@ def test_rust_external_crates_create_no_phantom_edges(tmp_path):
     """External crate paths are dropped by the index-time existence
     check, like Go: `use external_crate::foo; foo()`, a serde_json
     macro (imported or by path), and `crate::nonexistent::bar()`
-    fabricate no external_crate.rs::foo / serde_json.rs::json /
+    produce no external_crate.rs::foo / serde_json.rs::json /
     nonexistent.rs::bar edge, while a real local module call in
     the same file still edges."""
     _, _, conn = _index_files(tmp_path, {
@@ -1905,9 +1905,10 @@ def test_show_withholds_stale_source(tmp_path):
 #    S07, N05, N06, N09) ────────────────────────────────────────────────────
 
 def test_docs_do_not_promise_what_readme_qualified():
-    """D01-D04: supporting docs/templates must not promise
-    no-fabricated-edges, force equivalence, or single-pass indexing
-    more strongly than the README, and MCP docs must not imply
+    """D01-D04: supporting docs/templates must not make
+    an unqualified never-invents-an-edge promise, or promise
+    force equivalence or single-pass indexing more strongly
+    than the README, and MCP docs must not imply
     indexing binds later queries."""
     from pathlib import Path
     root = Path(__file__).resolve().parents[2]
@@ -5126,8 +5127,8 @@ def test_js_tdz_immediately_invoked_forms(tmp_path):
     later class initializes, so its TDZ use does not resolve.
     Plainly bound not-yet-called and after-initialization
     controls still resolve; container-stored controls are
-    the documented precision loss of the blanket escape
-    rule (see test_js_tdz_blanket_escape_rule)."""
+    the documented precision loss of the listed-trigger
+    escape rule (see test_js_tdz_listed_trigger_escape_rule)."""
     forms = {
         "call.js": "(() => Widget.stat()).call(null);\n",
         "apply.js": "(() => Widget.stat()).apply(null);\n",
@@ -5271,13 +5272,12 @@ def test_js_tdz_immediately_invoked_forms(tmp_path):
             (name, edges)
     # Deferred controls: plainly bound callables called only
     # after the class initializes (or from a deferred body)
-    # resolve.  Precision loss by design (blanket escape
-    # rule): the container-stored arrows (`arr`, `o`) read
-    # unresolved even though they are only called after
+    # resolve.  Precision loss by design (listed-trigger
+    # escape rule): the container-stored arrows (`arr`, `o`)
+    # read unresolved even though they are only called after
     # initialization, because storing a callable in a
-    # container in an immediate context is treated as
-    # invoked-at-escape rather than tracking every
-    # extraction/copy/escape form.
+    # container in an immediate context is one of the listed
+    # triggers treated as invoked-at-escape.
     assert any(raw == "Widget.stat"
                and reason == "unknown_receiver"
                and owner == "deferred.js"
@@ -5289,13 +5289,25 @@ def test_js_tdz_immediately_invoked_forms(tmp_path):
                 "deferred.js") in edges, edges
 
 
-def test_js_tdz_blanket_escape_rule(tmp_path):
-    """Blanket conservative rule instead of form enumeration:
-    a callable stored in a container, copied, or escaping to
-    unknown code in an immediate context is treated as
-    invoked at the escape point, so a reference inside it to
-    a not-yet-initialised module binding is unresolved —
-    never fabricated, never a crash.  Covers the crash
+def test_js_tdz_listed_trigger_escape_rule(tmp_path):
+    """Listed-trigger conservative rule: a callable stored
+    in a container, copied, or escaping to unknown code in
+    an immediate context through one of the listed triggers
+    is treated as invoked at the escape point, so a
+    reference inside it to a not-yet-initialised module
+    binding is unresolved in these fixtures, and indexing
+    does not crash.  This is not a complete model — the
+    out-of-scope families that may still resolve through
+    the later binding (await/thenables, coercion protocols,
+    dynamic member dispatch, compound/update/for-target
+    setters, wrapped-instance provenance, JSX
+    children/render props/component references, TS
+    angle-bracket assertions, circular imports, dynamic
+    code) and the precision losses (arithmetic augmented
+    assignment, destructuring/parameter defaults, escaping
+    class/instance marking all members,
+    async-after-await/Promise.then/setTimeout) are named
+    in docs/languages.md.  Covers the crash
     repros (Array.from/new Map/Set/WeakSet/spread call/
     String.replace callback/Symbol.iterator spread), the
     destructuring/logical-assignment/generator-consumption/
@@ -5487,7 +5499,7 @@ def test_js_branching_container_fast_and_unresolved(tmp_path):
     """Branching container chain o0..o12 escaped to unknown
     code: indexing is fast (no exponential path
     enumeration) and the TDZ reference inside is unresolved,
-    not fabricated."""
+    not resolved through the later binding."""
     import time
     code = "const o0 = {f: () => Widget.stat()};\n" + "".join(
         f"const o{i} = {{a: o{i - 1}, b: o{i - 1}}};\n"

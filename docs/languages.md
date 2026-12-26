@@ -147,36 +147,54 @@ before the class, a static block or static field
 referencing a later class) does not resolve through the
 later binding, while deferred bodies, after-assignment
 uses, and hoisted-function bare calls still do. For a
-callable body, immediacy is a blanket conservative rule
-rather than an enumeration of invocation forms: a
-callable invoked from an immediate context (directly, via
+callable body, immediacy is a listed-trigger conservative
+rule, not a complete model of JS evaluation: only the
+triggers listed here mark a body as invoked at a point in
+an immediate context, so a TDZ use inside it is
+`unknown_receiver`. The triggers are: a call from an
+immediate context (directly, via
 `.call`/`.apply`/`.bind()`/`Reflect.apply`, extraction,
 generator `.next()`, or transitively through another
-immediately invoked callable), stored in a container
+callable marked invoked this way); storage in a container
 (array/object literal, member assignment including
-logical assignment), copied to another binding or member,
-or escaping to unknown code in an immediate context
-(call/new argument including spread and tagged-template
+logical assignment); a copy to another binding or member;
+escape to unknown code in an immediate context (call/new
+argument including spread and tagged-template
 substitutions, return/yield/throw, decorator,
-destructuring or `for...of` source, JSX handler) is
-treated as invoked at that point, so a TDZ use inside it
-is `unknown_receiver`. Unknown code may invoke, extract,
-read a getter, assign through a setter, or consume a
-generator iterator in forms too many to track soundly, so
-this deliberately trades precision for honesty: a
-container-stored, copied, or escaped callable that in
-fact only runs after the binding initializes also reads
-unresolved. A plain named binding
+destructuring or `for...of` source, JSX attribute
+handler); a getter read or plain setter assignment; a
+destructuring or parameter default; and the right-hand
+side of an augmented assignment. A plain named binding
 (`const g = () => ...`, function/class/method/field
-definitions) is not an escape and remains deferred unless
-called from an immediate context, and an escape after the
-binding initializes resolves normally. Out of scope for
-this rule: invocation during module evaluation through
-circular imports of an exported callable, and dynamic
-code (`eval`, `Function`, proxies) — references reached
-only that way may still resolve through the later
-binding. A
-closure's inherited evidence is likewise invalidated if the
+definitions) is not by itself a trigger and remains
+deferred unless called from an immediate context, and a
+trigger after the binding initializes resolves normally.
+
+This rule has known gaps in both directions. Out of
+scope — a reference reached only this way may still
+resolve through the later binding even if it in fact runs
+before initialization: invocation during module
+evaluation through circular imports of an exported
+callable; dynamic code (`eval`, `Function`, proxies);
+`await` copy/call forms and thenables; coercion protocols
+invoked implicitly (`toString`/`valueOf`/
+`Symbol.hasInstance`/`Symbol.dispose`); dynamic member
+dispatch (`A[k]()`); setters reached through compound or
+update assignment or `for`-loop targets; wrapped-instance
+provenance (a ternary- or parenthesized-`new` instance
+whose methods then run immediately); JSX children, render
+props, and component references; and TS angle-bracket
+type assertions (`<T>expr`). Precision is also lost the
+other way — these read unresolved even when the body in
+fact only runs after initialization: container-stored,
+copied, or escaped callables generally; an arithmetic
+augmented assignment escaping its right-hand side;
+destructuring and parameter defaults treated as escaped;
+an escaping class or instance marking all of its members
+invoked; and async bodies after `await`, `Promise.then`
+callbacks, and `setTimeout` callbacks, which are not
+modelled as deferred. A closure's inherited evidence is
+likewise invalidated if the
 name is rebound (assignment-form or `var`) after the
 closure is created.
 

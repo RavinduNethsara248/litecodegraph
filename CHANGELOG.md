@@ -142,30 +142,48 @@ All notable changes to litecodegraph. Format follows
   `f(); var f = () => ...`) no longer resolves through the
   later binding, while deferred bodies, after-assignment uses,
   and hoisted-function bare calls still do. Immediacy
-  detection for TDZ is a blanket conservative rule rather
-  than an enumeration of invocation forms: a callable
-  invoked from an immediate context, stored in a container,
-  copied to another binding/member, or escaping to unknown
-  code in an immediate context (argument, return/yield/
-  throw, destructuring/`for...of` source, tagged-template
-  substitution, JSX handler) is treated as invoked at that
-  point, so its TDZ use is `unknown_receiver`. This trades
-  precision for honesty — a container-stored, copied, or
-  escaped callable that only runs after the binding
-  initializes also reads unresolved — while plain named
-  bindings remain deferred unless called immediately, and
-  escapes after initialization resolve. Circular-import
-  invocation of an exported callable during module
-  evaluation and dynamic code (`eval`, `Function`,
-  proxies) are out of scope for the rule.
+  detection for TDZ is a listed-trigger conservative rule,
+  not a complete model of JS evaluation: only the listed
+  triggers — a call from an immediate context, storage in
+  a container, a copy to another binding/member, escape to
+  unknown code in an immediate context (argument,
+  return/yield/throw, destructuring/`for...of` source,
+  tagged-template substitution, JSX attribute handler), a
+  getter read or plain setter assignment, a destructuring
+  or parameter default, an augmented-assignment right-hand
+  side — mark a callable invoked at that point, so its TDZ
+  use is `unknown_receiver`; plain named bindings remain
+  deferred unless called immediately, and triggers after
+  initialization resolve. Known gaps remain in both
+  directions. Out of scope, so a reference reached only
+  that way may still resolve through the later binding:
+  circular-import invocation of an exported callable
+  during module evaluation, dynamic code (`eval`,
+  `Function`, proxies), `await` copy/call forms and
+  thenables, implicitly invoked coercion protocols
+  (`toString`/`valueOf`/`Symbol.hasInstance`/
+  `Symbol.dispose`), dynamic member dispatch (`A[k]()`),
+  setters reached through compound/update assignment or
+  `for`-loop targets, wrapped-instance provenance
+  (ternary-/parenthesized-`new`), JSX children/render
+  props/component references, and TS angle-bracket type
+  assertions. Precision losses the other way (unresolved
+  even when the body only runs after initialization):
+  container-stored/copied/escaped callables generally, an
+  arithmetic augmented assignment escaping its right-hand
+  side, destructuring/parameter defaults treated as
+  escaped, an escaping class/instance marking all members
+  invoked, and async-after-`await`/`Promise.then`/
+  `setTimeout` bodies not modelled as deferred.
 - **Incremental == force differential test**: a multi-language
   fixture is edited/deleted/renamed/recreated step by step and
   the incremental `symbols`/`edges`/`unresolved_edges`/`files`
   tables are asserted equal to a force index after every step.
 - **Docs honesty pass, completed** (external audit D01–D04): the FAQ,
   how-it-works, and languages pages (plus issue/PR templates and
-  CONTRIBUTING) no longer promise "never fabricates an edge",
-  force-index equivalence, or single-pass indexing more strongly
+  CONTRIBUTING) no longer make the unqualified
+  never-invents-an-edge promise, force-index equivalence,
+  or single-pass indexing more strongly
   than the README; all now carry the same qualified wording
   (conservative resolution as intent, known exceptions named).
   MCP docs now state that indexing does not bind later queries —
@@ -232,8 +250,9 @@ All notable changes to litecodegraph. Format follows
   (index → blast → show → search from inside the project) in CI.
   Source-install instructions also gained the missing
   `cd litecodegraph`.
-- **README honesty pass** (external audit): "no fabricated edges" is
-  softened to the conservative-resolution intent plus the known
+- **README honesty pass** (external audit): the unqualified
+  never-invents-an-edge wording is softened to the
+  conservative-resolution intent plus the known
   exceptions (renamed JS default imports, missing-module imports,
   unique-name receiver heuristic); one-pass indexing, force-index
   equivalence, diff completeness, and embedding determinism claims
@@ -334,7 +353,7 @@ All notable changes to litecodegraph. Format follows
   stored; `_WILDCARD_IMPORTS` is read by that pass, not write-only).
   Class bases come from the AST superclass list, so
   `class Repo(Generic[T], metaclass=Meta)` extends `Generic` only —
-  no fabricated `extends metaclass` / `extends Meta` / `extends T`.
+  no `extends metaclass` / `extends Meta` / `extends T` edge.
   Rust `use` trees are walked recursively, so
   `use crate::helper::{square, cube as cb}` edges `square()` and
   `cb()` to `helper.rs::square` / `helper.rs::cube`; the dead
@@ -347,7 +366,7 @@ All notable changes to litecodegraph. Format follows
   from "Full" to "Partial" with the remaining limitations named.
   Follow-up review fixes on the same PR: Rust candidate edges are
   dropped at index time when the target symbol does not exist
-  (external crates/macros and `crate::nonexistent` fabricate no
+  (external crates/macros and `crate::nonexistent` produce no
   phantom edge, like Go), and `self::`/`super::` follow
   file-as-module semantics (`src/helper.rs` submodules in
   `src/helper/`, `super::` from `src/sub.rs` is `src/helper.rs`,
@@ -377,7 +396,7 @@ All notable changes to litecodegraph. Format follows
   longer eats symbols. `import {original as alias}` calls now edge
   to the original exported symbol instead of a phantom alias target,
   and bare/external imports (`react`, `@org/pkg`) are unresolved —
-  no fabricated `react.js::React` edges (an `import_map` prefix
+  no `react.js::React` edges (an `import_map` prefix
   remap still resolves). Go cross-package calls resolve through a
   package index (`go.mod` module path → package directory → real
   symbol ID, e.g. `utils/utils.go::Compute`); external, ambiguous,
@@ -428,7 +447,7 @@ All notable changes to litecodegraph. Format follows
   qualified names (including partial, e.g. `Inner.deep`) and full IDs are
   accepted by `callers`/`blast`/`show`/`search` and the MCP callers/blast
   tools. Call sites with an undeterminable receiver and an ambiguous
-  method name get no fabricated edge, and an explicit container
+  method name get no edge, and an explicit container
   (`self`/`this`/`ClassName`) that lacks the method no longer falls back
   to a unique unrelated definition. Python module imports
   (`import mod`, `import pkg.mod as m`) and aliased symbol imports

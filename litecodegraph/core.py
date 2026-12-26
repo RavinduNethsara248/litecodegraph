@@ -871,7 +871,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 # bases; a subscript base contributes its head only
                 # (Generic[T] -> Generic, never T), and keyword
                 # arguments (metaclass=Meta) are not bases at all.
-                # Regex-scraping the argument list fabricated
+                # Regex-scraping the argument list invented
                 # `extends metaclass` / `extends Meta` / `extends T`.
                 if node.type == "class_definition":
                     for child in node.children:
@@ -1131,7 +1131,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         defined name resolves when it is unique in the file, or when one
         candidate lives in the caller's own container.  When several
         same-named symbols exist and the call site cannot determine the
-        container, no edge is fabricated (returns None) rather than
+        container, no edge is stored (returns None) rather than
         guessing which class was meant.
         """
         if callee in imported_symbols:
@@ -1276,8 +1276,8 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             seg not in info["members"]:
                         # Explicit local container without the
                         # member (it may be inherited): recorded
-                        # missing_symbol, never a fabricated
-                        # edge and never silently dropped.
+                        # missing_symbol, not an invented
+                        # edge and not silently dropped.
                         return _unresolved_target(
                             qualified, "missing_symbol")
                     info, member_conditional = \
@@ -2216,7 +2216,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         parent_id = f"__wildcard__::{expr}"
                     # An explicit chain naming no known
                     # module/container (external.Base) is
-                    # unresolved: no fabricated edge.
+                    # unresolved: no edge stored.
                 elif expr in imported_symbols:
                     target_file, original = imported_symbols[expr]
                     parent_id = f"{target_file}::{original}"
@@ -2256,7 +2256,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     # must target the original symbol, not a phantom `file::alias`.
     imported_names: dict[str, tuple[str, str]] = {}
     # Names imported from bare/external specifiers: unresolved, and
-    # never turned into fabricated `package.js::Name` edges.
+    # not turned into invented `package.js::Name` edges.
     external_names: set[str] = set()
     # Namespace imports from relative/import-mapped specifiers:
     # local name -> target file, so `import * as utils from
@@ -2662,7 +2662,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     # unless import_map explicitly remaps the prefix
                     # (e.g. {"@": "src"} for "@/utils").  External names
                     # stay unresolved — no phantom `react.js::React`
-                    # edge is fabricated for a third-party module.
+                    # edge is invented for a third-party module.
                     for prefix, mapped in sorted(
                             _IMPORT_MAP.items(), key=lambda kv: -len(kv[0])):
                         if import_src == prefix:
@@ -2917,7 +2917,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         Imported names keep file::name; a locally defined name resolves
         when unique in the file or present in the caller's container.
         Ambiguous same-named methods with an unknown receiver get no
-        fabricated edge.
+        invented edge.
         """
         if callee in imported_names:
             target_file, original = imported_names[callee]
@@ -3250,7 +3250,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         expression is invoked during evaluation of the
         enclosing immediate context, else None.
 
-        Broad and conservative: direct calls, `.call`/`.apply`,
+        Listed forms only: direct calls, `.call`/`.apply`,
         `.bind(...)()`, `Reflect.apply` and any other call
         argument (an unknown callee may invoke a callback
         synchronously), array/object extraction then call,
@@ -3262,8 +3262,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         assignment whose result is discarded) and discarded
         forms (condition, comparison, `typeof`) do not count
         here; container storage, copies, parameter defaults,
-        and JSX handlers are handled by the blanket escape
-        rule in scan_call_sites(), not by this inline check.
+        and JSX attribute handlers are separate listed
+        triggers in scan_call_sites(), not this inline check.
+        Forms outside both lists are not modelled (see
+        record_escape).
         """
         if stage is None:
             stage = "gen" if node.type == \
@@ -3483,17 +3485,20 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
 
     # Immediate invocation of stored callables: a function/
     # arrow/method/static-field/array/object member that is
-    # called (in any form) from an immediate context, or from
-    # another callable that is itself immediately invoked,
-    # executes then — its body is not deferred past a
-    # module-level TDZ/var assignment.  Call/escape sites
-    # are collected with their enclosing callable as context
-    # and propagated by earliest invocation time.  On top of
-    # actual calls, the blanket escape rule in
-    # scan_call_sites() treats a callable stored in a
-    # container, copied, or escaping to unknown code in an
-    # immediate context as invoked at the escape point,
-    # instead of enumerating extraction/copy/escape forms.
+    # called through one of the listed call forms from an
+    # immediate context, or from another callable that is
+    # itself marked immediately invoked, executes then —
+    # its body is not deferred past a module-level TDZ/var
+    # assignment.  Call/escape sites are collected with
+    # their enclosing callable as context and propagated by
+    # earliest invocation time.  On top of actual calls,
+    # the listed escape triggers in scan_call_sites() treat
+    # a callable stored in a container, copied, or escaping
+    # to unknown code in an immediate context as invoked at
+    # the escape point.  This is a listed-trigger rule, not
+    # a complete model: forms outside the list are not
+    # modelled and may still resolve through a later
+    # binding (see record_escape).
     bound_callables: dict[str, list[tuple]] = {}
     bound_iterators: dict[str, list[tuple]] = {}
     bound_instances: dict[str, list[tuple]] = {}
@@ -3850,9 +3855,9 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     # would otherwise materialise exponentially many
     # paths.  Past the budget, alias subpaths are simply
     # not tracked — a stored-then-called use through such
-    # an alias stays unresolved (precision loss), never
-    # fabricated, and the blanket escape rule below does
-    # not depend on these copies.
+    # an alias stays unresolved (precision loss), and the
+    # listed escape triggers below do not depend on these
+    # copies.
     alias_copy_budget = [4096]
     for path, effective, value in alias_bindings:
         for node, kind in resolve_callable(value, effective):
@@ -3949,34 +3954,50 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
 
         def record_escape(expr: Any, pos: int,
                           ctx: Any = None) -> None:
-            # Blanket conservative rule (sound
-            # over-approximation, no form enumeration): a
-            # callable that is stored in a container,
-            # copied to another binding/member, or escapes
-            # to unknown code — call/new argument (incl.
-            # spread and tagged-template substitution),
+            # Listed-trigger conservative rule: a callable
+            # that is stored in a container, copied to
+            # another binding/member, or escapes to unknown
+            # code — call/new argument (incl. spread and
+            # tagged-template substitution),
             # return/yield/throw, decorator, destructuring
-            # source, for-of source, JSX handler — in an
+            # source, for-of source, JSX attribute handler,
+            # destructuring/parameter default,
+            # augmented-assignment right-hand side — in an
             # immediate context is treated as invoked at
-            # the escape point.  Unknown code may invoke
-            # it synchronously, extract and call it, read
-            # a getter, assign through a setter, or
-            # consume a generator iterator, in forms too
-            # many to enumerate soundly; marking it
-            # invoked-at-escape makes a not-yet-initialised
-            # module binding referenced inside it
-            # unresolved instead of fabricated.  The cost
-            # is precision: a container-stored callable
-            # only ever called after the binding
-            # initializes also reads unresolved.  A plain
+            # the escape point, so a not-yet-initialised
+            # module binding referenced inside it reads
+            # unresolved.  This is not a complete model of
+            # JS evaluation.  Out of scope — a reference
+            # reached only that way may still resolve
+            # through the later binding: circular-import
+            # invocation during module evaluation, dynamic
+            # code (eval/Function/proxies), await copy/call
+            # forms and thenables, implicitly invoked
+            # coercion protocols (toString/valueOf/
+            # Symbol.hasInstance/Symbol.dispose), dynamic
+            # member dispatch (A[k]()), setters reached
+            # through compound/update assignment or
+            # for-loop targets, wrapped-instance provenance
+            # (ternary-/parenthesized-new), JSX
+            # children/render props/component references,
+            # and TS angle-bracket type assertions.  The
+            # cost the other way is precision: a
+            # container-stored/copied/escaped callable only
+            # ever called after the binding initializes
+            # also reads unresolved, as do an arithmetic
+            # augmented assignment's right-hand side,
+            # destructuring/parameter defaults, every
+            # member of an escaping class/instance, and
+            # async-after-await/Promise.then/setTimeout
+            # bodies (not modelled as deferred).  A plain
             # named binding (`const g = () => ...`,
             # function/class/method/field definitions)
-            # is not an escape and stays deferred unless
-            # actually called from an immediate context.
-            # Escapes inside a deferred callable are
-            # recorded against that callable as context
-            # and only take effect if it is itself
-            # invoked immediately (fixpoint below).
+            # is not by itself a trigger and stays deferred
+            # unless actually called from an immediate
+            # context.  Escapes inside a deferred callable
+            # are recorded against that callable as context
+            # and only take effect if it is itself invoked
+            # immediately (propagation below).
             if expr is None:
                 return
             t = expr.type
@@ -5096,7 +5117,8 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             # that callable/field is itself invoked from an
             # immediate context, or stored in a container,
             # copied, or escaping to unknown code there
-            # (blanket escape rule in scan_call_sites()),
+            # (listed escape triggers in scan_call_sites();
+            # unlisted forms are not modelled),
             # before the binding initializes.  Static
             # blocks/fields, heritage,
             # computed names, and decorators evaluate with
@@ -5961,7 +5983,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     edges: list[Edge] = []
     local_names: set[str] = set()
     # Names imported from std/core/alloc: explicitly external, so
-    # HashMap::new() / Display impls get no fabricated edge.
+    # HashMap::new() / Display impls get no edge.
     external_names: set[str] = set()
     # local name -> [(target file, original name), ...], so
     # `use helper::cube as cb` resolves cb() to helper.rs::cube.
@@ -5974,7 +5996,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     # first candidate whose target symbol exists at index time,
     # like Go.  That is what keeps external crates
     # (`use external_crate::foo`, `serde_json::json!`,
-    # `crate::nonexistent::bar`) from fabricating phantom
+    # `crate::nonexistent::bar`) from inventing phantom
     # `external_crate.rs::foo` edges: the guessed file/symbol is
     # not in the index, so it lands unresolved.  Keeping only the first
     # existing candidate also dedupes layouts where several
@@ -6166,7 +6188,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         cb (original cube) against helper.rs.  A wildcard
         (`use helper::*`) binds names this file cannot enumerate, so
         it is explicitly unresolved: nothing is recorded and calls
-        through it get no fabricated edge.
+        through it get no edge.
         """
         if node.type == "identifier":
             name = node_text(src, node)
@@ -6630,7 +6652,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         # shorthand_field_identifier, not an identifier — it
         # was previously missed, so the outer evidence for x
         # survived the destructuring).  Popping a non-binding
-        # identifier is safe (lost edge, never a fabricated
+        # identifier is safe (a lost edge, not an invented
         # one).
         names = []
         stack = [n] if n is not None else []
@@ -8354,7 +8376,7 @@ def resolve_rust_edges(edges: list, symbols_set: set,
     `mod` tree actually includes the caller file wins when
     exactly one does; otherwise lib.rs (extraction order) wins.
     `implements` edges also require the implementing type to
-    exist, so `impl Display for String` fabricates neither end.
+    exist, so `impl Display for String` invents neither end.
     Candidates with no existing target become __unresolved__
     rows (missing_module/missing_symbol) for the insert-time
     split instead of being silently dropped.
