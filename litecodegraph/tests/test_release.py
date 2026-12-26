@@ -20,6 +20,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "check_release.py"
 if not SCRIPT.is_file():
+    if (ROOT / "pyproject.toml").is_file():
+        raise AssertionError(
+            "scripts/check_release.py missing from the repo — "
+            "the release gate must not silently disable itself")
     # Installed-package run (site-packages): the repo script is not
     # shipped, so there is nothing to gate.
     pytest.skip("scripts/check_release.py not present (installed "
@@ -47,7 +51,8 @@ def _make_root(tmp_path, pyproject="0.6.0", package="0.6.0",
                      "## 0.5.2 — 2026-12-25\n")
     (root / "CHANGELOG.md").write_text(changelog)
     (root / "SECURITY.md").write_text(
-        "| {}.x (latest) | ✅ |\n".format(security))
+        "| {}.x (latest) | ✅ |\n| < {} | ❌ |\n".format(
+            security, security))
     return root
 
 
@@ -134,7 +139,9 @@ def _make_wheel(path, extra=(), version=None, metadata_version=None,
         zf.writestr(info + "/METADATA",
                     "Name: litecodegraph\nVersion: {}\n".format(
                         metadata_version or version))
-        zf.writestr(info + "/RECORD", "")
+        zf.writestr(info + "/RECORD",
+                    "litecodegraph/__init__.py,,\n")
+        zf.writestr(info + "/WHEEL", "Wheel-Version: 1.0\n")
         if entry_points:
             zf.writestr(info + "/entry_points.txt", entry_text or (
                 "[console_scripts]\n"
@@ -214,3 +221,33 @@ def test_changelog_invalid_date_and_duplicate_unreleased(tmp_path):
     errors = check_release.check_consistency(root)
     assert any("exactly one" in e for e in errors)
     assert any("invalid date" in e for e in errors)
+
+
+def test_security_missing_and_stale_rows(tmp_path):
+    root = _make_root(tmp_path)
+    (root / "SECURITY.md").unlink()
+    assert any("missing" in e
+               for e in check_release.check_consistency(root))
+    root = _make_root(tmp_path)
+    with open(str(root / "SECURITY.md"), "a") as fh:
+        fh.write("| 0.5.x | ✅ |\n")
+    assert any("stale" in e
+               for e in check_release.check_consistency(root))
+
+
+def test_unreleased_must_be_empty_at_tag(tmp_path):
+    root = _make_root(tmp_path, changelog=(
+        "## Unreleased\n\n- forgotten entry\n\n"
+        "## 0.6.0 — 2026-12-26\n"))
+    assert check_release.check_consistency(root) == []
+    errors = check_release.check_consistency(root, tag="v0.6.0")
+    assert any("not empty" in e for e in errors)
+
+
+def test_wheel_backslash_and_case_entry(tmp_path):
+    wheel = _wheel(tmp_path)
+    _make_wheel(wheel, extra=("litecodegraph/..\\evil.py",))
+    assert check_release.check_wheel(wheel, version=VERSION)
+    _make_wheel(wheel, entry_text=(
+        "[console_scripts]\nCodeGraph = litecodegraph.cli:main\n"))
+    assert check_release.check_wheel(wheel, version=VERSION)

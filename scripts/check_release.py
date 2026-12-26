@@ -21,9 +21,8 @@ what the test suite asserts on every PR.
 """
 
 import argparse
-import configparser
+import ast
 import datetime
-import io
 import re
 import sys
 import zipfile
@@ -34,7 +33,17 @@ VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$")
 
 
 def pyproject_version(root=ROOT):
-    """The [project] table's version, section-aware."""
+    """The [project] table's version (tomllib where available)."""
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            with open(str(root / "pyproject.toml"), "rb") as fh:
+                return tomllib.load(fh).get("project", {}).get("version")
+        except Exception:
+            return None
     section = None
     for line in (root / "pyproject.toml").read_text(
             encoding="utf-8").splitlines():
@@ -50,12 +59,35 @@ def pyproject_version(root=ROOT):
 
 
 def package_version(root=ROOT):
-    """The last __version__ assignment wins, as at import time."""
+    """Last top-level __version__ assignment, as at import time."""
     text = (root / "litecodegraph" / "__init__.py").read_text(
         encoding="utf-8")
-    matches = re.findall(r'^__version__\s*=\s*"([^"]+)"', text,
-                         re.MULTILINE)
-    return matches[-1] if matches else None
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    value = None
+    for node in tree.body:
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == "__version__":
+                if isinstance(node.value, ast.Constant) and isinstance(
+                        node.value.value, str):
+                    value = node.value.value
+                else:
+                    value = None
+    return value
+
+
+def _changelog_text(root):
+    """Changelog with fenced code blocks removed."""
+    text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    return re.sub(r"^```.*?^```\s*$", "", text,
+                  flags=re.MULTILINE | re.DOTALL)
 
 
 def changelog_versions(root=ROOT):
@@ -65,7 +97,7 @@ def changelog_versions(root=ROOT):
     looser (``## 0.6.0-alpha``, a missing date, trailing text) is
     not a release heading and will fail the latest-version check.
     """
-    text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    text = _changelog_text(root)
     return re.findall(
         r"^## (\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?) — \d{4}-\d{2}-\d{2}\s*$",
         text, re.MULTILINE)
@@ -90,7 +122,7 @@ def check_consistency(root=ROOT, tag=None):
     if proj != pkg:
         errors.append("version mismatch: pyproject.toml={!r} "
                       "litecodegraph/__init__.py={!r}".format(proj, pkg))
-    text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    text = _changelog_text(root)
     headings = re.findall(r"^## (.+?)\s*$", text, re.MULTILINE)
     if not headings or headings[0] != "Unreleased":
         errors.append("CHANGELOG.md must start its version headings "
@@ -106,6 +138,19 @@ def check_consistency(root=ROOT, tag=None):
         except ValueError:
             errors.append("CHANGELOG.md heading has invalid date "
                           "{}".format(date_text))
+    for heading in headings:
+        if heading[:1].isdigit() and not re.match(
+                r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)? — "
+                r"\d{4}-\d{2}-\d{2}$", heading):
+            errors.append("CHANGELOG.md malformed release heading: "
+                          "'## {}'".format(heading))
+    if tag is not None:
+        unreleased = re.search(
+            r"^## Unreleased\s*$(.*?)(?=^## |\Z)", text,
+            re.MULTILINE | re.DOTALL)
+        if unreleased and unreleased.group(1).strip():
+            errors.append("CHANGELOG.md Unreleased section is not "
+                          "empty at tag time")
     versions = changelog_versions(root)
     if not versions:
         errors.append("CHANGELOG.md has no released version heading "
@@ -122,14 +167,28 @@ def check_consistency(root=ROOT, tag=None):
         errors.append("CHANGELOG.md release headings are not in "
                       "descending version order: {}".format(versions))
     security = root / "SECURITY.md"
-    if proj and security.is_file():
-        supported = re.findall(r"\|\s*(\d+\.\d+)\.x \(latest\)",
-                               security.read_text(encoding="utf-8"))
+    if proj and not security.is_file():
+        errors.append("SECURITY.md is missing")
+    elif proj:
+        sec_text = security.read_text(encoding="utf-8")
         expected = ".".join(proj.split(".")[:2])
-        if supported != [expected]:
+        latest = re.findall(
+            r"^\|\s*(\d+\.\d+)\.x \(latest\)\s*\|\s*(\S+)",
+            sec_text, re.MULTILINE)
+        if latest != [(expected, "✅")]:
             errors.append("SECURITY.md supported-versions table "
-                          "should list exactly '{}.x (latest)', "
-                          "found {}".format(expected, supported))
+                          "should list exactly '| {}.x (latest) | "
+                          "✅ |', found {}".format(expected, latest))
+        stale = [row for row in re.findall(
+            r"^\|\s*(\d+\.\d+)\.x\s*\|", sec_text, re.MULTILINE)
+            if row != expected]
+        if stale:
+            errors.append("SECURITY.md lists stale supported rows: "
+                          "{}".format(stale))
+        if not re.search(r"^\|\s*< {}\s*\|\s*❌".format(
+                re.escape(expected)), sec_text, re.MULTILINE):
+            errors.append("SECURITY.md should list '| < {} | ❌ |' "
+                          "for older versions".format(expected))
     if tag is not None:
         expected = "v" + proj if proj else None
         if tag != expected:
@@ -164,7 +223,7 @@ def check_wheel(wheel_path, version=None):
                  if version else None)
     for name in names:
         parts = name.split("/")
-        if ".." in parts or name.startswith("/"):
+        if ".." in parts or name.startswith("/") or "\\" in name:
             errors.append("wheel entry escapes the archive root: "
                           "{}".format(name))
         elif parts[0] == "litecodegraph":
@@ -190,14 +249,17 @@ def check_wheel(wheel_path, version=None):
         else:
             metadata = contents[metadata_name].decode("utf-8",
                                                        "replace")
-            names_found = re.findall(r"^Name: (.+?)\s*$", metadata,
-                                     re.MULTILINE)
+            header_block = metadata.split("\n\n", 1)[0]
+            names_found = re.findall(r"^Name: (.+?)\s*$",
+                                     header_block,
+                                     re.MULTILINE | re.IGNORECASE)
             if names_found != ["litecodegraph"]:
                 errors.append("wheel METADATA Name must be exactly "
                               "one 'litecodegraph', found "
                               "{}".format(names_found))
             versions_found = re.findall(r"^Version: (.+?)\s*$",
-                                        metadata, re.MULTILINE)
+                                        header_block,
+                                        re.MULTILINE | re.IGNORECASE)
             if versions_found != [version]:
                 errors.append("wheel METADATA Version must be "
                               "exactly one {!r}, found "
@@ -207,21 +269,34 @@ def check_wheel(wheel_path, version=None):
             errors.append("wheel is missing {}".format(entry_name))
         else:
             entry = contents[entry_name].decode("utf-8", "replace")
-            parser = configparser.ConfigParser()
-            try:
-                parser.read_file(io.StringIO(entry))
-                target = parser.get("console_scripts", "codegraph",
-                                    fallback=None)
-            except configparser.Error:
-                target = None
-            if target is None or target.strip() != \
-                    "litecodegraph.cli:main":
+            section = None
+            found = []
+            for line in entry.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    section = stripped[1:-1].strip()
+                    continue
+                if section == "console_scripts" and "=" in stripped \
+                        and not stripped.startswith(("#", ";")):
+                    key, _, value = stripped.partition("=")
+                    if key.strip() == "codegraph":
+                        found.append(value.strip())
+            if found != ["litecodegraph.cli:main"]:
                 errors.append("wheel entry_points.txt has no "
                               "'codegraph = litecodegraph.cli:main' "
                               "console script")
+        for required_info in ("RECORD", "WHEEL"):
+            info_name = dist_info + "/" + required_info
+            if info_name not in names:
+                errors.append("wheel is missing {}".format(info_name))
         record_name = dist_info + "/RECORD"
-        if record_name not in names:
-            errors.append("wheel is missing {}".format(record_name))
+        if record_name in names:
+            with zipfile.ZipFile(str(path)) as zf:
+                record = zf.read(record_name).decode("utf-8",
+                                                      "replace")
+            if "litecodegraph/__init__.py" not in record:
+                errors.append("wheel RECORD does not list "
+                              "litecodegraph/__init__.py")
     return errors
 
 
