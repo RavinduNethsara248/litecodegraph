@@ -33,6 +33,8 @@ Requires Python 3.9+.
 ```bash
 git clone https://github.com/RavinduNethsara248/litecodegraph
 cd litecodegraph
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"     # package + pytest; tree-sitter grammars come with it
 python -m pytest litecodegraph/tests/ -q
 ```
@@ -44,6 +46,17 @@ The codebase is deliberately compact:
 - `litecodegraph/mcp.py` — stdio JSON-RPC MCP server (7 tools)
 - `litecodegraph/tests/` — tests plus per-language fixtures
   (`fixtures/demo`, `demo_golang`, `demo_rust`, `demo_reexport`)
+
+## Good first issues
+
+New here? Start with an issue labelled
+[`good first issue`](https://github.com/RavinduNethsara248/litecodegraph/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+— each one is scoped to a small, self-contained change with acceptance
+criteria, the files to touch, and the test command to run. Issues
+labelled `help wanted` are also open to anyone, but may need a little
+more context. Comment on the issue before you start so two people don't
+do the same work, and ask questions there if anything is unclear —
+that is expected, not a bother.
 
 ## Making a change
 
