@@ -5,10 +5,6 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
-### Changed
-- CONTRIBUTING: venv setup steps and a good-first-issue section for
-  new contributors.
-
 ## 0.6.0 — 2026-12-26
 
 ### Added
