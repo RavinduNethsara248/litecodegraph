@@ -21,13 +21,20 @@ All notable changes to litecodegraph. Format follows
   target whose export table cannot be read, is
   `ambiguous_symbol`, never a by-name edge to an
   intermediate file's same-named local; TS type-only
-  imports/re-exports (`import type {calc}`, `import {type
+  imports/exports (`import type {calc}`, `import {type
   calc}`, default/namespace forms, `export type {calc}
   from ...`, `export {type calc}`, local `export type
-  {calc}`, `export type * from ...`) bind no value, so a
-  call through one is `missing_symbol` with the call-site
-  spelling as raw target, while the value half of a mixed
-  import/export still resolves); an extensionless
+  {calc}`, `export type * from ...`, and a declaration
+  export `export type calc = ...` / `export interface
+  calc {}` shadowing a same-named non-exported local,
+  including through an `export *` barrel) bind no value,
+  in a `.js` file as in `.ts` (TS syntax in `.js` is
+  parsed as TypeScript), so a call through one is
+  `missing_symbol` with the call-site spelling as raw
+  target, while the value half of a mixed import/export
+  and a binding actually named `type` (re-exported,
+  locally exported, or facaded) still resolve); an
+  extensionless
   specifier resolves only when exactly one eligible indexed
   candidate file exists (several `ambiguous_symbol`, none
   `missing_module`, explicit extensions exact). Go bare

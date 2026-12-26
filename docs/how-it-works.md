@@ -159,8 +159,11 @@ qualified name or full ID to pick one.
   `export *` chains (past 100 hops, or when a target's
   export table cannot be read, `ambiguous_symbol` — never
   a by-name edge to an intermediate/local symbol),
-  type-only imports/re-exports as `missing_symbol` (no
-  runtime value exists to call), and extensionless
+  type-only imports/exports as `missing_symbol` (no
+  runtime value exists to call — including a type-only
+  declaration export shadowing a same-named local, and
+  TS type-only syntax in a `.js` file, which is then
+  parsed as TypeScript), and extensionless
   specifiers with exactly
   one eligible indexed candidate file (several is
   `ambiguous_symbol`, none is `missing_module`). Go bare and

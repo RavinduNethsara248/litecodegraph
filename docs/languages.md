@@ -141,13 +141,26 @@ Type-only imports and re-exports bind no runtime value:
 calc`, `import type * as ns`, `export type {calc} from
 ...`, `export {type calc} from ...`, a local `export type
 {calc}` / `export {type calc}`, `export type * from ...`,
-and a facade over a type-only import all make a call
-through the name `missing_symbol` (call-site spelling as
-the raw target, so it never promotes if a same-named value
-symbol appears), never an edge to the denoted symbol; the
-value half of a mixed `import {type X, calc}` /
+a facade over a type-only import, and a type-only
+declaration export (`export type calc = ...` /
+`export interface calc {}`, including through an
+`export *` barrel — a same-named non-exported local
+function behind one is not the exported value, though a
+merged value export of the same name still resolves) all
+make a call through the name `missing_symbol` (call-site
+spelling as the raw target, so it never promotes if a
+same-named value symbol appears), never an edge to the
+denoted symbol. The same type-only syntax in a `.js` file
+is treated as TypeScript (a `.js` file that does not parse
+as plain JavaScript but parses as TS/TSX is parsed that
+way, JSX included), so it binds no value there either;
+the value half of a mixed `import {type X, calc}` /
 `export {type X, calc}` still resolves, as does a binding
-actually named `type`. A specifier
+actually named `type` — imported, re-exported
+(`export {type} from ...`, `export {type as t} from
+...`), locally exported (`export {type}`,
+`export {type as t}`), or passed through an
+import-then-export facade. A specifier
 escaping the project root (`../x.js` from a root file) is
 `missing_module`, never clamped to a same-named root file,
 and a parameter/block binding shadowing an imported name

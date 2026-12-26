@@ -59,6 +59,90 @@ def get_parser(ext: str) -> Optional[tree_sitter.Parser]:
     lang = LANGUAGES.get(ext)
     return tree_sitter.Parser(lang) if lang else None
 
+def _parse_js_ts(src: bytes, ext: str) -> Optional[Any]:
+    """Parse JS/TS source, treating TS syntax in a `.js` file
+    as TypeScript.
+
+    A `.js` file that parses cleanly with the JavaScript
+    grammar keeps that parse exactly.  One that does not —
+    `import type {calc}`, `import {type calc}`,
+    `export type {calc} from ...`, type annotations, an
+    `export interface` — is reparsed with the TSX and TS
+    grammars (TSX first, so JSX in a `.js` file still works;
+    TS second, for angle-bracket casts TSX rejects) and the
+    candidate with strictly fewer parse errors wins, so
+    type-only syntax in `.js` binds no value exactly as in
+    `.ts`.  A file no grammar parses better than JavaScript
+    (a genuine syntax error) keeps the JavaScript parse.
+    ERROR shapes the export-table reader recovers (a binding
+    named `type` in an export clause, the `export type *`
+    modifier) do not count as errors: a `.js` file mixing
+    `import type {calc}` with `export {type};` has one
+    ERROR under each grammar, but only the TS parse means
+    what the code says.
+    """
+    parser = get_parser(ext)
+    if not parser:
+        return None
+    tree = parser.parse(src)
+    if ext != ".js" or not tree.root_node.has_error:
+        return tree
+
+    def recovered(node: Any, parent: Any, prev: Any) -> bool:
+        if parent is None:
+            return False
+        kids = node.children
+        if parent.type in ("export_statement",
+                           "export_clause") and \
+                [c.type for c in kids] == ["type"]:
+            return True
+        if parent.type == "export_clause" and \
+                len(kids) == 1 and \
+                kids[0].type in ("identifier", "as") and \
+                prev is not None and \
+                prev.type == "export_specifier" and \
+                [c.type for c in prev.children] == \
+                ["type", "identifier"] and \
+                node_text(src, prev.children[1]) == "as":
+            return True
+        if parent.type == "export_specifier" and \
+                parent.children and \
+                parent.children[0].type == "type" and \
+                len(kids) == 1 and \
+                node_text(src, kids[0]) in (",", "as"):
+            return True
+        return False
+
+    def error_score(root: Any) -> tuple:
+        count = 0
+        span = 0
+        stack = [(root, None, None)]
+        while stack:
+            node, parent, prev = stack.pop()
+            if node.type == "ERROR" and \
+                    not recovered(node, parent, prev):
+                count += 1
+                span += node.end_byte - node.start_byte
+            prev_child = None
+            for child in node.children:
+                stack.append((child, node, prev_child))
+                prev_child = child
+        return count, span
+
+    best, best_score = tree, error_score(tree.root_node)
+    for cand_ext in (".tsx", ".ts"):
+        cand_parser = get_parser(cand_ext)
+        if not cand_parser:
+            continue
+        cand = cand_parser.parse(src)
+        score = (0, 0) if not cand.root_node.has_error \
+            else error_score(cand.root_node)
+        if score < best_score:
+            best, best_score = cand, score
+            if score == (0, 0):
+                break
+    return best
+
 def detect_language(filename: str) -> Optional[str]:
     ext = Path(filename).suffix.lower()
     lang_map = {
@@ -2578,11 +2662,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     ext = Path(rel_path).suffix.lower()
     if ext not in (".js", ".ts", ".tsx"):
         ext = ".ts" if lang == "typescript" else ".js"
-    parser = get_parser(ext)
-    if not parser:
-        return [], []
     src = code.encode("utf-8")
-    tree = parser.parse(src)
+    tree = _parse_js_ts(src, ext)
+    if tree is None:
+        return [], []
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
@@ -9351,8 +9434,11 @@ def _js_exports(code: str, rel_path: str) -> tuple:
       ("type_only",)            exported in type space only
                                 (`export type {calc} from ...`,
                                 `export {type calc}`, a local
-                                `export type {calc}`, or a
-                                facade over a type-only import):
+                                `export type {calc}`, a facade
+                                over a type-only import, or a
+                                type-only declaration export
+                                `export type calc = ...` /
+                                `export interface calc {}`):
                                 no value is exported, so a call
                                 through it is missing_symbol,
                                 never an edge to the denoted
@@ -9377,14 +9463,13 @@ def _js_exports(code: str, rel_path: str) -> tuple:
     ext = Path(rel_path).suffix.lower()
     if ext not in JS_EXTENSIONS:
         ext = ".js"
-    parser = get_parser(ext)
     exports: dict[str, tuple] = {}
     stars: list = []
     type_stars: list = []
-    if not parser:
-        return exports, stars, type_stars
     src = code.encode("utf-8")
-    tree = parser.parse(src)
+    tree = _parse_js_ts(src, ext)
+    if tree is None:
+        return exports, stars, type_stars
 
     def decl_names(node: Any) -> list:
         names = []
@@ -9533,29 +9618,9 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                     if spec else ("external",)))
             continue
         if clause is not None:
-            for sub in clause.children:
-                if sub.type != "export_specifier":
-                    continue
-                idents = [node_text(src, c) for c in sub.children
-                          if c.type in ("identifier", "default")]
-                if not idents:
-                    continue  # string-named export: not addressable
-                # {type calc} / {type calc as c}: leading
-                # `type` token is the modifier.  {type as c}
-                # exports a binding named `type` as c; the
-                # TS grammar errors on it (type, ERROR[as],
-                # c), so recover the original name there.
-                spec_type_only = stmt_type_only
-                if any(c.type == "type" for c in sub.children):
-                    if any(c.type == "ERROR" and any(
-                            node_text(src, g) == "as"
-                            for g in c.children)
-                            for c in sub.children):
-                        idents = ["type"] + idents
-                    else:
-                        spec_type_only = True
-                original, exported = idents[0], idents[-1]
-                if spec_type_only:
+            def record(original: str, exported: str,
+                       type_only: bool) -> None:
+                if type_only:
                     set_export(exported, ("type_only",))
                 elif source is not None:
                     set_export(exported, (
@@ -9564,6 +9629,90 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                 else:
                     set_export(exported, imports.get(
                         original, ("local", original)))
+
+            def idents_of(nodes: list) -> list:
+                return [node_text(src, c) for c in nodes
+                        if c.type in ("identifier", "default")]
+
+            # A binding actually named `type` is valid in an
+            # export clause (`export {type} from ...`,
+            # `export {type as t}`, a local `export {type}`,
+            # an import-then-export facade), but the TS
+            # grammar cannot parse it there: it errors in
+            # shapes that must be recovered, or the name is
+            # dropped / misread as a type-only modifier and
+            # resolution falls back to a by-name guess.
+            #   {type} / {calc, type}
+            #     ERROR[type] clause child
+            #   {type, calc} / {type, calc as c}
+            #     specifier[type, ERROR[,], calc...] — two
+            #     value specifiers, not a type-only calc
+            #   {type, type calc}
+            #     specifier[type, identifier ""] (zero-width
+            #     missing name), then the type-only specifier
+            #   {type as t} / {type as as}
+            #     specifier[type, identifier "as"] followed
+            #     by an ERROR[t] / ERROR[as] clause child
+            #   {type as default} / {type as type}
+            #     specifier[type, ERROR[as], default|type]
+            # An `export type {...}` statement makes every
+            # recovered specifier type-only, as usual.  The
+            # ordinary modifier form {type calc} /
+            # {type calc as c} is specifier[type, calc...].
+            children = clause.children
+            i = 0
+            while i < len(children):
+                sub = children[i]
+                i += 1
+                if sub.type == "ERROR":
+                    if [c.type for c in sub.children] == ["type"]:
+                        record("type", "type", stmt_type_only)
+                    continue
+                if sub.type != "export_specifier":
+                    continue
+                kids = sub.children
+                if not kids or kids[0].type != "type":
+                    idents = idents_of(kids)
+                    if idents:
+                        record(idents[0], idents[-1],
+                               stmt_type_only)
+                    continue
+                rest = kids[1:]
+                if rest and rest[0].type == "identifier" and \
+                        node_text(src, rest[0]) == "":
+                    record("type", "type", stmt_type_only)
+                elif rest and rest[0].type == "ERROR" and \
+                        [c.type for c in rest[0].children] == [","]:
+                    record("type", "type", stmt_type_only)
+                    idents = idents_of(rest[1:])
+                    if idents:
+                        record(idents[0], idents[-1],
+                               stmt_type_only)
+                elif len(rest) == 1 and \
+                        rest[0].type == "identifier" and \
+                        node_text(src, rest[0]) == "as" and \
+                        i < len(children) and \
+                        children[i].type == "ERROR" and \
+                        len(children[i].children) == 1 and \
+                        children[i].children[0].type in (
+                            "identifier", "as"):
+                    alias = node_text(
+                        src, children[i].children[0])
+                    i += 1  # consume the ERROR alias child
+                    record("type", alias, stmt_type_only)
+                elif rest and rest[0].type == "ERROR" and any(
+                        node_text(src, g) == "as"
+                        for g in rest[0].children):
+                    idents = idents_of(rest[1:])
+                    if idents:
+                        record("type", idents[-1],
+                               stmt_type_only)
+                else:
+                    # {type calc} / {type calc as c}: the
+                    # leading `type` token is the modifier.
+                    idents = idents_of(rest)
+                    if idents:
+                        record(idents[0], idents[-1], True)
             continue
         if source is not None:
             # export * from "..." (or export type * ...)
@@ -9603,13 +9752,32 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                         entry[3] + "." + rest)
                 else:
                     exports["default"] = entry
+            elif decl.type in ("interface_declaration",
+                               "type_alias_declaration"):
+                # `export default interface calc {}` exports
+                # a type only; a same-named local function is
+                # not the default value.
+                exports["default"] = ("type_only",)
             else:
                 names = decl_names(decl)
                 exports["default"] = (
                     "local", names[0] if names else "default")
         elif decl is not None:
+            # `export type calc = ...` / `export interface
+            # calc {}` export a type only: the entry shadows
+            # the by-name fallback, so a same-named
+            # non-exported local function is never edged to
+            # through it (directly or via an `export *`
+            # barrel).  A merged value export of the same
+            # name (`export interface calc {}` plus
+            # `export function calc() {}`, either order)
+            # still wins via set_export.
+            type_decl = decl.type in (
+                "interface_declaration",
+                "type_alias_declaration")
             for name in decl_names(decl):
-                set_export(name, ("local", name))
+                set_export(name, ("type_only",) if type_decl
+                           else ("local", name))
     return exports, stars, type_stars
 
 
@@ -9647,7 +9815,11 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
     type-only export (`export type {calc} from ...`,
     `export {type calc}`, local `export type {calc}`,
     `export type * from ...`, a facade over a type-only
-    import) exports no value: a call through it is
+    import, a declaration export `export type calc = ...`
+    / `export interface calc {}` — including through an
+    `export *` barrel, and in a `.js` file, which is parsed
+    as TypeScript when it uses TS syntax) exports no value:
+    a call through it is
     missing_symbol with the call-site spelling as raw
     target, so it never edges to the denoted symbol and
     never promotes if a same-named value symbol appears.

@@ -6411,3 +6411,279 @@ def test_ts_type_only_imports_exports_no_value_edges(tmp_path):
     assert ("app16.ts::ok", "calc", "calls",
             "missing_symbol", "app16.ts") in unresolved, \
         unresolved
+
+
+def test_type_only_declarations_js_syntax_and_type_binding(tmp_path):
+    """Round-4 type-only forms: a type-only declaration export
+    (`export type calc = ...` / `export interface calc {}`)
+    shadows a same-named non-exported local, directly and
+    through an `export *` barrel, while a merged value export
+    of the same name still resolves; type-only syntax in a
+    `.js` file (`import type`, `{type calc}`,
+    `export type ... from`, a type declaration) binds no
+    value exactly as in `.ts`; and a binding actually named
+    `type` resolves through re-export, local export, and
+    import-then-export facades (the TS grammar's ERROR
+    shapes for it are recovered), including mixed clauses
+    and a `.js` file mixing it with type-only syntax."""
+    core_ts = (
+        "export function calc() { return 1; }\n"
+        "export function other() { return 2; }\n"
+        "export function type() { return 3; }\n"
+        "export default function main() { return 4; }\n")
+    core_js = core_ts
+    files = {
+        "core.ts": core_ts,
+        "core.js": core_js,
+        # 1. Type-only declaration exports + same-named local.
+        "decl1.ts": ("export type calc = number;\n"
+                     "function calc() { return 9; }\n"),
+        "decl2.ts": ("export interface calc { a: number }\n"
+                     "function calc() { return 9; }\n"),
+        "decl_default.ts": ("export default interface calc {}\n"
+                            "function calc() { return 9; }\n"),
+        "barrel_star.ts": 'export * from "./decl1.ts";\n',
+        "barrel_named.ts": 'export { calc } from "./decl2.ts";\n',
+        "merged1.ts": ("export interface calc {}\n"
+                       "export function calc() { return 1; }\n"),
+        "merged2.ts": ("export function calc() { return 1; }\n"
+                       "export type calc = number;\n"),
+        "app_decl1.ts": ('import { calc } from "./decl1.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl2.ts": ('import { calc } from "./decl2.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl3.ts": ('import { calc } '
+                         'from "./barrel_star.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl4.ts": ('import { calc } '
+                         'from "./barrel_named.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl5.ts": ('import calc '
+                         'from "./decl_default.ts";\n'
+                         "export function run() {\n"
+                         "  return calc();\n}\n"),
+        "app_decl6.ts": ('import * as ns from "./decl1.ts";\n'
+                         "export function run() {\n"
+                         "  return ns.calc();\n}\n"),
+        "app_merged1.ts": ('import { calc } '
+                           'from "./merged1.ts";\n'
+                           "export function run() {\n"
+                           "  return calc();\n}\n"),
+        "app_merged2.ts": ('import { calc } '
+                           'from "./merged2.ts";\n'
+                           "export function run() {\n"
+                           "  return calc();\n}\n"),
+        # 2. Type-only syntax in .js files.
+        "app_js1.js": ('import type { calc } from "./core.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js2.js": ('import { type calc, other } '
+                       'from "./core.js";\n'
+                       "export function run() {\n"
+                       "  return calc() + other();\n}\n"),
+        "app_js3.js": ('import type calc from "./core.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js4.js": ('import type * as ns from "./core.js";\n'
+                       "export function run() {\n"
+                       "  return ns.calc();\n}\n"),
+        "barrel_js1.js": 'export type { calc } from "./core.js";\n',
+        "barrel_js2.js": ('export { type calc, other } '
+                          'from "./core.js";\n'),
+        "barrel_js3.js": ('export type * from "./core.js";\n'
+                          "function calc() { return 9; }\n"),
+        "barrel_js4.js": ('import type { calc } '
+                          'from "./core.js";\n'
+                          "export { calc };\n"),
+        "decl_js.js": ("export type calc = number;\n"
+                       "function calc() { return 9; }\n"),
+        "iface_js.js": ("export interface calc { a: number }\n"
+                        "function calc() { return 9; }\n"),
+        "app_js5.js": ('import { calc } '
+                       'from "./barrel_js1.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js6.js": ('import { calc, other } '
+                       'from "./barrel_js2.js";\n'
+                       "export function run() {\n"
+                       "  return calc() + other();\n}\n"),
+        "app_js7.js": ('import { calc } '
+                       'from "./barrel_js3.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js8.js": ('import { calc } '
+                       'from "./barrel_js4.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js9.js": ('import { calc } from "./decl_js.js";\n'
+                       "export function run() {\n"
+                       "  return calc();\n}\n"),
+        "app_js10.js": ('import { calc } '
+                        'from "./iface_js.js";\n'
+                        "export function run() {\n"
+                        "  return calc();\n}\n"),
+        # .js mixing type-only syntax with a binding named
+        # `type`, and with JSX: both still parse as TS.
+        "mixed_js.js": ('import type { calc } '
+                        'from "./core.js";\n'
+                        'import { type } from "./core.js";\n'
+                        "export { type };\n"
+                        "export function run() {\n"
+                        "  return type() + calc();\n}\n"),
+        "app_js11.js": ('import { type } '
+                        'from "./mixed_js.js";\n'
+                        "export function run() {\n"
+                        "  return type();\n}\n"),
+        "app_jsx.js": ('import type { calc } '
+                       'from "./core.js";\n'
+                       'import { other } from "./core.js";\n'
+                       "export function run() {\n"
+                       "  const el = <div>{other()}</div>;\n"
+                       "  return calc();\n}\n"),
+        "app_js_ok.js": ('import { calc, type as typefn } '
+                         'from "./core.js";\n'
+                         "export function run() {\n"
+                         "  return calc() + typefn();\n}\n"),
+        "app_js_type_default.js": (
+            'import type from "./core.js";\n'
+            "export function run() { return type(); }\n"),
+        # 3. A binding named `type` through export facades.
+        "barrel_t1.ts": 'export { type } from "./core.ts";\n',
+        "barrel_t2.ts": 'export { type as t } from "./core.ts";\n',
+        "barrel_t3.ts": ("function type() { return 3; }\n"
+                         "export { type as t };\n"),
+        "barrel_t4.ts": ("function type() { return 3; }\n"
+                         "export { type };\n"),
+        "barrel_t5.ts": ('import { type } from "./core.ts";\n'
+                         "export { type };\n"),
+        "barrel_t6.ts": 'export { type, calc } from "./core.ts";\n',
+        "barrel_t7.ts": 'export { calc, type } from "./core.ts";\n',
+        "barrel_t8.ts": ('export { type, type calc } '
+                         'from "./core.ts";\n'),
+        "barrel_t9.ts": 'export type { type } from "./core.ts";\n',
+        "barrel_t10.ts": ('export type { type as t } '
+                          'from "./core.ts";\n'),
+        "barrel_t11.ts": ("function type() { return 3; }\n"
+                          "function calc() { return 1; }\n"
+                          "export { type, calc };\n"),
+        "barrel_t12.ts": ('import { type, calc } '
+                          'from "./core.ts";\n'
+                          "export { type, calc };\n"),
+        "barrel_t13.js": ('export { type as t } '
+                          'from "./core.js";\n'
+                          'export type { calc } '
+                          'from "./core.js";\n'),
+        "app_t1.ts": ('import { type } from "./barrel_t1.ts";\n'
+                      "export function run() {\n"
+                      "  return type();\n}\n"),
+        "app_t2.ts": ('import { t } from "./barrel_t2.ts";\n'
+                      "export function run() { return t(); }\n"),
+        "app_t3.ts": ('import { t } from "./barrel_t3.ts";\n'
+                      "export function run() { return t(); }\n"),
+        "app_t4.ts": ('import { type } from "./barrel_t4.ts";\n'
+                      "export function run() {\n"
+                      "  return type();\n}\n"),
+        "app_t5.ts": ('import { type } from "./barrel_t5.ts";\n'
+                      "export function run() {\n"
+                      "  return type();\n}\n"),
+        "app_t6.ts": ('import { type, calc } '
+                      'from "./barrel_t6.ts";\n'
+                      "export function run() {\n"
+                      "  return type() + calc();\n}\n"),
+        "app_t7.ts": ('import { type, calc } '
+                      'from "./barrel_t7.ts";\n'
+                      "export function run() {\n"
+                      "  return type() + calc();\n}\n"),
+        "app_t8.ts": ('import { type, calc } '
+                      'from "./barrel_t8.ts";\n'
+                      "export function run() {\n"
+                      "  return type() + calc();\n}\n"),
+        "app_t9.ts": ('import { type } from "./barrel_t9.ts";\n'
+                      "export function run() {\n"
+                      "  return type();\n}\n"),
+        "app_t10.ts": ('import { t } from "./barrel_t10.ts";\n'
+                       "export function run() { return t(); }\n"),
+        "app_t11.ts": ('import { type, calc } '
+                       'from "./barrel_t11.ts";\n'
+                       "export function run() {\n"
+                       "  return type() + calc();\n}\n"),
+        "app_t12.ts": ('import { type, calc } '
+                       'from "./barrel_t12.ts";\n'
+                       "export function run() {\n"
+                       "  return type() + calc();\n}\n"),
+        "app_t13.js": ('import { t, calc } '
+                       'from "./barrel_t13.js";\n'
+                       "export function run() {\n"
+                       "  return t() + calc();\n}\n"),
+    }
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Value controls and `type` bindings resolve to the
+    # defining symbol; no other app/mixed edges exist (in
+    # particular none to a same-named local behind a
+    # type-only declaration or a `.js` type-only form).
+    expected_edges = {
+        ("app_merged1.ts::run", "merged1.ts::calc"),
+        ("app_merged2.ts::run", "merged2.ts::calc"),
+        ("app_js2.js::run", "core.js::other"),
+        ("app_js6.js::run", "core.js::other"),
+        ("mixed_js.js::run", "core.js::type"),
+        ("app_js11.js::run", "core.js::type"),
+        ("app_jsx.js::run", "core.js::other"),
+        ("app_js_ok.js::run", "core.js::calc"),
+        ("app_js_ok.js::run", "core.js::type"),
+        ("app_js_type_default.js::run", "core.js::main"),
+        ("app_t1.ts::run", "core.ts::type"),
+        ("app_t2.ts::run", "core.ts::type"),
+        ("app_t3.ts::run", "barrel_t3.ts::type"),
+        ("app_t4.ts::run", "barrel_t4.ts::type"),
+        ("app_t5.ts::run", "core.ts::type"),
+        ("app_t6.ts::run", "core.ts::type"),
+        ("app_t6.ts::run", "core.ts::calc"),
+        ("app_t7.ts::run", "core.ts::type"),
+        ("app_t7.ts::run", "core.ts::calc"),
+        ("app_t8.ts::run", "core.ts::type"),
+        ("app_t11.ts::run", "barrel_t11.ts::type"),
+        ("app_t11.ts::run", "barrel_t11.ts::calc"),
+        ("app_t12.ts::run", "core.ts::type"),
+        ("app_t12.ts::run", "core.ts::calc"),
+        ("app_t13.js::run", "core.js::type"),
+    }
+    actual_edges = {(frm, to) for frm, to, _k, _o in edges
+                    if frm.split("::")[0].startswith(
+                        ("app_", "mixed_"))}
+    assert actual_edges == expected_edges, edges
+    # Every type-only call is missing_symbol with the
+    # call-site spelling as raw target (never a promotable
+    # concrete candidate ID).
+    for frm, raw in (
+            ("app_decl1.ts::run", "calc"),
+            ("app_decl2.ts::run", "calc"),
+            ("app_decl3.ts::run", "calc"),
+            ("app_decl4.ts::run", "calc"),
+            ("app_decl5.ts::run", "calc"),
+            ("app_decl6.ts::run", "ns.calc"),
+            ("app_js1.js::run", "calc"),
+            ("app_js2.js::run", "calc"),
+            ("app_js3.js::run", "calc"),
+            ("app_js4.js::run", "ns.calc"),
+            ("app_js5.js::run", "calc"),
+            ("app_js6.js::run", "calc"),
+            ("app_js7.js::run", "calc"),
+            ("app_js8.js::run", "calc"),
+            ("app_js9.js::run", "calc"),
+            ("app_js10.js::run", "calc"),
+            ("mixed_js.js::run", "calc"),
+            ("app_jsx.js::run", "calc"),
+            ("app_t8.ts::run", "calc"),
+            ("app_t9.ts::run", "type"),
+            ("app_t10.ts::run", "t"),
+            ("app_t13.js::run", "calc")):
+        assert (frm, raw, "calls", "missing_symbol",
+                frm.split("::")[0]) in unresolved, unresolved
