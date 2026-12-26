@@ -64,7 +64,9 @@ callers separately per candidate. Disambiguate with a qualified name
   create a bound DB, or pass the old file explicitly with `--db`.
 - Databases from before qualified IDs are detected (no `id_version`
   marker) and force-reindexed once automatically on the next
-  `index`/`watch` run.
+  `index`/`watch` run. A missing or mismatched `resolver_version`
+  marker (resolver semantics changed since the DB was built)
+  triggers the same one-time rebuild.
 - Databases from before graph integrity (no `owner_file` /
   `unresolved_edges`, `file::file` sentinel) are migrated
   atomically when opened for writing: valid rows are preserved,

@@ -655,6 +655,65 @@ def test_old_db_auto_force_reindex():
     assert version is not None and version[0] == "4"
 
 
+def test_old_db_without_resolver_version_rebuilds_once(tmp_path):
+    """R01: a populated DB with a missing or mismatched
+    resolver_version marker (e.g. built before literal relative
+    require() edges existed, when id_version was already "4")
+    is force-reindexed once on the next incremental index, so
+    it converges to the current resolver's graph; the marker
+    is persisted with the rebuild, so a second no-change index
+    does not rebuild again."""
+    for case in ("missing", "mismatch"):
+        proj = tmp_path / case / "proj"; proj.mkdir(parents=True)
+        (proj / "lib.js").write_text(
+            "export function run() { return 1; }\n")
+        (proj / "app.js").write_text(
+            'const { run } = require("./lib.js");\n'
+            "function main() { return run(); }\n")
+        db = str(tmp_path / case / "t.db")
+        index_project(str(proj), db, force=True)
+        conn = connect(db)
+        marker = conn.execute(
+            "SELECT value FROM meta "
+            "WHERE key = 'resolver_version'").fetchone()
+        assert marker is not None and marker[0], marker
+        # Simulate the older resolver's DB: the require() edge
+        # was never emitted, a stale symbol lingers, and the
+        # marker is absent (pre-marker DB) or older.
+        conn.execute("DELETE FROM edges")
+        conn.execute(
+            "INSERT INTO symbols (id, name, kind, file, "
+            "line_start, line_end) VALUES ('app.js::ghost', "
+            "'ghost', 'function', 'app.js', 1, 1)")
+        if case == "missing":
+            conn.execute(
+                "DELETE FROM meta WHERE key = 'resolver_version'")
+        else:
+            conn.execute(
+                "UPDATE meta SET value = '0' "
+                "WHERE key = 'resolver_version'")
+        conn.commit(); conn.close()
+        # Incremental index (no force flag) rebuilds once and
+        # converges: require() edge present, ghost gone.
+        result = index_project(str(proj), db)
+        assert result["indexed"] == 2, result
+        conn = connect(db)
+        edges = _all_edges(conn)
+        ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+        marker = conn.execute(
+            "SELECT value FROM meta "
+            "WHERE key = 'resolver_version'").fetchone()
+        conn.close()
+        assert ("app.js::main", "lib.js::run", "calls",
+                "app.js") in edges, edges
+        assert "app.js::ghost" not in ids, ids
+        assert marker is not None and marker[0] != "0", marker
+        # Second no-change index: no rebuild, stable generation.
+        again = index_project(str(proj), db)
+        assert again["indexed"] == 0, again
+        assert again["generation"] == result["generation"], again
+
+
 def test_explicit_container_mismatch_no_fallback():
     """self/this/ClassName naming a container without the method must
     not fall back to a unique unrelated definition (Py/JS/Rust)."""

@@ -270,7 +270,14 @@ qualified name or full ID to pick one.
 
 Databases created before qualified IDs are detected (no `id_version`
 marker) and force-reindexed once automatically on the next
-`index`/`watch` run. Databases from before graph integrity are
+`index`/`watch` run. The same one-time rebuild applies when the
+persisted `resolver_version` marker is missing or differs from
+the current resolver: extraction/resolution semantics can change
+without the ID scheme changing (literal relative `require()`
+edges are one example), and stored edges from an older resolver
+cannot be trusted incrementally. The rebuild persists the new
+marker, so it happens exactly once; a second no-change index is
+incremental again. Databases from before graph integrity are
 migrated atomically when opened for writing (valid rows
 preserved, dangling legacy edges moved to `unresolved_edges`,
 `file::file` renamed to `file::@module`) and then force-reindexed
