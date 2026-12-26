@@ -146,39 +146,36 @@ that point (`Widget.stat(); class Widget {...}`,
 before the class, a static block or static field
 referencing a later class) does not resolve through the
 later binding, while deferred bodies, after-assignment
-uses, and hoisted-function bare calls still do. TDZ
-tracking follows stored callables through the forms it
-models: `.call`/`.apply`/`.bind()`, `Reflect.apply`/
-`Reflect.get`, array/object extraction and destructuring,
-comma/conditional/logical and assignment chains,
-generator `.next()`, static-field/block forms,
-stored-then-called forms, known copy APIs
-(`Object.assign`/`values`/`entries`, `Array.from`),
-synchronous callback parameters (`forEach` and friends),
-constant-folded computed keys, classes stored in
-containers, and container escape to unknown code (a
-stored container passed, returned, yielded, thrown, or
-decorated through unknown code may have its members
-invoked synchronously, so they count as invoked at the
-escape point; known constructors such as `new Map(...)`
-store members without invoking them). A callable invoked
-through a modelled form in an immediate context executes
-then, so a TDZ use inside it is `unknown_receiver`;
-stored-but-not-yet-called bodies remain deferred, and
-known-async callbacks (`Promise.then`/`catch`/`finally`,
-timers, `queueMicrotask`) execute after module
-evaluation, so their module-binding uses resolve.
-Generator and async-generator methods likewise do not
-execute at iterator creation. A name bound only
-conditionally, or by a logical assignment that may never
-store the callable, is not a definite callable/class:
-its uses are unresolved until an unconditional binding
-supersedes it. Out of scope for TDZ tracking: `Proxy`,
-`eval`, `with`, the `Function` constructor, dynamic
-`import()`, truly dynamic computed keys (member calls on
-such containers are recorded unresolved conservatively),
-custom synchronous thenables, and cyclic-import TDZ
-across modules. A
+uses, and hoisted-function bare calls still do. For a
+callable body, immediacy is a blanket conservative rule
+rather than an enumeration of invocation forms: a
+callable invoked from an immediate context (directly, via
+`.call`/`.apply`/`.bind()`/`Reflect.apply`, extraction,
+generator `.next()`, or transitively through another
+immediately invoked callable), stored in a container
+(array/object literal, member assignment including
+logical assignment), copied to another binding or member,
+or escaping to unknown code in an immediate context
+(call/new argument including spread and tagged-template
+substitutions, return/yield/throw, decorator,
+destructuring or `for...of` source, JSX handler) is
+treated as invoked at that point, so a TDZ use inside it
+is `unknown_receiver`. Unknown code may invoke, extract,
+read a getter, assign through a setter, or consume a
+generator iterator in forms too many to track soundly, so
+this deliberately trades precision for honesty: a
+container-stored, copied, or escaped callable that in
+fact only runs after the binding initializes also reads
+unresolved. A plain named binding
+(`const g = () => ...`, function/class/method/field
+definitions) is not an escape and remains deferred unless
+called from an immediate context, and an escape after the
+binding initializes resolves normally. Out of scope for
+this rule: invocation during module evaluation through
+circular imports of an exported callable, and dynamic
+code (`eval`, `Function`, proxies) — references reached
+only that way may still resolve through the later
+binding. A
 closure's inherited evidence is likewise invalidated if the
 name is rebound (assignment-form or `var`) after the
 closure is created.
