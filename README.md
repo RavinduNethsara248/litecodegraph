@@ -207,6 +207,12 @@ Directions, not promises or dates:
 Deliberately out of scope: embeddings/semantic search (deterministic
 only), multi-repo cross-project graphs, and any cloud component.
 
+## Contributors
+
+Thanks to everyone who has contributed to litecodegraph!
+
+[![Contributors](https://contrib.rocks/image?repo=RavinduNethsara248/litecodegraph)](https://github.com/RavinduNethsara248/litecodegraph/graphs/contributors)
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
