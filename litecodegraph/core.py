@@ -22,6 +22,7 @@ import time
 import re
 import posixpath
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
@@ -2586,6 +2587,9 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
 
 JS_EXTENSIONS = (".js", ".ts", ".tsx")
+# The export resolver can follow this marker through export * without
+# treating it as a dotted member name or changing ES import resolution.
+_JS_REQUIRE_OVERRIDE = "\x00require-override"
 
 
 def _js_specifier_base(import_src: str,
@@ -2654,6 +2658,46 @@ def _js_candidate_files(base: str, explicit: bool) -> list:
         return [base]
     return ([base + e for e in JS_EXTENSIONS]
             + [base + "/index" + e for e in JS_EXTENSIONS])
+
+
+def _js_require_bindings(src: bytes, decl: Any):
+    """Yield (local, specifier, export); None denotes the namespace itself."""
+    value = decl.child_by_field_name("value")
+    name = decl.child_by_field_name("name")
+    if name is None or value is None:
+        return
+    export = None
+    if value.type == "member_expression":
+        prop = value.child_by_field_name("property")
+        if prop is None or prop.type != "property_identifier":
+            return
+        export = node_text(src, prop)
+        value = value.child_by_field_name("object")
+    if value is None or value.type != "call_expression":
+        return
+    fn = value.child_by_field_name("function")
+    args = value.child_by_field_name("arguments")
+    if fn is None or fn.type != "identifier" or node_text(src, fn) != "require" \
+            or args is None or args.type != "arguments":
+        return
+    args = [n for n in args.named_children if n.type != "comment"]
+    if len(args) != 1 or args[0].type != "string" or any(
+            c.type != "string_fragment" for c in args[0].named_children):
+        return
+    specifier = node_text(src, args[0])[1:-1]
+    if name.type == "identifier":
+        yield node_text(src, name), specifier, export
+    elif name.type == "object_pattern" and export is None:
+        for prop in name.named_children:
+            if prop.type == "shorthand_property_identifier_pattern":
+                key = node_text(src, prop)
+                yield key, specifier, key
+            elif prop.type == "pair_pattern":
+                key = prop.child_by_field_name("key")
+                alias = prop.child_by_field_name("value")
+                if key is not None and key.type == "property_identifier" \
+                        and alias is not None and alias.type == "identifier":
+                    yield node_text(src, alias), specifier, node_text(src, key)
 
 
 def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], list[Edge]]:
@@ -3369,7 +3413,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             return f"{gen['info']['qualified']}.{member}"
         return f"{qualified}.{member}"
 
-    def import_candidate(base: str, explicit: bool, name: str,
+    def import_candidate(local: str, base: str, explicit: bool, name: str,
                          member: Optional[str] = None,
                          required: Optional[str] = None,
                          raw: Optional[str] = None) -> str:
@@ -3384,10 +3428,14 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         # when wrong (`import transform from "./math.js"`
         # targeting a phantom `math.js::transform`, or
         # `Widget.send()` naming an instance method).
-        return "__js_import__::" + json.dumps(
-            {"base": base, "explicit": explicit, "name": name,
-             "member": member, "kind": required, "raw": raw},
-            separators=(",", ":"))
+        spec = {"base": base, "explicit": explicit, "name": name,
+                "member": member, "kind": required, "raw": raw}
+        if local in require_names:
+            if (local in namespace_imports and required == "instance"
+                    and not member):
+                return _unresolved_target(raw, "unknown_receiver")
+            spec["require"] = True
+        return "__js_import__::" + json.dumps(spec, separators=(",", ":"))
 
     def resolve_bare(callee: str, container: tuple = ()) -> Optional[str]:
         """Bare callee -> qualified ID, or None when ambiguous.
@@ -3399,8 +3447,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         """
         if callee in imported_names:
             base, original, explicit = imported_names[callee]
-            return import_candidate(base, explicit, original,
+            return import_candidate(callee, base, explicit, original,
                                     raw=callee)
+        if callee in require_names and callee in namespace_imports:
+            return _unresolved_target(callee, "missing_symbol")
         if callee in type_only_names:
             # Type-space binding only: no value to call.
             return _unresolved_target(callee, "missing_symbol")
@@ -3595,7 +3645,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         return names
 
     def late_rebound_names(after_pos: int, evidence: set,
-                           ancestor_ids: set) -> set:
+                           ancestor_ids: set, ignored_decls: Optional[dict] = None) -> set:
         """Evidence names rebound after a closure is created.
 
         A closure captures the variable, not its value at
@@ -3706,14 +3756,61 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             elif node.type == "variable_declaration":
                 for d in node.children:
                     if d.type == "variable_declarator":
-                        record(pattern_names(
-                            d.child_by_field_name("name")),
-                            shadowed)
+                        names = set(pattern_names(d.child_by_field_name("name")))
+                        if ignored_decls:
+                            names.difference_update(ignored_decls.get(d.id, ()))
+                        record(names, shadowed)
             for child in node.children:
                 scan(child, inner_shadow)
 
         scan(tree.root_node, set())
         return found
+
+    # Unlike ES imports, require is an ordinary (shadowable) name and its
+    # result can be reassigned. Only register stable module-scope bindings.
+    require_decls: dict[int, set] = {}
+    require_names: set[str] = set()
+    bindings = []
+    for stmt in tree.root_node.named_children:
+        alias = stmt.child_by_field_name("declaration") or stmt
+        if alias.type == "import_statement" and not any(
+                c.type == "type" for c in alias.children):
+            alias = next((c for c in alias.named_children
+                          if c.type == "import_require_clause"), alias)
+        if alias.type in ("import_alias", "import_require_clause"):
+            name = next((c for c in alias.named_children if c.type == "identifier"), None)
+            if name is not None and node_text(src, name) == "require":
+                bindings.clear()
+                break
+        if stmt.type in ("lexical_declaration", "variable_declaration"):
+            for decl in stmt.named_children:
+                if decl.type == "variable_declarator":
+                    bindings.extend((decl.id, *binding)
+                                    for binding in _js_require_bindings(src, decl))
+    if bindings and not any("require" in names for names in (
+            module_not_yet_bound, module_hoisted_functions, imported_names,
+            namespace_imports, external_names)):
+        names = Counter(name for _, name, _, _ in bindings)
+        for decl, name, _, _ in bindings:
+            require_decls.setdefault(decl, set()).add(name)
+        rebound = late_rebound_names(0, set(names) | {"require"}, set(),
+                                     require_decls)
+        if "require" not in rebound:
+            for decl, name, specifier, export in bindings:
+                if (name in rebound or names[name] != 1 or specifier in (".", "..")
+                        or (specifier.startswith(("./", "../"))
+                            and specifier.endswith(("/", "/.", "/..")))):
+                    continue
+                require_names.add(name)
+                local_names.add(name)
+                if not specifier.startswith(("./", "../")):
+                    external_names.add(name)
+                else:
+                    base, explicit = _js_specifier_base(specifier, rel_path)
+                    if export is None:
+                        namespace_imports[name] = (base, explicit)
+                    else:
+                        imported_names[name] = (base, export, explicit)
 
     def _prop_name(node: Any) -> Optional[str]:
         prop = node.child_by_field_name("property") \
@@ -5356,7 +5453,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         base, explicit = \
                             namespace_imports[ctor_head]
                         callee_id = import_candidate(
-                            base, explicit,
+                            ctor_head, base, explicit,
                             rest[0] if rest else callee,
                             ".".join(rest[1:] + [callee])
                             if rest else None,
@@ -5376,7 +5473,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             imported_names[ctor_head]
                         rest = ctor_name.split(".")[1:]
                         callee_id = import_candidate(
-                            base, explicit, original,
+                            ctor_head, base, explicit, original,
                             ".".join(rest + [callee]),
                             "instance", f"{obj}.{callee}")
                     elif ctor_head in external_names:
@@ -5435,7 +5532,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         base, explicit = \
                             namespace_imports[ctor_head]
                         callee_id = import_candidate(
-                            base, explicit,
+                            ctor_head, base, explicit,
                             rest[0] if rest else callee,
                             ".".join(rest[1:] + [callee])
                             if rest else None,
@@ -5466,7 +5563,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             imported_names[ctor_head]
                         rest = ctor_name.split(".")[1:]
                         callee_id = import_candidate(
-                            base, explicit, original,
+                            ctor_head, base, explicit, original,
                             ".".join(rest + [callee]),
                             "instance",
                             f"new {ctor_name}().{callee}")
@@ -5555,12 +5652,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     base, explicit = namespace_imports[head]
                     if rest:
                         callee_id = import_candidate(
-                            base, explicit, rest[0],
+                            head, base, explicit, rest[0],
                             ".".join(rest[1:] + [callee]),
                             "static", f"{obj}.{callee}")
                     else:
                         callee_id = import_candidate(
-                            base, explicit, callee,
+                            head, base, explicit, callee,
                             raw=f"{obj}.{callee}")
                 elif callee and has_member(
                         obj, callee, "static",
@@ -5584,7 +5681,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     base, original, explicit = \
                         imported_names[obj.split(".")[0]]
                     callee_id = import_candidate(
-                        base, explicit, original,
+                        obj.split(".")[0], base, explicit, original,
                         ".".join(obj.split(".")[1:] + [callee]),
                         "static", f"{obj}.{callee}")
                 elif callee and obj.split(".")[0] in external_names:
@@ -5859,6 +5956,8 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     local_types.pop(nm, None)
                     local_bound.add(nm)
                     inner_names.pop(nm, None)
+            if node.id in require_decls:
+                local_bound.difference_update(require_decls[node.id] & require_names)
         elif node.type == "augmented_assignment_expression":
             # x += 1 rebinds x to the operation's result, never
             # to a constructor instance: evidence is invalidated
@@ -9582,6 +9681,15 @@ def _js_exports(code: str, rel_path: str) -> tuple:
             return
         exports[name] = entry
 
+    def note_require_override(name: Any) -> None:
+        # Node returns the "module.exports" ES export instead of the
+        # namespace. Escaped export names may denote it, so do not
+        # resolve require calls through a name we cannot decode.
+        if name is not None and name.type == "string" and (
+                node_text(src, name)[1:-1] == "module.exports" or
+                "\\" in node_text(src, name)):
+            set_export(_JS_REQUIRE_OVERRIDE, ("unknown",))
+
     for stmt in tree.root_node.children:
         if stmt.type != "export_statement":
             continue
@@ -9608,6 +9716,9 @@ def _js_exports(code: str, rel_path: str) -> tuple:
         ns_export = next((c for c in stmt.children
                           if c.type == "namespace_export"), None)
         if ns_export is not None:
+            if not stmt_type_only:
+                note_require_override(next((c for c in ns_export.named_children
+                                            if c.type == "string"), None))
             name_node = next(
                 (c for c in ns_export.children
                  if c.type == "identifier"), None)
@@ -9671,6 +9782,9 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                 if sub.type != "export_specifier":
                     continue
                 kids = sub.children
+                if not stmt_type_only and not any(c.type == "type" for c in kids):
+                    note_require_override(sub.child_by_field_name("alias")
+                                          or sub.child_by_field_name("name"))
                 if not kids or kids[0].type != "type":
                     idents = idents_of(kids)
                     if idents:
@@ -10136,6 +10250,9 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
             spec.get("raw"), str) else None
         qualified_guess = name + (f".{member}" if member else "")
         target_file, reason = pick_file(base, explicit)
+        if spec.get("require") and target_file and target_file.startswith(base + "/"):
+            # A package manifest may select an entry other than index.js.
+            target_file, reason = None, "missing_module"
         target = None
         kind_applies = bool(member)
         no_promote = False
@@ -10144,6 +10261,11 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
                 target, reason, _proven, kind_applies, _t, \
                     no_promote = resolve_name(
                         target_file, name, member)
+                if spec.get("require") and target is not None:
+                    if not _proven:
+                        target, reason = None, "missing_symbol"
+                    elif resolve_name(target_file, _JS_REQUIRE_OVERRIDE, None)[2]:
+                        target, reason = None, "unknown_receiver"
             except RecursionError:
                 # Backstop only (the depth cap should fire
                 # first): a chain deeper than the interpreter
@@ -10160,7 +10282,7 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
             raw_target = raw if reason in (
                 "external",) and raw else \
                 f"{base}::{qualified_guess}"
-            if no_promote or (
+            if spec.get("require") or no_promote or (
                     reason == "missing_symbol" and required) or \
                     (reason in ("missing_module",
                                 "missing_symbol", "external")

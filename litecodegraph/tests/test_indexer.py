@@ -7570,3 +7570,118 @@ def test_lone_surrogate_and_colliding_args_invalid_argument(
         assert excinfo.value.code == 1
         env = json.loads(capsys.readouterr().out)
         assert env["error"]["code"] == "INVALID_ARGUMENT", env
+
+
+def test_js_relative_require_bindings(tmp_path):
+    fixture = os.path.join(os.path.dirname(FIXTURES), "demo_require")
+    db = str(tmp_path / "require.db")
+    index_project(str(fixture), db, force=True)
+    conn = connect(db)
+    calls, _ = _edges_and_ids(conn)
+    unresolved = _unresolved(conn)
+    conn.close()
+    assert calls == {
+        ("src/app.js::" + caller, "math.js::" + target)
+        for caller, target in [
+            ("named", "square"), ("renamed", "square"),
+            ("byDefault", "double"), ("property", "double"),
+            ("namespace", "square"), ("namespace", "double"),
+        ]
+    }
+    assert {raw for frm, raw, kind, reason, _owner in unresolved
+            if frm == "src/app.js::outside" and kind == "calls"
+            and reason == "external"} == {"external.square", "externalSquare"}
+
+
+def test_js_require_needs_a_proven_export(tmp_path):
+    project, db, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {}\n",
+        "app.ts": "const { run } = require('./lib');\n"
+                  "function use() { run(); }\n",
+        "custom.js": "function require(path) { return {}; }\n"
+                     "const api = require('./lib');\n"
+                     "function use() { api.run(); }\n",
+        "rebound.js": "let api = require('./lib');\n"
+                      "api = replacement;\n"
+                      "function use() { api.run(); }\n",
+    })
+    def users():
+        return {f for f, t in _edges_and_ids(conn)[0] if t == "lib.js::run"}
+    assert not users()
+    (project / "lib.js").write_text("export function run() {}\n")
+    index_project(str(project), db)
+    assert users() == {"app.ts::use"}
+    (project / "lib.js").write_text("function run() {}\n")
+    index_project(str(project), db)
+    assert not users()
+    conn.close()
+
+
+@pytest.mark.parametrize("loader", [
+    "import require = custom.require;",
+    "import require = require('loader');",
+])
+def test_ts_import_alias_shadows_require(tmp_path, loader):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "export function run() {}",
+        "app.ts": loader + "\nconst api = require('./lib'); api.run();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+@pytest.mark.parametrize("export_name", [
+    '"module.exports"',
+    r"'module.expor\u0074s'",
+    r"'module.\x65xports'",
+])
+def test_js_require_namespace_override(tmp_path, export_name):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "export function run() {}\n"
+                  f"const replacement = {{}}; export {{replacement as {export_name}}};",
+        "barrel.js": "export * from './lib'; export function other() {}",
+        "app.js": "const lib = require('./lib'); const barrel = require('./barrel');\n"
+                  "lib.run(); barrel.other();",
+        "esm.js": "import {run} from './lib'; run();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("esm.js::@module", "lib.js::run")}
+
+
+def test_js_require_ordinary_string_export_name(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": 'export function run() {}; export {run as "ordinary"};',
+        "app.js": "const lib = require('./lib'); lib.run();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::@module", "lib.js::run")}
+
+
+def test_js_mixed_require_destructuring_rebinds_var(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "export function run() {}",
+        "other.js": "export function decoy() {}",
+        "app.js": "var m = require('./lib'); function check(){ m.run(); }\n"
+                  "var {m = {}, decoy} = require('./other'); check();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert ("app.js::check", "lib.js::run") not in calls
+
+
+def test_js_require_does_not_guess_a_directory_entry_point(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "feature/package.json": '{"type":"module","main":"./real.js"}',
+        "feature/real.js": "export function run() {}",
+        "feature/index.js": "export function run() {}",
+        "file.js": "export function run() {}",
+        "app.js": "const pkg = require('./feature'); function implicit() { pkg.run(); }\n"
+                  "const dir = require('./file/'); function directory() { dir.run(); }\n"
+                  "const exact = require('./feature/index.js'); function explicit() { exact.run(); }",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::explicit", "feature/index.js::run")}
