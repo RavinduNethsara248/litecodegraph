@@ -14332,7 +14332,7 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     of reindexes.
     """
     import time as _time
-    project_dir = os.path.abspath(project_dir)
+    project_dir = str(Path(project_dir).expanduser().resolve())
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
 
     supported = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
@@ -14368,7 +14368,8 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
             for f in files:
                 full = os.path.join(root, f)
                 rel = os.path.relpath(full, project_dir).replace(os.sep, "/")
-                if git_files is not None and rel not in git_files:
+                if (git_files is not None and rel not in git_files
+                        and rel not in config_files and f != ".gitignore"):
                     continue
                 if (Path(f).suffix.lower() not in supported
                         and rel not in config_files and f != ".gitignore"):
