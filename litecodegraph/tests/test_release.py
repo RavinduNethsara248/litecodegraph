@@ -60,10 +60,11 @@ def test_version_consistency():
     assert check_release.check_consistency(ROOT) == []
 
 
-def test_tag_must_match_version():
-    assert check_release.check_consistency(
-        ROOT, tag="v" + VERSION) == []
-    errors = check_release.check_consistency(ROOT, tag="v9.9.9")
+def test_tag_must_match_version(tmp_path):
+    # A working checkout may have pending entries. Only a release is tag-ready.
+    root = _make_root(tmp_path)
+    assert check_release.check_consistency(root, tag="v0.6.0") == []
+    errors = check_release.check_consistency(root, tag="v9.9.9")
     assert any("does not match" in e for e in errors)
 
 
