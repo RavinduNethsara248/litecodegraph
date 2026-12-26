@@ -27,6 +27,7 @@ codegraph stats                  # files / symbols / edges in the index
 # Symbol names below are examples — use ones from your own project:
 codegraph blast format_tokens --hops 2   # what breaks if I change this?
 codegraph show run_pipeline      # source + callers + callees in one view
+codegraph explore --question 'how does run_pipeline work' --json  # budgeted agent context
 codegraph search compress --json # FTS5 symbol search, machine-readable
 ```
 
@@ -54,7 +55,11 @@ refactor.
 - **Who calls X?** — `codegraph callers X`
 - **What breaks if I change Y?** — `codegraph blast Y --hops N`
 - **What symbols match Z?** — `codegraph search Z` (FTS5 full-text)
-- **Show me the code** — `codegraph show X` (source + callers + callees)
+- **Show me the code** — `codegraph show X` (numbered source window +
+  callers/callees/unresolved, budgeted structured JSON with `--json`)
+- **One-call context for agents** — `codegraph explore X` or
+  `codegraph explore --question '...'` (keywords → candidate roots →
+  multi-root traversal), packed whole within a `--max-chars` budget
 - **For agents** — the same graph over MCP (stdio), see [docs/mcp.md](docs/mcp.md)
 
 Real captured output — litecodegraph indexing its own repository
@@ -113,7 +118,8 @@ codegraph index <dir> [--db PATH] [--force] [--json] [--import-map FILE]
 codegraph callers <symbol> [--db PATH] [--json]
 codegraph blast <target> [--hops N] [--db PATH] [--json]   # default 2 hops
 codegraph search <query> [--db PATH] [--json]
-codegraph show <symbol> [--db PATH] [--json]
+codegraph show <symbol> [--db PATH] [--json] [--max-chars N] [--limit N] [--cursor C]
+codegraph explore [<symbol>] [--question TEXT] [--depth N] [--direction both|callers|callees] [--max-chars N] [--json]
 codegraph stats [--db PATH] [--json]
 codegraph watch [--db PATH] <dir> [--interval N] [--once] [--quiet]    # polling reindex
 codegraph export [--format json|graphml] [--db PATH] [--out FILE]
@@ -141,8 +147,9 @@ pip install -e .
 python -m litecodegraph.mcp
 ```
 
-Five stdio tools — `codegraph_index`, `codegraph_search`,
-`codegraph_callers`, `codegraph_blast`, `codegraph_stats` — with
+Seven stdio tools — `codegraph_index`, `codegraph_search`,
+`codegraph_callers`, `codegraph_blast`, `codegraph_show`,
+`codegraph_explore`, `codegraph_stats` — with
 ready-to-paste configs for Claude Code, Cursor, and VS Code in
 [docs/mcp.md](docs/mcp.md).
 
@@ -154,7 +161,7 @@ flowchart LR
     TS --> RES["Resolver<br/>imports, aliases, qualified IDs<br/>best-effort, ◐ Partial"]
     RES --> DB[("SQLite + FTS5<br/>~/.codegraph/&lt;project&gt;-&lt;root-hash&gt;.db")]
     DB --> CLI["codegraph CLI<br/>callers · blast · show · search"]
-    DB --> MCP["MCP server (stdio)<br/>5 tools for AI agents"]
+    DB --> MCP["MCP server (stdio)<br/>7 tools for AI agents"]
     DB --> EXP["export / diff<br/>JSON · GraphML · graph changes"]
 ```
 
@@ -195,7 +202,6 @@ Directions, not promises or dates:
   numbers can be claimed honestly (none are claimed today).
 - Deeper language coverage within the ◐ Partial honesty rule — e.g.
   JS/TS `require` edges, Rust wildcard `use`.
-- A structured show/explore query contract for agents.
 - A docs site, once the docs outgrow `docs/`.
 
 Deliberately out of scope: embeddings/semantic search (deterministic

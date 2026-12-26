@@ -97,8 +97,92 @@ declaration are reported; intra-file callers are seeds, not
 affected nodes. A target that is neither a symbol nor an
 indexed file is an error, not an empty result. JSON output
 carries canonical full IDs everywhere (`blast` hops,
-`callers`, `show` callers/callees/extends); only the text
-rendering shortens them for display.
+`callers`, `show`/`explore` relations and symbols); only the
+text rendering shortens them for display.
+
+### Structured show / explore
+
+`show` and `explore` (CLI `--json`, MCP `codegraph_show` /
+`codegraph_explore`) return a versioned envelope
+(`schema_version: 1`) designed for one-call agent context:
+root symbol(s) with signature, `file:line` and a numbered
+source window; caller/callee/extends/unresolved relations
+(show) or breadth-first symbols + edges (explore), all with
+full IDs. `explore` also accepts a question: keywords are
+extracted deterministically (no embeddings, no LLM), symbols
+are scored by name/qualified/file matches, and the best
+candidates above a score floor become traversal roots (the
+single best candidate always roots, however weak — the one
+exception to the floor) — candidates are labelled proposals
+with scores, never identity claims, and a symbol lookup that
+is ambiguous still returns candidates instead of a ranked
+pick. Candidate caps: at most 500 matching rows are scanned
+(hitting the cap nulls `candidates_total`), at most 10
+candidates are returned, and candidates appear on the first
+page only, packed after symbols so they cannot starve them.
+
+`max_chars` (default 12000, range 2048–100000) is the primary
+budget and bounds the exact escaped, compact serialized JSON
+envelope. Items are packed whole or omitted — IDs are never
+truncated and the JSON is never cut mid-string — and
+`coverage` reports returned/total counts, `truncated`, and
+the reasons (`max_chars`, `limit`, `max_symbols`,
+`max_source_lines`, `traversal_cap`, `edge_cap`,
+`candidate_cap`, `unresolved_cap`). The budget invariant
+holds for error envelopes too: echoed symbols, questions, DB
+paths and validation messages are capped, and `index.failed`
+is a bounded sample (3 echo-capped paths plus
+`failed_count`/`failed_truncated`). `limit`/`max_symbols`
+are secondary per-page caps. `next_cursor` continues the
+deterministic item order; a cursor is pinned to the index
+generation (a content hash of the stored graph, also reported
+by `stats` and the index result) and to a fingerprint of the
+query parameters, so a changed index yields `STALE_CURSOR`
+and a mismatched cursor `INVALID_CURSOR` rather than silently
+duplicated or omitted items. Cursors are unsigned (they carry
+no authority: the caller chooses the DB and the fingerprint
+must match), but the offset is validated against the
+recomputed result length, so a forged or beyond-the-end
+offset is `INVALID_CURSOR`, not an empty page. A no-op
+reindex keeps the same generation. Source windows and
+question candidates appear on the first page only; in
+explore, symbols pack before candidates and source, which
+fill leftover space.
+Signatures come only from hash-verified fresh source (roots
+and, in explore, direct neighbours); stale/missing/unverified
+source is withheld and labelled via `source_status`, and
+index completeness rides in `index.complete`/`index.failed`
+(`null` = a DB that predates tracking). Errors are structured
+too: `ok: false` with `error.code` (`INVALID_ARGUMENT`,
+`SYMBOL_NOT_FOUND`, `AMBIGUOUS_SYMBOL`, `INDEX_NOT_FOUND`,
+`INVALID_CURSOR`, `STALE_CURSOR`, `BUDGET_TOO_SMALL`,
+`INTERNAL_ERROR`); the CLI prints the envelope and exits
+nonzero, MCP returns it with `isError: true`. Unknown
+arguments to the two MCP tools are rejected, not ignored.
+Traversal is server-side capped (2000 symbols, 4000 traversed
+edges collected, 20000 edge rows examined, 1000 unresolved
+references from the roots) so a small response budget never
+authorizes unbounded work; when a cap bites, the affected
+total is `null` (unknown), never a fabricated count.
+Signature source reads are cached per file within one query,
+so a page of same-file symbols reads and hash-verifies that
+file once. Known limits: edges/unresolved/candidates that do not
+fit the budget are flagged truncated but have no cursor of
+their own (raise `max_chars`); question scoring is keyword
+matching over names and paths, so it misses synonyms and
+concept-only questions — grep remains better for arbitrary
+strings.
+
+The CLI text rendering of `show` is a rendering of the same
+envelope and changed with it (**breaking** for scripts that
+parse it): the header carries the full symbol ID, a signature
+line follows, relations list full IDs with
+`(returned of total)` counts (previously shortened names,
+capped at 10), unresolved references get their own section,
+source lines are numbered and budget-capped (previously the
+whole unnumbered body), truncation is noted, errors print as
+`Error [CODE]: ...`, and `show`/`explore` exit nonzero on a
+structured error. Use `--json` for anything machine-read.
 
 ### Ambiguity is reported, never narrowed
 
@@ -284,7 +368,7 @@ litecodegraph/
   __main__.py      # python -m litecodegraph
   cli.py           # argparse CLI entry point
   core.py          # DB schema, indexer, all query functions
-  mcp.py           # stdio JSON-RPC MCP server (5 tools)
+  mcp.py           # stdio JSON-RPC MCP server (7 tools)
   tests/
     fixtures/      # Python/JS, Go, Rust, re-export test fixtures
     test_indexer.py

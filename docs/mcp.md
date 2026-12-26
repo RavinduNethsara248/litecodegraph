@@ -22,6 +22,8 @@ python -m litecodegraph.mcp
 | `codegraph_search` | `query` (required), `db` | FTS5 full-text search over symbols: kind, qualified name, file and line. |
 | `codegraph_callers` | `symbol` (required), `db` | All symbols that call the given symbol. Accepts a bare name, a qualified name (`Class.method`), or a full ID (`file.py::Class.method`); an ambiguous bare name reports all candidates with callers per candidate. |
 | `codegraph_blast` | `target` (required), `hops` (default 2), `db` | N-hop blast radius: which symbols are affected by changes to a symbol (or file path). An ambiguous bare name reports candidates instead of picking one. |
+| `codegraph_show` | `symbol` (required), `max_chars`, `limit`, `max_source_lines`, `include_source`, `include_callers`, `include_callees`, `include_unresolved`, `cursor`, `db` | One-call structured context (schema_version 1 envelope, JSON text): signature, numbered source window, callers/callees/extends/unresolved with full IDs and `file:line`, packed whole within `max_chars` of serialized JSON. Ambiguity returns an `AMBIGUOUS_SYMBOL` error with candidates. |
+| `codegraph_explore` | exactly one of `symbol` / `question`, `direction`, `depth`, `max_chars`, `max_symbols`, `max_roots`, `source`, `max_source_lines`, `include_unresolved`, `cursor`, `db` | One-call budgeted exploration (same envelope): symbol entry, or question entry (keywords → ranked candidate roots → multi-root breadth-first callers/callees). Candidates are proposals with scores, never identity claims. |
 | `codegraph_stats` | `db` | Index statistics: files, symbols, resolved edges, unresolved reference count, per-kind edge counts, project root, last-indexed time. |
 
 For the query tools, omitting `db` resolves the DB bound to the server
@@ -41,8 +43,94 @@ completeness is unknown, for a DB that predates tracking)
 instead of silently answering from a partial graph.
 
 A typical agent flow: `codegraph_index` once, then
-`codegraph_search` to find a symbol, `codegraph_callers` /
-`codegraph_blast` before editing it.
+`codegraph_explore` with a question (or a symbol) for one-call
+context, `codegraph_show` for one symbol in depth, and
+`codegraph_callers` / `codegraph_blast` before editing.
+
+## Structured show / explore contract
+
+`codegraph_show` and `codegraph_explore` return a versioned
+JSON envelope (`schema_version: 1`) as the tool text, with
+`isError: true` exactly when `ok` is false:
+
+- `index`: `generation` (content hash of the stored graph;
+  `null` for a DB that predates it), `complete`/`failed`
+  (persisted completeness; `complete: null` = unknown), and
+  `indexed_at`. `failed` is a bounded sample (at most 3
+  echo-capped paths) with `failed_count` and
+  `failed_truncated`, so many/long failed paths cannot break
+  the budget; `show` mirrors it in the legacy
+  `index_failed`/`index_failed_count`/
+  `index_failed_truncated` aliases.
+- `budget`: `{"unit": "characters", "limit": max_chars,
+  "used": N}` where `used` is the exact length of the escaped,
+  compact serialized envelope and never exceeds `limit`
+  (default 12000, range 2048–100000) — including error
+  envelopes, whose echoed symbol/question/DB-path text and
+  validation messages are capped. Items are packed whole
+  or omitted; IDs are never truncated.
+- `coverage`: returned/total counts per section, `truncated`,
+  and `reasons` (`max_chars`, `limit`, `max_symbols`,
+  `max_source_lines`, `traversal_cap`, `edge_cap`,
+  `candidate_cap`, `unresolved_cap`). Unknown totals are
+  `null`, never fabricated.
+- `next_cursor`: opaque continuation for the relation list
+  (show) or symbol list (explore), pinned to the index
+  generation and a fingerprint of the query parameters.
+  Replaying it after the graph changes returns
+  `STALE_CURSOR`; a cursor from another query returns
+  `INVALID_CURSOR`. Cursors are unsigned — they carry no
+  authority (the caller chooses the DB, and tool, parameter
+  fingerprint and generation must all match) — but the
+  offset is validated against the recomputed result length,
+  so a forged, negative, non-integer or beyond-the-end
+  offset is `INVALID_CURSOR`, never a silently empty page.
+  Page-size arguments (`max_chars`, `limit`, `max_symbols`)
+  may change between pages. Source windows and question
+  candidates are included on the first page only.
+- Show adds `root` (full ID, kind, `file:line`, signature,
+  `source_status`, numbered `source` window or `null` when
+  withheld) plus `callers`/`callees`/`extends`/`unresolved`
+  relation lists. Explore adds `entry`, `roots`,
+  `candidates` (question entry: ranked proposals with
+  `score`, `matched_keywords`, `is_root`), `symbols`
+  (distance, relation, path count; signatures for direct
+  neighbours), `edges`, and `unresolved`.
+- Errors: `ok: false`, `error.code` one of
+  `INVALID_ARGUMENT` (including unknown arguments — they are
+  rejected, never ignored), `SYMBOL_NOT_FOUND`,
+  `AMBIGUOUS_SYMBOL` (with `candidates`; ranking never
+  settles identity; `candidate_count` is the exact total
+  while at most 50 candidates are fetched, more setting
+  `candidate_cap`), `INDEX_NOT_FOUND`, `INVALID_CURSOR`,
+  `STALE_CURSOR`, `BUDGET_TOO_SMALL`, `INTERNAL_ERROR`.
+  Raw exception text is not part of the contract.
+
+Signatures and source come only from hash-verified fresh
+source under the same trust boundary as CLI `show`; stale,
+missing or unverifiable source is withheld and labelled, not
+presented as current. Question keywords are matched
+deterministically against symbol names, qualified names and
+file paths (no embeddings or LLM). Candidate caps: the scan
+examines at most 500 matching rows (deterministic ID order;
+hitting the cap sets `candidate_cap` and
+`candidates_total: null`), at most 10 candidates are
+returned (more matches also set `candidate_cap`), and
+candidates pack after symbols/edges on the first page only,
+so they can never starve the symbol result. Roots must
+clear a score floor (a name-token match, or a third of the
+top score) and weaker matches remain candidates for the
+caller to judge — with one exception: the single best
+candidate always roots, however weak its score, so a
+question with any match explores something. Traversal is
+capped at 2000 symbols, 4000 traversed edges collected
+(`edge_cap`, `edges_total: null`) and 20000 edge rows
+examined (`traversal_cap`, both totals `null`); unresolved
+references from the roots are capped at 1000
+(`unresolved_cap`, `unresolved_total: null`). Edges,
+unresolved references and candidates that do not fit the
+budget are flagged truncated but have no cursor of their
+own — raise `max_chars` for them.
 
 ## Client configs
 
@@ -117,7 +205,5 @@ Any MCP client that launches a stdio server can run
 - The server speaks MCP protocol version `2024-11-05` and implements
   `initialize`, `ping`, `tools/list`, and `tools/call`.
 - Tool results are plain text (the same rendering as the CLI), except
-  `codegraph_index`, which returns JSON.
-- There is no `show` tool yet — agents get source by reading the file
-  at the location `codegraph_search` reports. (The CLI has
-  `codegraph show`.)
+  `codegraph_index`, `codegraph_show` and `codegraph_explore`, which
+  return JSON (the structured envelope above for show/explore).
