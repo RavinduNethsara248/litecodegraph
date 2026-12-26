@@ -1,0 +1,114 @@
+# Build + publish on tag push, gated on tests.
+#
+# STATUS: ready-to-land, NOT active. This file lives in
+# docs/release-workflows/ because the maintainer's current tooling
+# cannot push .github/workflows/ files. Land it via the GitHub web
+# editor (see docs/releasing.md) replacing .github/workflows/release.yml.
+# Until then the existing workflow publishes untested.
+#
+#   PyPI (production):  push tag  v*      -> Trusted Publishing
+#   TestPyPI (safe):    push tag  test*   -> token (secret below)
+#
+# Trusted Publishing prerequisites (one-time, maintainer clicks):
+#   1. pypi.org -> litecodegraph -> Publishing -> add GitHub publisher:
+#      owner RavinduNethsara248, repo litecodegraph,
+#      workflow release.yml, environment pypi.
+#   2. GitHub repo Settings -> Environments -> create "pypi"
+#      (optionally require approval before publish).
+#   3. After the first successful trusted publish, delete the
+#      PYPI_API_TOKEN secret.
+# TestPyPI keeps its own token secret TEST_PYPI_API_TOKEN until a
+# TestPyPI trusted publisher is registered the same way.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'test*'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install tree-sitter tree-sitter-python tree-sitter-javascript \
+                      tree-sitter-typescript tree-sitter-go tree-sitter-rust pytest
+      - name: Run tests
+        run: python -m pytest litecodegraph/tests/ -q
+      - name: Version/tag/changelog consistency
+        if: startsWith(github.ref_name, 'v')
+        run: python scripts/check_release.py --tag "${{ github.ref_name }}"
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build sdist + wheel
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine
+          python -m build
+          twine check dist/*
+      - name: Wheel contents gate
+        if: startsWith(github.ref_name, 'v')
+        run: >-
+          python scripts/check_release.py
+          --tag "${{ github.ref_name }}" --wheel dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    if: startsWith(github.ref_name, 'v')
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-testpypi:
+    if: startsWith(github.ref_name, 'test')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Upload to TestPyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.TEST_PYPI_API_TOKEN }}
+        run: |
+          if [ -z "$TWINE_PASSWORD" ]; then
+            echo "::error::TEST_PYPI_API_TOKEN secret is not set."
+            exit 1
+          fi
+          pip install twine
+          # Strip trailing whitespace a pasted secret may carry.
+          TWINE_PASSWORD="$(printf %s "$TWINE_PASSWORD" | tr -d '[:space:]')"
+          export TWINE_PASSWORD
+          twine upload --repository-url https://test.pypi.org/legacy/ \
+            --skip-existing dist/*
