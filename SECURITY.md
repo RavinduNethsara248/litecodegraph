@@ -5,7 +5,7 @@
 | Version | Supported |
 |---|---|
 | 0.6.x (latest) | ✅ |
-| < 0.5 | ❌ — please upgrade |
+| < 0.6 | ❌ — please upgrade |
 
 Security fixes land in the latest release line; there are no
 backported patches for older versions.
