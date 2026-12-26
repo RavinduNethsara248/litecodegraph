@@ -113,7 +113,22 @@ can still resolve them. A relative namespace import
 `utils.compute()` and `utils.Widget.stat()` into that file, and
 the namespace name shadows a same-named local container; a
 shadowing local binding of that name is `unknown_receiver`.
-There are no `require` or heritage edges yet. Default imports
+
+Top-level bindings from literal relative `require` calls use the same
+call edges as ES imports: `const ns = require('./lib'); ns.run()`,
+`const {run: f} = require('../lib'); f()`, and `ns.default()` or
+`const f = require('./lib').default; f()`. The target must have a
+matching ES value export. The namespace itself is not a callable
+default. Calls through bare-package bindings are unresolved
+(`external`); dynamic specifiers and rebound bindings give no
+require edge. Directory entry points are not inferred; name the file
+instead (e.g. `./lib/index.js`). An ES export named `"module.exports"`
+overrides the namespace. Require calls through that module, or through an
+uninterpreted escaped export name that might be such an override, stay
+unresolved (including through star re-exports). CommonJS exports
+(`module.exports`, `exports.name`) and heritage edges are not indexed.
+
+Default imports
 resolve through the target file's export table, never by the
 importer's alias: `import transform from "./math.js"` where the
 default export is `calculate` edges to `math.js::calculate`
