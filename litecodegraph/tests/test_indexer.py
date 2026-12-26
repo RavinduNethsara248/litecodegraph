@@ -7688,8 +7688,8 @@ def test_js_require_does_not_guess_a_directory_entry_point(tmp_path):
     conn.close()
     assert calls == {("app.js::explicit", "feature/index.js::run")}
 
-    
-    @pytest.mark.parametrize("cmd,text", [
+
+@pytest.mark.parametrize("cmd,text", [
     ("search", "Text to search for in symbol names"),
     ("watch", "Suppress status messages"),
     ("export", "Export format"),
