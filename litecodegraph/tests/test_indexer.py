@@ -6207,3 +6207,207 @@ def test_js_root_escape_and_shadowed_import(tmp_path):
     assert not any(frm in ("app.js::run", "app2.js::run",
                            "app2.js::block")
                    for frm, _t, _k, _o in edges), edges
+
+
+def test_js_deep_reexport_chain_is_ambiguous(tmp_path,
+                                              monkeypatch):
+    """A ~600-file re-export chain must not fabricate an
+    edge to an intermediate file's same-named local (stack
+    exhaustion was once swallowed as "outside root", making
+    the export table unreadable and the by-name fallback
+    edge-eligible), with or without intermediate locals:
+    past the explicit depth cap it is ambiguous_symbol.  A
+    short chain through the same locals still resolves to
+    the leaf, and an unreadable export/member-kind table
+    is ambiguous, never a by-name/pass-through edge."""
+    from pathlib import Path as _Path
+
+    from litecodegraph.core import (
+        _within_root, resolve_js_import_edges,
+        resolve_js_member_edges)
+    files = {
+        "leaf.js": "export function calc() { return 1; }\n",
+        "app.js": (
+            'import { calc as deep_local } from "./a0.js";\n'
+            'import { calc as deep_plain } from "./b0.js";\n'
+            'import { calc as short } from "./s0.js";\n'
+            "export function run() {\n"
+            "  return deep_local() + deep_plain() + short();\n"
+            "}\n"),
+    }
+    for prefix, depth, locals_ in (("a", 600, True),
+                                   ("b", 600, False),
+                                   ("s", 50, True)):
+        for i in range(depth):
+            nxt = (f"{prefix}{i + 1}.js" if i + 1 < depth
+                   else "leaf.js")
+            files[f"{prefix}{i}.js"] = (
+                f'export {{ calc }} from "./{nxt}";\n'
+                + ("function calc() { return 9; }\n"
+                   if locals_ else ""))
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Only the short chain edges, to the leaf definition.
+    assert {to for frm, to, _k, _o in edges
+            if frm == "app.js::run"} == {"leaf.js::calc"}, edges
+    for head in ("a0.js::calc", "b0.js::calc"):
+        assert ("app.js::run", head, "calls",
+                "ambiguous_symbol", "app.js") in unresolved, \
+            unresolved
+    # Table-None (indexed file not readable on disk): the
+    # by-name candidate exists in the symbol set, yet no
+    # edge-eligible target is produced.
+    spec = json.dumps(
+        {"base": "ghost.js", "explicit": True, "name": "calc",
+         "member": None, "kind": None, "raw": "calc"})
+    out, resolved = resolve_js_import_edges(
+        [("app.js::run", f"__js_import__::{spec}", "calls",
+          "app.js")],
+        {"ghost.js::calc", "app.js::run"},
+        {"ghost.js", "app.js"}, str(tmp_path))
+    assert resolved == 0 and len(out) == 1, out
+    assert json.loads(out[0][1].split("::", 1)[1]) == {
+        "raw": "ghost.js::calc",
+        "reason": "ambiguous_symbol"}, out
+    spec = json.dumps(
+        {"target": "ghost.js::W.stat", "kind": "static",
+         "raw": "W.stat"})
+    out, demoted = resolve_js_member_edges(
+        [("app.js::run", f"__js_member__::{spec}", "calls",
+          "app.js")],
+        {"ghost.js::W.stat"}, str(tmp_path))
+    assert demoted == 1 and json.loads(
+        out[0][1].split("::", 1)[1]) == {
+            "raw": "W.stat", "reason": "ambiguous_symbol"}, out
+    # RecursionError (a RuntimeError) is not a root-escape
+    # verdict and must propagate out of _within_root.
+    def _boom(self, strict=False):
+        raise RecursionError("stack")
+    monkeypatch.setattr(_Path, "resolve", _boom)
+    with pytest.raises(RecursionError):
+        _within_root(_Path(str(tmp_path)),
+                     _Path(str(tmp_path)) / "x.js")
+
+
+def test_ts_type_only_imports_exports_no_value_edges(tmp_path):
+    """Type-only imports/re-exports bind no runtime value:
+    every form is unresolved missing_symbol with the
+    call-site spelling (never an edge to the denoted
+    symbol, a same-named local, or a promotable concrete
+    raw), while value imports — including the value half
+    of a mixed import/export and a binding actually named
+    `type` — still resolve."""
+    core = (
+        "export function calc() { return 1; }\n"
+        "export function other() { return 2; }\n"
+        "export function type() { return 3; }\n"
+        "export default function main() { return 4; }\n"
+        "export class W {\n"
+        "  static stat() { return 5; }\n"
+        "  send() { return 6; }\n}\n")
+    files = {
+        "core.ts": core,
+        "barrel1.ts": 'export type { calc } from "./core.ts";\n',
+        "barrel2.ts": ('export { type calc, other } '
+                       'from "./core.ts";\n'),
+        "barrel3.ts": ("function calc() { return 9; }\n"
+                       "export type { calc };\n"),
+        "barrel4.ts": ("function calc() { return 9; }\n"
+                       "export { type calc };\n"),
+        "barrel5.ts": ('export type * from "./core.ts";\n'
+                       "function calc() { return 9; }\n"),
+        "barrel6.ts": 'export type * as ns from "./core.ts";\n',
+        "barrel7.ts": ('import type { calc } from "./core.ts";\n'
+                       "export { calc };\n"),
+        "barrel8.ts": ('import { calc } from "./core.ts";\n'
+                       "export type { calc };\n"),
+        "app1.ts": ('import { calc } from "./barrel1.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app2.ts": ('import { calc, other } '
+                    'from "./barrel2.ts";\n'
+                    "export function run() {\n"
+                    "  return calc() + other();\n}\n"),
+        "app3.ts": ('import { calc } from "./barrel3.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app4.ts": ('import { calc } from "./barrel4.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app5.ts": ('import { calc } from "./barrel5.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app6.ts": ('import { ns } from "./barrel6.ts";\n'
+                    "export function run() {\n"
+                    "  return ns.calc();\n}\n"),
+        "app7.ts": ('import { calc } from "./barrel7.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app8.ts": ('import { calc } from "./barrel8.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app9.ts": ('import type { calc } from "./core.ts";\n'
+                    "export function run() { return calc(); }\n"),
+        "app10.ts": ('import { type calc, other } '
+                     'from "./core.ts";\n'
+                     "export function run() {\n"
+                     "  return calc() + other();\n}\n"),
+        "app11.ts": ('import type calc from "./core.ts";\n'
+                     "export function run() { return calc(); }\n"),
+        "app12.ts": ('import type * as ns from "./core.ts";\n'
+                     "export function run() {\n"
+                     "  return ns.calc() + ns.W.stat();\n}\n"),
+        "app13.ts": ('import type { W } from "./core.ts";\n'
+                     "export function run() {\n"
+                     "  const x = new W();\n"
+                     "  return W.stat() + x.send()\n"
+                     "       + new W().send();\n}\n"),
+        "app14.ts": ('import main, { calc, other, '
+                     'type as typefn } from "./core.ts";\n'
+                     "export function run() {\n"
+                     "  return main() + calc() + other()\n"
+                     "       + typefn();\n}\n"),
+        "app15.ts": ('import type from "./core.ts";\n'
+                     "export function run() { return type(); }\n"),
+        "app16.ts": ('import type { calc } from "./core.ts";\n'
+                     "export function run(calc) {\n"
+                     "  return calc();\n}\n"
+                     "export function ok() { return calc(); }\n"),
+    }
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    # Value controls resolve, including mixed halves.
+    for frm, to in (
+            ("app2.ts::run", "core.ts::other"),
+            ("app10.ts::run", "core.ts::other"),
+            ("app14.ts::run", "core.ts::main"),
+            ("app14.ts::run", "core.ts::calc"),
+            ("app14.ts::run", "core.ts::other"),
+            ("app14.ts::run", "core.ts::type"),
+            ("app15.ts::run", "core.ts::main")):
+        assert (frm, to, "calls", frm.split("::")[0]) \
+            in edges, edges
+    # No other app edges at all (in particular none to a
+    # barrel local calc or through a type-only binding).
+    assert {frm for frm, _t, _k, _o in edges
+            if frm.startswith("app")} == {
+                "app2.ts::run", "app10.ts::run",
+                "app14.ts::run", "app15.ts::run"}, edges
+    for app, raw in (
+            ("app1", "calc"), ("app2", "calc"),
+            ("app3", "calc"), ("app4", "calc"),
+            ("app5", "calc"), ("app6", "ns.calc"),
+            ("app7", "calc"), ("app8", "calc"),
+            ("app9", "calc"), ("app10", "calc"),
+            ("app11", "calc"), ("app12", "ns.calc"),
+            ("app12", "ns.W.stat"), ("app13", "W.stat"),
+            ("app13", "x.send"), ("app13", "new W().send")):
+        assert (f"{app}.ts::run", raw, "calls",
+                "missing_symbol", f"{app}.ts") \
+            in unresolved, unresolved
+    # A shadowing parameter is unknown_receiver, as with a
+    # shadowed value import; unshadowed stays missing.
+    assert ("app16.ts::run", "calc", "calls",
+            "unknown_receiver", "app16.ts") in unresolved, \
+        unresolved
+    assert ("app16.ts::ok", "calc", "calls",
+            "missing_symbol", "app16.ts") in unresolved, \
+        unresolved

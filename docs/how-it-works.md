@@ -156,7 +156,12 @@ qualified name or full ID to pick one.
   export get no edge.
 - JS/TS imports resolve through the target file's export
   table: default imports under any alias, re-export and
-  `export *` chains, and extensionless specifiers with exactly
+  `export *` chains (past 100 hops, or when a target's
+  export table cannot be read, `ambiguous_symbol` — never
+  a by-name edge to an intermediate/local symbol),
+  type-only imports/re-exports as `missing_symbol` (no
+  runtime value exists to call), and extensionless
+  specifiers with exactly
   one eligible indexed candidate file (several is
   `ambiguous_symbol`, none is `missing_module`). Go bare and
   known-type calls resolve to sibling files of the same

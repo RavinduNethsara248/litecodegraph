@@ -17,7 +17,17 @@ All notable changes to litecodegraph. Format follows
   exporting one name, or ambiguity inside a star chain, is
   `ambiguous_symbol`; `export * as ns` and import-then-export
   facades resolve through, and `export *` diamonds are
-  memoized); an extensionless
+  memoized; a chain deeper than 100 export-table hops, or a
+  target whose export table cannot be read, is
+  `ambiguous_symbol`, never a by-name edge to an
+  intermediate file's same-named local; TS type-only
+  imports/re-exports (`import type {calc}`, `import {type
+  calc}`, default/namespace forms, `export type {calc}
+  from ...`, `export {type calc}`, local `export type
+  {calc}`, `export type * from ...`) bind no value, so a
+  call through one is `missing_symbol` with the call-site
+  spelling as raw target, while the value half of a mixed
+  import/export still resolves); an extensionless
   specifier resolves only when exactly one eligible indexed
   candidate file exists (several `ambiguous_symbol`, none
   `missing_module`, explicit extensions exact). Go bare

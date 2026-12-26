@@ -581,9 +581,19 @@ def _is_litecodegraph_db(db_path: str) -> bool:
 
 
 def _within_root(root_resolved: Path, candidate: Path) -> bool:
-    """True when `candidate` (symlinks resolved) stays in the root."""
+    """True when `candidate` (symlinks resolved) stays in the root.
+
+    RecursionError is a RuntimeError subclass but is not a
+    root-escape verdict: swallowing it here once turned a deep
+    JS re-export chain's stack exhaustion into "outside root",
+    which the export-table fallback then turned into a
+    fabricated edge to an intermediate file's local symbol.
+    It must propagate to the caller's recursion handling.
+    """
     try:
         candidate.resolve().relative_to(root_resolved)
+    except RecursionError:
+        raise
     except (ValueError, RuntimeError):
         return False
     return True
@@ -2597,6 +2607,18 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     # resolves into that file and the namespace name shadows any
     # same-named local container.
     namespace_imports: dict[str, tuple[str, bool]] = {}
+    # Names bound only in type space (`import type {calc}`,
+    # `import {type calc}`, `import type calc`,
+    # `import type * as ns`): no runtime value exists, so a
+    # call through one is unresolved missing_symbol with the
+    # call-site spelling as raw target — never an edge to the
+    # symbol the type denotes, and never promoted if a
+    # same-named value symbol appears (only removing the
+    # `type` modifier, which re-extracts this file, can make
+    # it a value import).  A mixed import
+    # (`import {type X, calc}`) puts only X here; calc is a
+    # value import and resolves normally.
+    type_only_names: set[str] = set()
     # bare name -> [qualified names], e.g. "run" -> ["A.run", "B.run"].
     # IDs are file::Container.name so same-named methods stay distinct.
     defined: dict[str, list[str]] = {}
@@ -2985,12 +3007,31 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 spec = _js_specifier_base(import_src, rel_path)
                 target_file = spec[0] if spec else None
                 explicit = spec[1] if spec else False
+                # `import type ...` binds every name in the
+                # statement in type space only.  The modifier
+                # is a direct `type` child of the statement;
+                # a default import actually named `type`
+                # (`import type from ...`) has it inside the
+                # import clause instead and stays a value.
+                stmt_type_only = any(
+                    c.type == "type" for c in node.children)
 
-                def record(local: str, original: str) -> None:
+                def record(local: str, original: str,
+                           type_only: bool = False) -> None:
                     local_names.add(local)
-                    if target_file is None:
+                    if type_only:
+                        # A value binding of the same name
+                        # (duplicate import, invalid TS) is
+                        # not demoted by a type-only one.
+                        if local not in imported_names and \
+                                local not in external_names and \
+                                local not in namespace_imports:
+                            type_only_names.add(local)
+                    elif target_file is None:
+                        type_only_names.discard(local)
                         external_names.add(local)
                     else:
+                        type_only_names.discard(local)
                         imported_names[local] = (
                             target_file, original, explicit)
 
@@ -3005,18 +3046,38 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                                               "default")]
                                 if idents:
                                     # {original}, {original as
-                                    # alias}, or {default as alias}
-                                    record(idents[-1], idents[0])
+                                    # alias}, or {default as alias};
+                                    # a leading `type` token is
+                                    # the type-only modifier
+                                    # ({type calc}), while a
+                                    # binding named `type`
+                                    # ({type}, {type as alias})
+                                    # parses as an identifier.
+                                    record(
+                                        idents[-1], idents[0],
+                                        stmt_type_only or any(
+                                            c.type == "type"
+                                            for c in sub.children))
                     elif n.type == "namespace_import":
                         for sub in n.children:
                             if sub.type == "identifier":
                                 name = node_text(src, sub)
                                 local_names.add(name)
-                                if target_file is None:
+                                if stmt_type_only:
+                                    if name not in \
+                                            namespace_imports and \
+                                            name not in \
+                                            imported_names and \
+                                            name not in \
+                                            external_names:
+                                        type_only_names.add(name)
+                                elif target_file is None:
                                     # import * as React from
                                     # 'react': external namespace.
+                                    type_only_names.discard(name)
                                     external_names.add(name)
                                 else:
+                                    type_only_names.discard(name)
                                     namespace_imports[name] = (
                                         target_file, explicit)
                     elif n.type == "import_clause":
@@ -3030,7 +3091,8 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                                 # table decides which symbol
                                 # that is, never the alias.
                                 name = node_text(src, sub)
-                                record(name, "default")
+                                record(name, "default",
+                                       stmt_type_only)
                 for child in node.children:
                     find_names(child)
         for child in node.children:
@@ -3256,6 +3318,9 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             base, original, explicit = imported_names[callee]
             return import_candidate(base, explicit, original,
                                     raw=callee)
+        if callee in type_only_names:
+            # Type-space binding only: no value to call.
+            return _unresolved_target(callee, "missing_symbol")
         if callee in external_names:
             return _unresolved_target(callee, "external")
         candidates = list(dict.fromkeys(defined.get(callee, [])))
@@ -5084,6 +5149,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 elif callee in local_bound and (
                         callee in imported_names
                         or callee in external_names
+                        or callee in type_only_names
                         or callee in namespace_imports):
                     # A parameter/block/var binding shadows the
                     # import: the call does not denote the
@@ -5197,6 +5263,11 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             callee_id = _unresolved_target(
                                 f"{obj}.{callee}",
                                 "missing_symbol")
+                    elif ctor_head in type_only_names:
+                        # `const x = new W()` where W is a
+                        # type-only import constructs nothing.
+                        callee_id = _unresolved_target(
+                            f"{obj}.{callee}", "missing_symbol")
                     elif ctor_head in namespace_imports:
                         rest = ctor_name.split(".")[1:]
                         base, explicit = \
@@ -5270,6 +5341,11 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             callee_id = _unresolved_target(
                                 f"new {ctor_name}().{callee}",
                                 "missing_symbol")
+                    elif ctor_head in type_only_names and \
+                            ctor_head not in local_bound:
+                        callee_id = _unresolved_target(
+                            f"new {ctor_name}().{callee}",
+                            "missing_symbol")
                     elif ctor_head in namespace_imports and \
                             ctor_head not in local_bound:
                         rest = ctor_name.split(".")[1:]
@@ -5291,6 +5367,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                                 or head in defined \
                                 or head in imported_names \
                                 or head in namespace_imports \
+                                or head in type_only_names \
                                 or head in external_names:
                             callee_id = _unresolved_target(
                                 f"new {ctor_name}().{callee}",
@@ -5350,6 +5427,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             or head in defined \
                             or head in imported_names \
                             or head in namespace_imports \
+                            or head in type_only_names \
                             or head in external_names \
                             or head in local_names:
                         callee_id = _unresolved_target(
@@ -5373,6 +5451,13 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     else:
                         callee_id = _unresolved_target(
                             f"{obj}.{callee}", "missing_symbol")
+                elif callee and obj.split(".")[0] in \
+                        type_only_names:
+                    # Member call through a type-only import
+                    # (`import type * as ns; ns.calc()`,
+                    # `import type {W}; W.stat()`): no value.
+                    callee_id = _unresolved_target(
+                        f"{obj}.{callee}", "missing_symbol")
                 elif callee and obj.split(".")[0] in \
                         namespace_imports:
                     # Namespace import object: utils.compute()
@@ -9253,8 +9338,9 @@ def resolve_rust_edges(edges: list, symbols_set: set,
     return kept, dropped
 
 def _js_exports(code: str, rel_path: str) -> tuple:
-    """Export table of one JS/TS file: (exports, star_sources).
+    """Export table of one JS/TS file.
 
+    Returns (exports, star_sources, type_star_sources).
     exports maps an exported name to one of:
       ("local", qualified)      defined in this file
       ("reexport", base, explicit, original)
@@ -9262,9 +9348,21 @@ def _js_exports(code: str, rel_path: str) -> tuple:
       ("external",)             re-exported from a bare specifier
       ("unknown",)              default export of an expression
                                 with no addressable symbol
+      ("type_only",)            exported in type space only
+                                (`export type {calc} from ...`,
+                                `export {type calc}`, a local
+                                `export type {calc}`, or a
+                                facade over a type-only import):
+                                no value is exported, so a call
+                                through it is missing_symbol,
+                                never an edge to the denoted
+                                symbol or a same-named local
     star_sources is [(base, explicit)] for `export * from ...`
-    (which never re-exports the default).  Only top-level
-    export statements count; an import-then-export facade
+    (which never re-exports the default); type_star_sources
+    is the same for `export type * from ...`, whose names are
+    likewise type-only and shadow the by-name fallback.
+    Only top-level export statements count; an
+    import-then-export facade
     (`import {calc} from ...; export {calc};`, likewise
     `export default main;` / `export {ns};` for a namespace
     import) redirects through the import binding instead of
@@ -9282,8 +9380,9 @@ def _js_exports(code: str, rel_path: str) -> tuple:
     parser = get_parser(ext)
     exports: dict[str, tuple] = {}
     stars: list = []
+    type_stars: list = []
     if not parser:
-        return exports, stars
+        return exports, stars, type_stars
     src = code.encode("utf-8")
     tree = parser.parse(src)
 
@@ -9329,9 +9428,23 @@ def _js_exports(code: str, rel_path: str) -> tuple:
             continue
         spec = _js_specifier_base(
             node_text(src, source).strip("\"'"), rel_path)
+        # Direct `type` child: `import type ...` (a default
+        # import named `type` keeps it in the clause).
+        stmt_type_only = any(c.type == "type"
+                             for c in stmt.children)
 
-        def record_import(local: str, entry: tuple) -> None:
-            imports[local] = entry if spec else ("external",)
+        def record_import(local: str, entry: tuple,
+                          type_only: bool = False) -> None:
+            if type_only:
+                # Facade over a type-only import exports no
+                # value; a value binding of the same name
+                # (duplicate import) is not demoted.
+                if imports.get(local, ("type_only",))[0] \
+                        == "type_only":
+                    imports[local] = ("type_only",)
+            else:
+                imports[local] = entry if spec \
+                    else ("external",)
 
         def find_imports(n: Any) -> None:
             if n.type == "named_imports":
@@ -9341,20 +9454,23 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                                   for c in sub.children
                                   if c.type in ("identifier",
                                                 "default")]
-                        if idents and spec:
-                            record_import(idents[-1], (
-                                "reexport", spec[0], spec[1],
-                                idents[0]))
-                        elif idents:
-                            record_import(idents[-1],
-                                          ("external",))
+                        if idents:
+                            record_import(
+                                idents[-1],
+                                ("reexport", spec[0], spec[1],
+                                 idents[0]) if spec
+                                else ("external",),
+                                stmt_type_only or any(
+                                    c.type == "type"
+                                    for c in sub.children))
             elif n.type == "namespace_import":
                 for sub in n.children:
                     if sub.type == "identifier":
                         record_import(
                             node_text(src, sub),
                             ("namespace", spec[0], spec[1])
-                            if spec else ("external",))
+                            if spec else ("external",),
+                            stmt_type_only)
             elif n.type == "import_clause":
                 for sub in n.children:
                     find_imports(sub)
@@ -9364,9 +9480,22 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                             node_text(src, sub),
                             ("reexport", spec[0], spec[1],
                              "default")
-                            if spec else ("external",))
+                            if spec else ("external",),
+                            stmt_type_only)
         for child in stmt.children:
             find_imports(child)
+
+    def set_export(name: str, entry: tuple) -> None:
+        # A name exported both as a type and as a value
+        # (`export type {calc} from ...; export {calc};`,
+        # either order) has a value export; the type-only
+        # entry must not shadow it, nor be shadowed by a
+        # later type-only entry.
+        if entry[0] == "type_only" and \
+                exports.get(name, ("type_only",))[0] \
+                != "type_only":
+            return
+        exports[name] = entry
 
     for stmt in tree.root_node.children:
         if stmt.type != "export_statement":
@@ -9378,6 +9507,17 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                 node_text(src, source).strip("\"'"), rel_path)
         is_default = any(c.type == "default"
                          for c in stmt.children)
+        # `export type {..} from ..` / `export type {..}`:
+        # direct `type` child.  `export type * from ..` and
+        # `export type * as ns from ..` put the modifier in
+        # an ERROR child in the TS grammar; both are
+        # type-only.  (`export type Calc = ...` has no
+        # direct `type` child — it is a declaration below.)
+        stmt_type_only = any(
+            c.type == "type" or (
+                c.type == "ERROR" and any(
+                    g.type == "type" for g in c.children))
+            for c in stmt.children)
         clause = next((c for c in stmt.children
                        if c.type == "export_clause"), None)
         ns_export = next((c for c in stmt.children
@@ -9387,9 +9527,10 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                 (c for c in ns_export.children
                  if c.type == "identifier"), None)
             if name_node is not None:
-                exports[node_text(src, name_node)] = (
+                set_export(node_text(src, name_node), (
+                    ("type_only",) if stmt_type_only else
                     ("namespace", spec[0], spec[1])
-                    if spec else ("external",))
+                    if spec else ("external",)))
             continue
         if clause is not None:
             for sub in clause.children:
@@ -9399,19 +9540,36 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                           if c.type in ("identifier", "default")]
                 if not idents:
                     continue  # string-named export: not addressable
+                # {type calc} / {type calc as c}: leading
+                # `type` token is the modifier.  {type as c}
+                # exports a binding named `type` as c; the
+                # TS grammar errors on it (type, ERROR[as],
+                # c), so recover the original name there.
+                spec_type_only = stmt_type_only
+                if any(c.type == "type" for c in sub.children):
+                    if any(c.type == "ERROR" and any(
+                            node_text(src, g) == "as"
+                            for g in c.children)
+                            for c in sub.children):
+                        idents = ["type"] + idents
+                    else:
+                        spec_type_only = True
                 original, exported = idents[0], idents[-1]
-                if source is not None:
-                    exports[exported] = (
+                if spec_type_only:
+                    set_export(exported, ("type_only",))
+                elif source is not None:
+                    set_export(exported, (
                         ("reexport", spec[0], spec[1], original)
-                        if spec else ("external",))
+                        if spec else ("external",)))
                 else:
-                    exports[exported] = imports.get(
-                        original, ("local", original))
+                    set_export(exported, imports.get(
+                        original, ("local", original)))
             continue
         if source is not None:
-            # export * from "..."
+            # export * from "..." (or export type * ...)
             if spec:
-                stars.append(spec)
+                (type_stars if stmt_type_only
+                 else stars).append(spec)
             continue
         decl = next((c for c in stmt.children if c.type in (
             "function_declaration",
@@ -9451,8 +9609,8 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                     "local", names[0] if names else "default")
         elif decl is not None:
             for name in decl_names(decl):
-                exports[name] = ("local", name)
-    return exports, stars
+                set_export(name, ("local", name))
+    return exports, stars, type_stars
 
 
 def resolve_js_import_edges(edges: list, symbols_set: set,
@@ -9477,8 +9635,23 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
     ambiguity inside a star chain — never swallowed into a
     by-name guess).  Resolution is memoized per
     (file, name, member) so `export *` diamonds stay linear,
-    with a work cap degrading to ambiguous_symbol.  A member
-    call is handed to the member-kind pass as a
+    with a work cap and an explicit chain-depth cap (100
+    nested export-table hops) degrading to ambiguous_symbol
+    — a deeper chain is never followed into interpreter-stack
+    exhaustion and never resolved to an intermediate file's
+    same-named local.  A target file whose export table
+    cannot be read (unreadable, or resolving outside the
+    root) is likewise ambiguous_symbol: the by-name fallback
+    applies only when a table was read and does not export
+    the name, never when no table could be read.  A
+    type-only export (`export type {calc} from ...`,
+    `export {type calc}`, local `export type {calc}`,
+    `export type * from ...`, a facade over a type-only
+    import) exports no value: a call through it is
+    missing_symbol with the call-site spelling as raw
+    target, so it never edges to the denoted symbol and
+    never promotes if a same-named value symbol appears.
+    A member call is handed to the member-kind pass as a
     `__js_member__::` placeholder; anything unresolvable
     becomes an __unresolved__ candidate with its reason, never
     a guessed edge.  Returns (edges, resolved_count).
@@ -9537,8 +9710,8 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
         return kinds
 
     def dotted_member_target(target_file: str,
-                             qualified: str) -> Optional[str]:
-        """Qualified name for a dotted export value, or None.
+                             qualified: str) -> tuple:
+        """(qualified name or None, reason or None).
 
         `export default A.calc` denotes a value only when calc
         is a static member of A (or A is not a known class
@@ -9546,34 +9719,46 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
         method is not a property of the class, so naming it
         is missing_symbol, never an edge to A.calc.  A static
         member of an alias generation targets the real class.
+        An unreadable member-kind table is ambiguous_symbol,
+        not a pass-through to an unchecked edge.
         """
         parent, _, last = qualified.rpartition(".")
         kinds = kinds_of(target_file)
-        if kinds is None or parent not in kinds:
-            return qualified
+        if kinds is None:
+            return None, "ambiguous_symbol"
+        if parent not in kinds:
+            return qualified, None
         generation = kinds[parent]
         if generation is None:
-            return None
+            return None, "missing_symbol"
         if last in generation[0]:
-            return f"{generation[2]}.{last}"
+            return f"{generation[2]}.{last}", None
         if last in generation[1]:
-            return None
-        return qualified
+            return None, "missing_symbol"
+        return qualified, None
 
     # Memoized by (file, name, member): an `export *` diamond
     # otherwise re-resolves shared subtrees exponentially.
-    # A result computed through a cycle cut (or the work cap)
-    # is tainted — it depended on the visiting set — and is
-    # never memoized, so a later direct resolution of the
-    # same name is not poisoned by an earlier cyclic context.
+    # A result computed through a cycle cut (or the work or
+    # depth cap) is tainted — it depended on the visiting
+    # set — and is never memoized, so a later direct
+    # resolution of the same name is not poisoned by an
+    # earlier cyclic/deep context.
     memo: dict[tuple, tuple] = {}
     visiting: set = set()
     budget = [100_000]
+    # Explicit chain-depth cap, far below interpreter-stack
+    # exhaustion (each hop is several frames, and indexing
+    # already runs deep): a re-export/star/namespace chain
+    # longer than this is ambiguous_symbol, never a
+    # RecursionError swallowed somewhere into a by-name
+    # edge to an intermediate file's local symbol.
+    max_depth = 100
 
     def resolve_name(target_file: str, name: str,
                      member: Optional[str]) -> tuple:
         """(target ID or None, reason or None, proven export?,
-        member-kind check applies?, tainted?).
+        member-kind check applies?, tainted?, no-promote?).
 
         Proven means an export table actually denotes the
         name (local/re-export/star chain), as opposed to the
@@ -9583,14 +9768,20 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
         by a namespace re-export naming a plain function
         (`ns.calc()`), so the extraction-time static guess
         must not demote it in the member-kind pass.
+        No-promote marks a verdict (type-only export) whose
+        unresolved row must keep the call-site spelling as
+        raw target, so stored-edge promotion can never turn
+        it into an edge when a same-named symbol appears.
         """
         key = (target_file, name, member)
         if key in memo:
             return memo[key]
         if key in visiting:
-            return None, "missing_symbol", False, False, True
-        if budget[0] <= 0:
-            return None, "ambiguous_symbol", True, False, True
+            return (None, "missing_symbol", False, False,
+                    True, False)
+        if len(visiting) >= max_depth or budget[0] <= 0:
+            return (None, "ambiguous_symbol", True, False,
+                    True, False)
         budget[0] -= 1
         visiting.add(key)
         try:
@@ -9606,45 +9797,60 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
         table = exports_of(target_file)
         suffix = f".{member}" if member else ""
         if table is None:
-            # Indexed but unreadable now: fall back to the
-            # name as written rather than inventing a verdict.
-            return (f"{target_file}::{name}{suffix}", None,
-                    False, bool(member), False)
-        exports, stars = table
+            # Indexed but its export table cannot be read
+            # (unreadable, vanished, or resolving outside
+            # the root): ambiguous, and never edge-eligible
+            # by name — a same-named local in that file is
+            # not evidence this import denotes it.  Proven,
+            # so a star source in this state counts as a
+            # verdict instead of being swallowed into the
+            # star file's by-name fallback.
+            return (None, "ambiguous_symbol", True, False,
+                    False, False)
+        exports, stars, type_stars = table
         entry = exports.get(name)
         if entry is not None:
             if entry[0] == "local":
                 qualified = entry[1]
                 if "." in qualified and not member:
-                    checked = dotted_member_target(
+                    checked, reason = dotted_member_target(
                         target_file, qualified)
                     if checked is None:
-                        return (None, "missing_symbol", True,
+                        return (None, reason, True, False,
                                 False, False)
                     qualified = checked
                 return (f"{target_file}::{qualified}{suffix}",
-                        None, True, bool(member), False)
+                        None, True, bool(member), False, False)
             if entry[0] == "external":
-                return None, "external", True, False, False
+                return (None, "external", True, False, False,
+                        False)
+            if entry[0] == "type_only":
+                # Exported in type space only: no value.
+                return (None, "missing_symbol", True, False,
+                        False, True)
             if entry[0] == "unknown":
-                return None, "missing_symbol", True, False, False
+                return (None, "missing_symbol", True, False,
+                        False, False)
             if entry[0] == "namespace":
                 if not member:
                     return (None, "missing_symbol", True,
-                            False, False)
+                            False, False, False)
                 head, _, rest = member.partition(".")
                 nxt, reason = pick_file(entry[1], entry[2])
                 if nxt is None:
-                    return None, reason, True, False, False
+                    return (None, reason, True, False, False,
+                            False)
                 return resolve_name(nxt, head, rest or None)
             # reexport
             nxt, reason = pick_file(entry[1], entry[2])
             if nxt is None:
-                return None, reason, True, False, False
+                return (None, reason, True, False, False,
+                        False)
             return resolve_name(nxt, entry[3], member)
         if name == "default":
             # No default export: never guess by alias.
-            return None, "missing_symbol", False, False, False
+            return (None, "missing_symbol", False, False,
+                    False, False)
         if stars:
             found: dict[str, bool] = {}
             proven_reasons: list = []
@@ -9658,48 +9864,78 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
                     # missing source keeps the by-name fallback
                     # below (documented CommonJS interop).
                     if reason == "ambiguous_symbol":
-                        proven_reasons.append(reason)
+                        proven_reasons.append((reason, False))
                     continue
-                target, reason, proven, kind_applies, sub = \
-                    resolve_name(nxt, name, member)
+                target, reason, proven, kind_applies, sub, \
+                    no_promote = resolve_name(nxt, name, member)
                 tainted = tainted or sub
                 if not proven:
                     continue
                 if target is not None:
                     found[target] = kind_applies
                 elif reason is not None:
-                    proven_reasons.append(reason)
+                    proven_reasons.append((reason, no_promote))
+            reasons = [r for r, _np in proven_reasons]
             if len(found) > 1 or (
                     found and proven_reasons) or \
-                    "ambiguous_symbol" in proven_reasons or \
-                    len(set(proven_reasons)) > 1:
+                    "ambiguous_symbol" in reasons or \
+                    len(set(reasons)) > 1:
                 return (None, "ambiguous_symbol", True,
-                        False, tainted)
+                        False, tainted, False)
             if len(found) == 1:
                 target = next(iter(found))
                 return (target, None, True, found[target],
-                        tainted)
+                        tainted, False)
             if proven_reasons:
                 # A star source provably exports the name but
-                # it is unaddressable/external: that verdict,
-                # not a by-name edge to an unexported local.
-                return (None, proven_reasons[0], True,
-                        False, tainted)
+                # it is unaddressable/external/type-only:
+                # that verdict, not a by-name edge to an
+                # unexported local.
+                return (None, proven_reasons[0][0], True,
+                        False, tainted,
+                        all(np for _r, np in proven_reasons))
+        if type_stars:
+            # `export type * from ...`: a name a type-star
+            # source provably exports is type-only here and
+            # shadows the by-name fallback below.  A value
+            # star verdict above already returned, so a
+            # merged type+value name still resolves to the
+            # value.  A missing type-star source keeps the
+            # documented by-name fallback, like a missing
+            # value star.
+            tainted = False
+            for base, explicit in type_stars:
+                nxt, reason = pick_file(base, explicit)
+                if nxt is None:
+                    if reason == "ambiguous_symbol":
+                        return (None, "ambiguous_symbol",
+                                True, False, tainted, False)
+                    continue
+                _target, _reason, proven, _ka, sub, _np = \
+                    resolve_name(nxt, name, member)
+                tainted = tainted or sub
+                if proven and _reason == "ambiguous_symbol":
+                    return (None, "ambiguous_symbol", True,
+                            False, tainted, False)
+                if proven:
+                    return (None, "missing_symbol", True,
+                            False, tainted, True)
         if "." in name and not member:
             # Dotted re-export original (`export default
             # W.send` through an imported class): same
             # member-kind check as a local dotted export.
-            checked = dotted_member_target(target_file, name)
+            checked, reason = dotted_member_target(
+                target_file, name)
             if checked is None:
-                return (None, "missing_symbol", True,
-                        False, False)
+                return (None, reason, True, False, False,
+                        False)
             return (f"{target_file}::{checked}", None,
-                    False, False, False)
-        # Not exported (or no export table): resolve by name
-        # when the symbol exists — see _js_exports.  Existence
-        # validation at insert decides edge vs missing_symbol.
+                    False, False, False, False)
+        # Not exported: resolve by name when the symbol
+        # exists — see _js_exports.  Existence validation
+        # at insert decides edge vs missing_symbol.
         return (f"{target_file}::{name}{suffix}", None,
-                False, bool(member), False)
+                False, bool(member), False, False)
 
     out: list = []
     resolved = 0
@@ -9730,13 +9966,17 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
         target_file, reason = pick_file(base, explicit)
         target = None
         kind_applies = bool(member)
+        no_promote = False
         if target_file is not None:
             try:
-                target, reason, _proven, kind_applies, _t = \
-                    resolve_name(target_file, name, member)
+                target, reason, _proven, kind_applies, _t, \
+                    no_promote = resolve_name(
+                        target_file, name, member)
             except RecursionError:
-                # A re-export chain deeper than the interpreter
-                # stack: ambiguous, never a crashed index.
+                # Backstop only (the depth cap should fire
+                # first): a chain deeper than the interpreter
+                # stack is ambiguous, never a crashed index
+                # and never a swallowed by-name edge.
                 target, reason = None, "ambiguous_symbol"
         if target is None:
             # Raw form: the concrete candidate ID when the
@@ -9748,10 +9988,23 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
             raw_target = raw if reason in (
                 "external",) and raw else \
                 f"{base}::{qualified_guess}"
-            if reason == "missing_symbol" and raw and required:
-                # Wrong-kind/missing member verdicts keep the
-                # call-site spelling, like the member pass.
-                raw_target = raw
+            if no_promote or (
+                    reason == "missing_symbol" and required) or \
+                    (reason in ("missing_module",
+                                "missing_symbol", "external")
+                     and raw_target in symbols_set):
+                # Keep the call-site spelling, like the
+                # member pass: a type-only verdict must
+                # never promote when a same-named value
+                # symbol appears, a wrong-kind/missing
+                # member verdict names no symbol, and a
+                # missing verdict whose concrete candidate
+                # already exists has proven that symbol is
+                # NOT the target (e.g. a re-export from a
+                # missing module beside a same-named local)
+                # — a concrete raw would promote straight
+                # back into the fabricated edge.
+                raw_target = raw or qualified_guess
             out.append((frm, _unresolved_target(
                 raw_target, reason or "missing_symbol"),
                 kind) + rest)
@@ -9789,7 +10042,10 @@ def resolve_js_member_edges(edges: list, symbols_set: set,
     turn back into an edge), and every other candidate passes
     through for ordinary existence validation — an absent
     member/module keeps its missing_symbol/missing_module
-    classification there.  Returns (edges, demoted).
+    classification there.  An unreadable member-kind table
+    for a target symbol that exists is ambiguous_symbol,
+    never an unchecked pass-through edge.
+    Returns (edges, demoted).
     """
     cache: dict[str, Optional[dict]] = {}
 
@@ -9839,6 +10095,12 @@ def resolve_js_member_edges(edges: list, symbols_set: set,
         target_file, _, qualified = target.partition("::")
         if required in ("static", "instance"):
             kinds = member_kinds(target_file)
+            if kinds is None and target in symbols_set:
+                out.append((frm, _unresolved_target(
+                    raw, "ambiguous_symbol"), kind)
+                    + tuple(edge[3:]))
+                demoted += 1
+                continue
             if kinds is not None:
                 class_qualified, _, member = \
                     qualified.rpartition(".")

@@ -130,7 +130,24 @@ sources exporting one name to different symbols is
 `ambiguous_symbol`, and ambiguity inside a star chain
 propagates as `ambiguous_symbol` rather than being
 swallowed into a by-name guess; `export *` diamonds are
-memoized, so shared subtrees resolve once). A specifier
+memoized, so shared subtrees resolve once; a chain deeper
+than 100 export-table hops is `ambiguous_symbol`, never an
+edge to an intermediate file's same-named local, and a
+target whose export table cannot be read is likewise
+`ambiguous_symbol` — the by-name fallback below applies
+only when a table was read and does not export the name).
+Type-only imports and re-exports bind no runtime value:
+`import type {calc}`, `import {type calc}`, `import type
+calc`, `import type * as ns`, `export type {calc} from
+...`, `export {type calc} from ...`, a local `export type
+{calc}` / `export {type calc}`, `export type * from ...`,
+and a facade over a type-only import all make a call
+through the name `missing_symbol` (call-site spelling as
+the raw target, so it never promotes if a same-named value
+symbol appears), never an edge to the denoted symbol; the
+value half of a mixed `import {type X, calc}` /
+`export {type X, calc}` still resolves, as does a binding
+actually named `type`. A specifier
 escaping the project root (`../x.js` from a root file) is
 `missing_module`, never clamped to a same-named root file,
 and a parameter/block binding shadowing an imported name
