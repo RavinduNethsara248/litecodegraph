@@ -43,6 +43,35 @@ def _fail(message, hint=None):
     sys.exit(1)
 
 
+def _mermaid_label(text):
+    # Mermaid uses decimal entities such as #34; inside quoted labels.
+    return "".join(
+        " " if not ch.isprintable() else
+        ch if ch.isalnum() or ch in " ._:/-" else f"#{ord(ch)};"
+        for ch in text)
+
+
+def _render_mermaid(env):
+    lines = ["flowchart LR"]
+    if env["index"]["complete"] is not True:
+        lines.append("    %% Index may be incomplete")
+    if env["coverage"]["truncated"]:
+        lines.append("    %% Results truncated: "
+                     + ", ".join(env["coverage"]["reasons"]))
+    ids = sorted({s["id"] for s in env["roots"] + env["symbols"]})
+    nodes = {symbol: f"n{i}" for i, symbol in enumerate(ids)}
+    for symbol, node in nodes.items():
+        lines.append(f'    {node}["{_mermaid_label(symbol)}"]')
+    # The envelope can include edges to symbols on a different page.
+    # Mermaid would silently create extra nodes for those endpoints.
+    for edge in env["edges"]:
+        source, target = edge["from"], edge["to"]
+        if source in nodes and target in nodes:
+            kind = _mermaid_label(edge["kind"])
+            lines.append(f"    {nodes[source]} -->|{kind}| {nodes[target]}")
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="codegraph",
@@ -125,7 +154,10 @@ def main():
                    help="Max source lines per root window (default 40)")
     p.add_argument("--cursor", help="Continuation cursor from a previous explore page")
     p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
-    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    output.add_argument("--format", choices=["mermaid"],
+                        help="Draw resolved edges on this page only, omitting unresolved references")
 
     # stats
     p = sub.add_parser("stats", help="Index statistics")
@@ -298,7 +330,7 @@ def main():
                     cursor=args.cursor)
             else:
                 out = query_explore(
-                    conn, args.symbol, args.question, as_json,
+                    conn, args.symbol, args.question, as_json or args.format == "mermaid",
                     expected_root=expected_root,
                     direction=args.direction, depth=args.depth,
                     max_chars=args.max_chars,
@@ -306,6 +338,9 @@ def main():
                     max_roots=args.max_roots, source=args.source,
                     max_source_lines=args.max_source_lines,
                     cursor=args.cursor)
+                if args.format == "mermaid":
+                    env = json.loads(out)
+                    out = _render_mermaid(env) if env["ok"] else _render_error_text(env)
             print(out)
             # A structured error envelope (ambiguous, not
             # found, invalid argument, stale cursor, ...) is
