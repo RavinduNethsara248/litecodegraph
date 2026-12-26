@@ -7572,6 +7572,8 @@ def test_lone_surrogate_and_colliding_args_invalid_argument(
         assert env["error"]["code"] == "INVALID_ARGUMENT", env
 
 
+
+        
 def test_js_relative_require_bindings(tmp_path):
     fixture = os.path.join(os.path.dirname(FIXTURES), "demo_require")
     db = str(tmp_path / "require.db")
@@ -7685,3 +7687,16 @@ def test_js_require_does_not_guess_a_directory_entry_point(tmp_path):
     calls, _ = _edges_and_ids(conn)
     conn.close()
     assert calls == {("app.js::explicit", "feature/index.js::run")}
+
+    
+    @pytest.mark.parametrize("cmd,text", [
+    ("search", "Text to search for in symbol names"),
+    ("watch", "Suppress status messages"),
+    ("export", "Export format"),
+])
+def test_cli_help_documents_every_argument(cmd, text, monkeypatch, capsys):
+    from litecodegraph.cli import main as cli_main
+    monkeypatch.setattr("sys.argv", ["codegraph", cmd, "--help"])
+    with pytest.raises(SystemExit):
+        cli_main()
+    assert text in capsys.readouterr().out

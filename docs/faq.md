@@ -123,8 +123,8 @@ your own run on your own repo.
 
 ## Can I use it from an AI agent?
 
-Yes — that's the point. `python -m litecodegraph.mcp` serves five MCP
-tools over stdio; configs for Claude Code, Cursor, and VS Code are in
+Yes — that's the point. `python -m litecodegraph.mcp` serves seven MCP
+tools over stdio (listed in the table in [mcp.md](mcp.md)); configs for Claude Code, Cursor, and VS Code are in
 [mcp.md](mcp.md).
 
 ## Can I export the graph or compare two indexes?

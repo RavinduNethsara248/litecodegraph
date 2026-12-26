@@ -89,7 +89,7 @@ def main():
 
     # search
     p = sub.add_parser("search", help="FTS5 symbol search")
-    p.add_argument("query")
+    p.add_argument("query", help="Text to search for in symbol names")
     p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
     p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
@@ -149,11 +149,13 @@ def main():
     p.add_argument("--db", help="DB path (default: ~/.codegraph/<project>-<root-hash>.db)")
     p.add_argument("--interval", type=float, default=2.0, help="Poll interval seconds")
     p.add_argument("--once", action="store_true", help="Check one cycle then exit")
-    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--quiet", action="store_true",
+                   help="Suppress status messages (startup, reindex and stop notices)")
 
     # export
     p = sub.add_parser("export", help="Export graph to JSON or GraphML")
-    p.add_argument("--format", choices=["json", "graphml"], default="json")
+    p.add_argument("--format", choices=["json", "graphml"], default="json",
+                   help="Export format (default json)")
     p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
     p.add_argument("--out", help="Write to file instead of stdout")
 
