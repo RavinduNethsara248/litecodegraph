@@ -10427,6 +10427,68 @@ def resolve_js_member_edges(edges: list, symbols_set: set,
     return out, demoted
 
 
+def _js_syntax_specifiers(code: str, rel_path: str) -> list:
+    """Module specifiers in JS/TS source, from the syntax tree.
+
+    Import statements (including side-effect and type-only),
+    export-from re-exports (named, star, namespace, type-only),
+    `import x = require(...)`, literal `require(...)` calls, and
+    literal dynamic `import(...)` calls.  Reading the tree —
+    never a regex over the text — means a comment between
+    `from` and the specifier (`export {calc} from /*c*/
+    "./core.js"`), or any other legal trivia, cannot hide a
+    dependency, and a specifier-shaped string or comment cannot
+    invent one.  Specifiers are returned raw (quotes stripped,
+    matching how the resolver reads them); mapping them to
+    candidate files is _js_specifier_base/_js_candidate_files,
+    shared with resolution.
+    """
+    ext = Path(rel_path).suffix.lower()
+    if ext not in JS_EXTENSIONS:
+        ext = ".js"
+    src = code.encode("utf-8")
+    tree = _parse_js_ts(src, ext)
+    if tree is None:
+        return []
+    specifiers: list = []
+
+    def literal(node: Any) -> Optional[str]:
+        if node is None or node.type != "string":
+            return None
+        text = node_text(src, node)
+        if len(text) >= 2 and text[0] in ('"', "'") and \
+                text[-1] == text[0]:
+            return text[1:-1]
+        return None
+
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.type in ("import_statement", "export_statement",
+                         "import_require_clause"):
+            spec = literal(node.child_by_field_name("source"))
+            if spec is not None:
+                specifiers.append(spec)
+        elif node.type == "call_expression":
+            fn = node.child_by_field_name("function")
+            is_require = fn is not None and \
+                fn.type == "identifier" and \
+                node_text(src, fn) == "require"
+            is_dynamic_import = fn is not None and \
+                fn.type == "import"
+            if is_require or is_dynamic_import:
+                args = node.child_by_field_name("arguments")
+                if args is not None:
+                    named = [c for c in args.named_children
+                             if c.type != "comment"]
+                    if named:
+                        spec = literal(named[0])
+                        if spec is not None:
+                            specifiers.append(spec)
+        stack.extend(node.children)
+    return specifiers
+
+
 def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
     """Files whose change can change this file's stored edges.
 
@@ -10622,21 +10684,23 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
             if target_file != rel_posix:
                 deps.add(target_file)
         # Import/re-export specifiers with no call edge still make
-        # this file's resolution depend on the target file.
-        file_dir = posixpath.dirname(rel_posix)
-        for m in re.finditer(
-                r"""(?:from\s+|import\s*\(?\s*|require\s*\(\s*)"""
-                r"""['"](\.[^'"]+)['"]""", code):
-            spec = m.group(1)
-            joined = posixpath.normpath(
-                posixpath.join(file_dir, spec)) if file_dir else \
-                posixpath.normpath(spec)
-            if joined.startswith("../"):
-                continue
-            deps.add(joined)
-            for ext in (".js", ".ts", ".tsx"):
-                deps.add(joined + ext)
-                deps.add(joined + "/index" + ext)
+        # this file's resolution depend on the target file (a
+        # re-export facade has no edge of its own, but its
+        # importers resolve through it).  Specifiers come from
+        # the syntax tree, so comment-separated forms
+        # (`export {calc} from /*c*/ "./core.js"`) are found
+        # exactly like plain ones, and candidate files use the
+        # same specifier model as resolution (explicit vs
+        # extensionless, import map included).
+        for specifier in _js_syntax_specifiers(code, rel_path):
+            resolved = _js_specifier_base(specifier, rel_path)
+            if resolved is None:
+                continue  # bare/external specifier: no local file
+            base, explicit = resolved
+            for cand in _js_candidate_files(base, explicit):
+                if cand != rel_posix and \
+                        not cand.startswith("../"):
+                    deps.add(cand)
         return deps
     return deps
 
