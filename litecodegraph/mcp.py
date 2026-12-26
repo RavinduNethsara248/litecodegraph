@@ -129,8 +129,9 @@ TOOLS = [
         "with full IDs, file:line, signatures for roots/direct neighbours, "
         "root source windows, edges, unresolved references, and explicit "
         "truncation/stale/incomplete signalling, packed whole within "
-        "max_chars of serialized JSON. next_cursor continues symbol pages "
-        "on the same index generation.",
+        "max_chars of serialized JSON (symbols pack before candidates/"
+        "source; candidates and source windows are first page only). "
+        "next_cursor continues symbol pages on the same index generation.",
         {"symbol": {"type": "string", "description": "Bare name, qualified name, or full ID (exactly one of symbol/question)"},
          "question": {"type": "string", "description": "Natural-language question; keywords propose candidate roots"},
          "direction": {"type": "string", "enum": ["both", "callers", "callees"], "description": "Traversal direction (default both)"},
@@ -171,17 +172,17 @@ def _handle_tool(name: str, args: dict) -> str:
     # envelope; isError mirrors ok=false.  Unknown arguments are
     # rejected by the context functions, never ignored.
     if name in ("codegraph_show", "codegraph_explore"):
-        if db_path is not None and not isinstance(db_path, str):
-            env = _error_envelope(
-                None, 12000, "INVALID_ARGUMENT",
-                "db must be a string path.")
-            return _dumps(env), True
         kwargs = {k: v for k, v in args.items() if k != "db"}
         max_chars = kwargs.get("max_chars", 12000)
         if isinstance(max_chars, bool) \
                 or not isinstance(max_chars, int) \
                 or not 2048 <= max_chars <= 100000:
             max_chars = 12000
+        if db_path is not None and not isinstance(db_path, str):
+            env = _error_envelope(
+                None, max_chars, "INVALID_ARGUMENT",
+                "db must be a string path.")
+            return _dumps(env), True
         try:
             resolved, expected_root = _find_db_bound(db_path)
             conn = connect_readonly(resolved)

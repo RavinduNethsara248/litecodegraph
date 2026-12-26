@@ -16,17 +16,27 @@ All notable changes to litecodegraph. Format follows
   `explore` accepts a symbol or a question — keywords are
   matched deterministically against names/qualified
   names/paths (no embeddings/LLM), ranked candidates above a
-  score floor become multi-root traversal roots, and
+  score floor become multi-root traversal roots (the single
+  best candidate always roots, however weak — the floor's one
+  exception; candidate scan capped at 500 rows, at most 10
+  candidates returned, first page only, packed after symbols
+  so they cannot starve them), and
   candidates stay labelled proposals; an ambiguous symbol
   lookup still returns candidates, never a ranked pick.
   `max_chars` (default 12000, 2048–100000) bounds the exact
-  escaped serialized JSON; items pack whole (IDs never
-  truncated), `coverage` flags truncation with reasons and
-  returned/total counts, and `next_cursor` paginates the
+  escaped serialized JSON, error envelopes included (echoed
+  symbols/questions/DB paths and validation messages are
+  capped; `index.failed` is a bounded sample with
+  `failed_count`/`failed_truncated`); items pack whole (IDs
+  never truncated), `coverage` flags truncation with reasons
+  and returned/total counts, and `next_cursor` paginates the
   deterministic order pinned to the index generation (a new
   content hash of the stored graph, also in `stats`/index
   results; a no-op reindex keeps it, a changed graph makes
-  old cursors `STALE_CURSOR`). Stale/missing/unverified
+  old cursors `STALE_CURSOR`; cursors are unsigned but the
+  offset is validated against the result length). Traversal
+  caps: 2000 symbols, 4000 traversed edges, 20000 edge rows
+  examined. Stale/missing/unverified
   source and signatures are withheld and labelled;
   completeness rides in the envelope. Errors are structured
   (`ok: false`, `error.code`); unknown MCP arguments are
@@ -37,10 +47,18 @@ All notable changes to litecodegraph. Format follows
   entries; `symbol`/`stale`/`source_status`/
   `index_complete`/`index_failed` are kept), it is compact
   rather than pretty-printed, and CLI `show`/`explore` exit
-  nonzero on a structured error. Descoped, documented:
+  nonzero on a structured error. **Breaking (text):** CLI
+  `show` text is now a rendering of the envelope — full-ID
+  header, signature line, relations as full IDs with
+  `(returned of total)` counts (was shortened names capped
+  at 10), an unresolved section, numbered budget-capped
+  source (was the whole unnumbered body), a truncation note,
+  and `Error [CODE]: ...` errors; scripts parsing text
+  `show` should move to `--json`. Descoped, documented:
   edges/unresolved/candidates have no cursor of their own
   (raise `max_chars`), signatures only for roots/direct
-  neighbours, source windows on the first page only.
+  neighbours, source windows and candidates on the first
+  page only.
 - **Resolver quality: JS default/extensionless/re-export,
   Go sibling-package, Python module-level re-exports**
   (external audit G02/G04/G05/G10; G03/G09 already held and

@@ -90,7 +90,9 @@ nonzero, and the incompleteness is stored in the DB so later
 queries surface it instead of silently answering from a partial
 graph: `stats` JSON carries `complete: false`/`failed`, and
 `show`/`explore` JSON carries it in the envelope's `index` block
-(and `show` keeps the `index_complete` alias), `callers`/`blast`
+(`failed` there is a bounded sample with `failed_count`/
+`failed_truncated`; `show` keeps the `index_complete` alias),
+`callers`/`blast`
 JSON carries `index_complete: false`/
 `index_failed` (`null` means a DB that predates completeness
 tracking). The text renderings — CLI text and the MCP

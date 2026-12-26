@@ -7073,3 +7073,314 @@ def test_cli_show_explore_json_and_exit_codes(
     assert excinfo.value.code == 1
     env = json.loads(capsys.readouterr().out)
     assert env["error"]["code"] == "SYMBOL_NOT_FOUND", env
+
+
+def _assert_envelope_budget(env, limit):
+    out = json.dumps(env, ensure_ascii=True,
+                     separators=(",", ":"))
+    assert env["budget"]["limit"] == limit, env["budget"]
+    assert env["budget"]["used"] == len(out), env["budget"]
+    assert len(out) <= limit, (len(out), limit, out[:200])
+    return out
+
+
+def test_error_envelope_budget_long_unicode_huge_values(tmp_path):
+    """used<=limit always, even at the 2048 minimum, when
+    error paths echo long unicode symbols or huge caller
+    values (the PR #25 review blocker)."""
+    from litecodegraph.core import context_show, context_explore
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+    long_unicode = "é" * 1500
+    cases = [
+        context_show(conn, long_unicode, max_chars=2048),
+        context_explore(conn, long_unicode, max_chars=2048),
+        context_show(conn, "hub", max_chars=2048,
+                     limit=10 ** 5000),
+        context_show(conn, "hub", max_chars=2048,
+                     include_source=["x" * 10000]),
+        context_show(conn, "hub", max_chars=2048,
+                     **{"k" * 5000: 1}),
+        context_show(conn, "hub", max_chars=2048,
+                     cursor="A" * 100000),
+        context_explore(conn, "hub", max_chars=2048,
+                        direction="x" * 50000),
+        context_explore(conn, question="é" * 3000,
+                        max_chars=2048),
+        context_explore(conn, symbol=["é" * 10000],
+                        max_chars=2048),
+    ]
+    for env in cases:
+        assert env["ok"] is False, env
+        _assert_envelope_budget(env, 2048)
+    # An invalid max_chars falls back to the default budget,
+    # which the envelope then also respects.
+    env = context_show(conn, "hub", max_chars="x" * 50000)
+    assert env["error"]["code"] == "INVALID_ARGUMENT", env
+    _assert_envelope_budget(env, 12000)
+    conn.close()
+    # Ambiguous long-unicode candidates pack whole or are
+    # flagged truncated; the envelope still fits.
+    name = "é" * 200
+    proj2, conn2 = _index_tmp({"mod.py":
+        f"class A:\n    def {name}(self):\n        return 1\n\n"
+        f"class B:\n    def {name}(self):\n        return 2\n"})
+    env = context_show(conn2, name, max_chars=2048)
+    assert env["error"]["code"] == "AMBIGUOUS_SYMBOL", env
+    assert env["error"]["candidate_count"] == 2, env
+    if len(env["error"]["candidates"]) < 2:
+        assert env["coverage"]["truncated"] is True, env
+    _assert_envelope_budget(env, 2048)
+    conn2.close(); shutil.rmtree(proj2)
+
+
+def test_mcp_error_budget_huge_values_long_db_path(tmp_path):
+    import litecodegraph.mcp as mcp
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+    conn.close()
+
+    def call(name, args):
+        resp = mcp._handle_message({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": args}})
+        result = resp["result"]
+        return json.loads(result["content"][0]["text"]), \
+            result["isError"]
+
+    # Long DB path echoed in INDEX_NOT_FOUND.
+    env, is_error = call("codegraph_show", {
+        "symbol": "hub", "max_chars": 2048,
+        "db": "/" + "a" * 4000 + ".db"})
+    assert is_error and env["error"]["code"] == \
+        "INDEX_NOT_FOUND", env
+    _assert_envelope_budget(env, 2048)
+    for args in (
+            {"symbol": "é" * 1500, "db": db, "max_chars": 2048},
+            {"symbol": "hub", "db": db, "max_chars": 2048,
+             "limit": 10 ** 5000},
+            {"symbol": "hub", "db": db, "max_chars": 2048,
+             "z" * 5000: 1},
+            {"symbol": "hub", "db": ["x" * 10000],
+             "max_chars": 2048},
+            {"question": "é" * 3000, "db": db,
+             "max_chars": 2048}):
+        tool = "codegraph_explore" if "question" in args \
+            else "codegraph_show"
+        env, is_error = call(tool, args)
+        assert is_error and env["ok"] is False, env
+        _assert_envelope_budget(env, 2048)
+
+
+def test_envelope_budget_many_failed_paths(tmp_path):
+    from litecodegraph.core import context_show, context_explore
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+    conn.close()
+    failed = [f"dir/{'é' * 100}_{i}.py" for i in range(200)]
+    write_conn = connect(db)
+    write_conn.execute(
+        "UPDATE meta SET value = '0' WHERE key = 'index_complete'")
+    write_conn.execute(
+        "UPDATE meta SET value = ? WHERE key = 'index_failed'",
+        (json.dumps(failed),))
+    # Crafted generation/indexed_at must not blow the budget.
+    write_conn.execute(
+        "UPDATE meta SET value = ? "
+        "WHERE key = 'index_generation'", ("x" * 10000,))
+    write_conn.execute(
+        "INSERT OR REPLACE INTO meta VALUES ('indexed_at', ?)",
+        ("y" * 10000,))
+    write_conn.commit(); write_conn.close()
+    conn = connect_readonly(db)
+    env = context_show(conn, "hub", max_chars=2048)
+    assert env["ok"], env
+    _assert_envelope_budget(env, 2048)
+    assert env["index"]["failed_count"] == 200, env["index"]
+    assert env["index"]["failed_truncated"] is True
+    assert len(env["index"]["failed"]) <= 5
+    assert env["index_failed_count"] == 200
+    assert env["index_failed_truncated"] is True
+    assert env["index"]["generation"] is None
+    assert env["index"]["indexed_at"] is None
+    env = context_explore(conn, "nope_missing", max_chars=2048)
+    assert env["ok"] is False, env
+    _assert_envelope_budget(env, 2048)
+    assert env["index"]["failed_count"] == 200
+    conn.close()
+
+
+def test_explore_candidates_and_source_do_not_starve_symbols(
+        tmp_path):
+    """Symbols pack first; candidates (first page only) and
+    root source fill leftover space (PR #25 blocker)."""
+    proj = tmp_path / "proj"; proj.mkdir()
+    for i in range(12):
+        body = "\n".join(
+            f'    x{j} = "{"a" * 120}"' for j in range(20))
+        (proj / f"invoice_total_processing_module_{i:02d}.py"
+         ).write_text(
+            f"def invoice_total_helper_{i:02d}(items):\n"
+            "    return sum(items)\n\n"
+            f"def invoice_total_calculator_{i:02d}(items):\n"
+            f"{body}\n"
+            f"    return invoice_total_helper_{i:02d}(items)\n")
+    db = str(tmp_path / "index.db")
+    index_project(str(proj), db, force=True)
+    conn = connect_readonly(db)
+    # At 3000 the roots plus a symbol fit, but the old
+    # candidates/source-first order spent the budget before
+    # any symbol packed.
+    env = json.loads(query_explore(
+        conn, question="how is the invoice total calculated",
+        as_json=True, max_chars=3000))
+    assert env["ok"], env
+    _assert_envelope_budget(env, 3000)
+    assert env["coverage"]["symbols_returned"] >= 1, env
+    assert env["coverage"]["candidates_total"] == 24, env
+    assert env["coverage"]["candidates_returned"] <= 10
+    assert "candidate_cap" in env["coverage"]["reasons"], env
+    conn.close()
+    # Candidates ride the first page only; later pages keep
+    # making symbol progress with no duplicates.
+    hub_dir = tmp_path / "hubcase"; hub_dir.mkdir()
+    proj2, db2, conn2 = _hub_project(hub_dir, n_callers=10)
+    seen, cursor, page = [], None, 0
+    while True:
+        env = json.loads(query_explore(
+            conn2, question="who calls hub",
+            as_json=True, max_chars=4000, max_symbols=3,
+            cursor=cursor))
+        assert env["ok"], env
+        _assert_envelope_budget(env, 4000)
+        if page == 0:
+            assert env["candidates"], env
+        else:
+            assert env["candidates"] == [], env
+            assert env["coverage"]["candidates_returned"] == 0
+        seen += [s["id"] for s in env["symbols"]]
+        page += 1
+        cursor = env["next_cursor"]
+        if cursor is None:
+            break
+        assert page < 30
+    assert len(seen) == len(set(seen)) == 11, seen
+    conn2.close()
+
+
+def test_explore_score_floor_single_best_exception(tmp_path):
+    """The score floor has one exception: the single best
+    candidate roots however weak its score."""
+    proj = tmp_path / "proj"; proj.mkdir()
+    (proj / "billing.py").write_text(
+        "def render(value):\n    return str(value)\n")
+    db = str(tmp_path / "index.db")
+    index_project(str(proj), db, force=True)
+    conn = connect_readonly(db)
+    env = json.loads(query_explore(
+        conn, question="billing", as_json=True))
+    assert env["ok"], env
+    assert [r["id"] for r in env["roots"]] == \
+        ["billing.py::render"], env
+    assert env["candidates"][0]["score"] < 10, env
+    assert env["candidates"][0]["is_root"] is True, env
+    conn.close()
+
+
+def test_explore_edge_collection_capped(tmp_path):
+    """Dense graph: traversed-edge collection is capped and
+    flagged, while symbol discovery still completes."""
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+    conn.close()
+    write_conn = connect(db)
+    nodes = [f"mod.py::node_{i:03d}" for i in range(100)]
+    write_conn.executemany(
+        "INSERT INTO symbols VALUES (?, ?, 'function', "
+        "'mod.py', 1, 2)",
+        [(n, n.split("::")[1]) for n in nodes])
+    edges = [("mod.py::hub", n, "calls", "mod.py")
+             for n in nodes]
+    edges += [(a, b, "calls", "mod.py") for a in nodes
+              for b in nodes if a != b]
+    write_conn.executemany(
+        "INSERT INTO edges VALUES (?, ?, ?, ?)", edges)
+    write_conn.commit(); write_conn.close()
+    conn = connect_readonly(db)
+    env = json.loads(query_explore(
+        conn, "hub", as_json=True, direction="callees",
+        depth=2, max_chars=12000, max_symbols=50))
+    assert env["ok"], env
+    _assert_envelope_budget(env, 12000)
+    assert "edge_cap" in env["coverage"]["reasons"], env
+    assert env["coverage"]["edges_total"] is None, env
+    assert env["coverage"]["symbols_total"] == 100, env
+    assert env["coverage"]["symbols_returned"] == 50, env
+    conn.close()
+
+
+def test_explore_candidate_scan_capped(tmp_path):
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+    conn.close()
+    write_conn = connect(db)
+    write_conn.executemany(
+        "INSERT INTO symbols VALUES (?, ?, 'function', "
+        "'mod.py', 1, 2)",
+        [(f"mod.py::invoice_{i:04d}", f"invoice_{i:04d}")
+         for i in range(600)])
+    write_conn.commit(); write_conn.close()
+    conn = connect_readonly(db)
+    env = json.loads(query_explore(
+        conn, question="invoice", as_json=True))
+    assert env["ok"], env
+    assert env["coverage"]["candidates_total"] is None, env
+    assert "candidate_cap" in env["coverage"]["reasons"], env
+    assert env["coverage"]["candidates_returned"] <= 10, env
+    conn.close()
+
+
+def test_signature_source_reads_cached_per_file(tmp_path,
+                                                monkeypatch):
+    """A page of same-file symbols reads/verifies that file
+    once per query, not once per symbol."""
+    import builtins
+    from litecodegraph.core import context_show, context_explore
+    proj, db, conn = _hub_project(tmp_path, n_callers=30)
+    real_open = builtins.open
+    opened = []
+
+    def counting_open(file, *args, **kwargs):
+        if str(file).endswith("mod.py"):
+            opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    env = context_show(conn, "hub", limit=40)
+    assert env["ok"] and env["callers"], env
+    assert len(opened) == 1, opened
+    opened.clear()
+    env = context_explore(conn, "hub", direction="callers",
+                          depth=1)
+    assert env["ok"] and env["symbols"], env
+    assert len(opened) == 1, opened
+    conn.close()
+
+
+def test_cursor_offset_validated_against_result(tmp_path):
+    """Cursors are unsigned, so the offset is validated: a
+    forged offset beyond the result (or of the wrong type)
+    is INVALID_CURSOR, never a silently empty page."""
+    import base64
+    proj, db, conn = _hub_project(tmp_path, n_callers=3)
+    env = json.loads(query_show(conn, "hub", as_json=True,
+                                limit=1))
+    cursor = env["next_cursor"]
+    assert cursor
+    data = json.loads(base64.urlsafe_b64decode(
+        cursor + "=" * (-len(cursor) % 4)))
+    for bad_offset in (99999, -1, True, 1.5, "3", 10 ** 30):
+        forged = base64.urlsafe_b64encode(json.dumps(
+            {**data, "off": bad_offset}).encode()).decode()
+        env = json.loads(query_show(
+            conn, "hub", as_json=True, limit=1, cursor=forged,
+            max_chars=2048))
+        assert env["ok"] is False, env
+        assert env["error"]["code"] == "INVALID_CURSOR", env
+        _assert_envelope_budget(env, 2048)
+    conn.close()

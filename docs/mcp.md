@@ -56,24 +56,38 @@ JSON envelope (`schema_version: 1`) as the tool text, with
 - `index`: `generation` (content hash of the stored graph;
   `null` for a DB that predates it), `complete`/`failed`
   (persisted completeness; `complete: null` = unknown), and
-  `indexed_at`.
+  `indexed_at`. `failed` is a bounded sample (at most 3
+  echo-capped paths) with `failed_count` and
+  `failed_truncated`, so many/long failed paths cannot break
+  the budget; `show` mirrors it in the legacy
+  `index_failed`/`index_failed_count`/
+  `index_failed_truncated` aliases.
 - `budget`: `{"unit": "characters", "limit": max_chars,
   "used": N}` where `used` is the exact length of the escaped,
   compact serialized envelope and never exceeds `limit`
-  (default 12000, range 2048–100000). Items are packed whole
+  (default 12000, range 2048–100000) — including error
+  envelopes, whose echoed symbol/question/DB-path text and
+  validation messages are capped. Items are packed whole
   or omitted; IDs are never truncated.
 - `coverage`: returned/total counts per section, `truncated`,
   and `reasons` (`max_chars`, `limit`, `max_symbols`,
-  `max_source_lines`, `traversal_cap`). Unknown totals are
+  `max_source_lines`, `traversal_cap`, `edge_cap`,
+  `candidate_cap`, `unresolved_cap`). Unknown totals are
   `null`, never fabricated.
 - `next_cursor`: opaque continuation for the relation list
   (show) or symbol list (explore), pinned to the index
   generation and a fingerprint of the query parameters.
   Replaying it after the graph changes returns
   `STALE_CURSOR`; a cursor from another query returns
-  `INVALID_CURSOR`. Page-size arguments (`max_chars`,
-  `limit`, `max_symbols`) may change between pages. Source
-  windows are included on the first page only.
+  `INVALID_CURSOR`. Cursors are unsigned — they carry no
+  authority (the caller chooses the DB, and tool, parameter
+  fingerprint and generation must all match) — but the
+  offset is validated against the recomputed result length,
+  so a forged, negative, non-integer or beyond-the-end
+  offset is `INVALID_CURSOR`, never a silently empty page.
+  Page-size arguments (`max_chars`, `limit`, `max_symbols`)
+  may change between pages. Source windows and question
+  candidates are included on the first page only.
 - Show adds `root` (full ID, kind, `file:line`, signature,
   `source_status`, numbered `source` window or `null` when
   withheld) plus `callers`/`callees`/`extends`/`unresolved`
@@ -95,11 +109,26 @@ source under the same trust boundary as CLI `show`; stale,
 missing or unverifiable source is withheld and labelled, not
 presented as current. Question keywords are matched
 deterministically against symbol names, qualified names and
-file paths (no embeddings or LLM); roots must clear a score
-floor, and weaker matches remain candidates for the caller to
-judge. Edges, unresolved references and candidates that do
-not fit the budget are flagged truncated but have no cursor
-of their own — raise `max_chars` for them.
+file paths (no embeddings or LLM). Candidate caps: the scan
+examines at most 500 matching rows (deterministic ID order;
+hitting the cap sets `candidate_cap` and
+`candidates_total: null`), at most 10 candidates are
+returned (more matches also set `candidate_cap`), and
+candidates pack after symbols/edges on the first page only,
+so they can never starve the symbol result. Roots must
+clear a score floor (a name-token match, or a third of the
+top score) and weaker matches remain candidates for the
+caller to judge — with one exception: the single best
+candidate always roots, however weak its score, so a
+question with any match explores something. Traversal is
+capped at 2000 symbols, 4000 traversed edges collected
+(`edge_cap`, `edges_total: null`) and 20000 edge rows
+examined (`traversal_cap`, both totals `null`); unresolved
+references from the roots are capped at 1000
+(`unresolved_cap`, `unresolved_total: null`). Edges,
+unresolved references and candidates that do not fit the
+budget are flagged truncated but have no cursor of their
+own — raise `max_chars` for them.
 
 ## Client configs
 
