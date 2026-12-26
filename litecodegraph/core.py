@@ -763,6 +763,248 @@ def _resolve_relative_module(rel_path: str, level: int, mod_name: Optional[str])
     if mod_name:
         return posixpath.join(*base, *mod_name.split(".")) + ".py"
     return posixpath.join(*base, "__init__.py") if base else "__init__.py"
+
+
+def _module_binding_state(tree: Any, rel_path: str) -> dict:
+    """Possible final module-level bindings per name.
+
+    Returns {name: {value, ...}} where a value is
+    (source_file, original_name) for `from mod import name`,
+    (source_file, None) for a bound module/submodule, None for
+    a local binding (def/class/assignment/...), and False for
+    "possibly not bound at all" (a conditional import with no
+    earlier binding).  An unconditional binding resets the set
+    to itself (last binding wins); a conditional binding
+    (inside if/try/for/while/with/match, a short-circuit
+    branch, ...) only adds a possibility, so try/except or
+    if/else imports of differing targets — and a lone
+    `if False:` import — stay multi-valued and therefore
+    ambiguous, never last-branch-wins.  Function/class/lambda
+    bodies do not bind module names; their headers
+    (decorators/defaults/bases) evaluate at module level.
+    """
+    state: dict[str, set] = {}
+
+    def bind(name: str, value: Any, conditional: bool) -> None:
+        if not conditional:
+            state[name] = {value}
+        elif name in state:
+            state[name].add(value)
+        else:
+            # A conditional local binding still names this
+            # file's symbol (or nothing); a conditional import
+            # may also leave the name unbound.
+            state[name] = {value} if value is None \
+                else {False, value}
+
+    def targets(node: Any) -> list:
+        if isinstance(node, ast.Name):
+            return [node.id]
+        if isinstance(node, (ast.Tuple, ast.List)):
+            return [nm for elt in node.elts
+                    for nm in targets(elt)]
+        if isinstance(node, ast.Starred):
+            return targets(node.value)
+        return []
+
+    def visit(node: Any, conditional: bool) -> None:
+        if isinstance(node, ast.Module):
+            for stmt in node.body:
+                visit(stmt, conditional)
+        elif isinstance(node, (ast.FunctionDef,
+                               ast.AsyncFunctionDef,
+                               ast.ClassDef)):
+            for part in node.decorator_list:
+                visit(part, conditional)
+            if isinstance(node, ast.ClassDef):
+                for part in node.bases:
+                    visit(part, conditional)
+                for kw in node.keywords:
+                    visit(kw.value, conditional)
+            else:
+                for part in node.args.defaults:
+                    visit(part, conditional)
+                for part in node.args.kw_defaults:
+                    if part is not None:
+                        visit(part, conditional)
+                # Annotations evaluate at module level too.
+                for arg in (node.args.posonlyargs
+                            + node.args.args
+                            + node.args.kwonlyargs
+                            + [node.args.vararg, node.args.kwarg]):
+                    if arg is not None and \
+                            arg.annotation is not None:
+                        visit(arg.annotation, conditional)
+                if node.returns is not None:
+                    visit(node.returns, conditional)
+            bind(node.name, None, conditional)
+        elif isinstance(node, ast.Lambda):
+            for part in node.args.defaults:
+                visit(part, conditional)
+            for part in node.args.kw_defaults:
+                if part is not None:
+                    visit(part, conditional)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                target = _resolve_relative_module(
+                    rel_path, node.level, node.module)
+            elif node.module:
+                target = dotted_to_file(node.module)
+            else:
+                return
+            for alias in node.names:
+                if alias.name != "*":
+                    bind(alias.asname or alias.name,
+                         (target, alias.name), conditional)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    bind(alias.asname,
+                         (dotted_to_file(alias.name), None),
+                         conditional)
+                else:
+                    first = alias.name.split(".")[0]
+                    bind(first, (dotted_to_file(first), None),
+                         conditional)
+        elif isinstance(node, (ast.Assign, ast.AugAssign,
+                               ast.AnnAssign)):
+            if isinstance(node, ast.AnnAssign) and \
+                    node.value is None:
+                return  # annotation alone does not bind
+            if node.value is not None:
+                visit(node.value, conditional)
+            if isinstance(node, ast.AnnAssign):
+                visit(node.annotation, conditional)
+            tgts = node.targets if isinstance(
+                node, ast.Assign) else [node.target]
+            for tgt in tgts:
+                visit(tgt, conditional)
+            for tgt in tgts:
+                for nm in targets(tgt):
+                    bind(nm, None, conditional)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            visit(node.iter, conditional)
+            for nm in targets(node.target):
+                bind(nm, None, True)
+            for stmt in node.body + node.orelse:
+                visit(stmt, True)
+        elif isinstance(node, ast.While):
+            visit(node.test, conditional)
+            for stmt in node.body + node.orelse:
+                visit(stmt, True)
+        elif isinstance(node, ast.If):
+            visit(node.test, conditional)
+            for stmt in node.body + node.orelse:
+                visit(stmt, True)
+        elif isinstance(node, (ast.Try, ast.TryStar)) \
+                if hasattr(ast, "TryStar") else \
+                isinstance(node, ast.Try):
+            for stmt in node.body + node.orelse + node.finalbody:
+                visit(stmt, True)
+            for handler in node.handlers:
+                visit(handler, True)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.type is not None:
+                visit(node.type, True)
+            if node.name:
+                bind(node.name, None, True)
+            for stmt in node.body:
+                visit(stmt, True)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                visit(item.context_expr, conditional)
+                if item.optional_vars is not None:
+                    for nm in targets(item.optional_vars):
+                        bind(nm, None, True)
+            for stmt in node.body:
+                visit(stmt, True)
+        elif isinstance(node, ast.Match):
+            visit(node.subject, conditional)
+            for case in node.cases:
+                visit(case, True)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            if node.name:
+                bind(node.name, None, True)
+            for child in ast.iter_child_nodes(node):
+                visit(child, True)
+        elif isinstance(node, ast.MatchMapping):
+            if node.rest:
+                bind(node.rest, None, True)
+            for child in ast.iter_child_nodes(node):
+                visit(child, True)
+        elif isinstance(node, ast.NamedExpr):
+            visit(node.value, conditional)
+            bind(node.target.id, None, conditional)
+        elif isinstance(node, ast.Delete):
+            for tgt in node.targets:
+                for nm in targets(tgt):
+                    bind(nm, None, conditional)
+        elif isinstance(node, ast.IfExp):
+            visit(node.test, conditional)
+            visit(node.body, True)
+            visit(node.orelse, True)
+        elif isinstance(node, ast.BoolOp):
+            visit(node.values[0], conditional)
+            for part in node.values[1:]:
+                visit(part, True)
+        elif isinstance(node, (ast.ListComp, ast.SetComp,
+                               ast.DictComp, ast.GeneratorExp)):
+            # Only the outermost iterable evaluates
+            # unconditionally; the rest may run zero times.
+            visit(node.generators[0].iter, conditional)
+            for gen in node.generators:
+                for part in gen.ifs:
+                    visit(part, True)
+            for gen in node.generators[1:]:
+                visit(gen.iter, True)
+            if isinstance(node, ast.DictComp):
+                visit(node.key, True)
+                visit(node.value, True)
+            else:
+                visit(node.elt, True)
+        elif type(node).__name__ == "TypeAlias":
+            visit(node.value, conditional)
+            bind(node.name.id, None, conditional)
+        else:
+            for child in ast.iter_child_nodes(node):
+                visit(child, conditional)
+
+    visit(tree, False)
+    return state
+
+
+def _reexports_from_state(state: dict,
+                          wildcard: bool = False) -> dict:
+    """Re-export table from a _module_binding_state().
+
+    A name with several possible final bindings maps to the
+    (None, None) ambiguous sentinel: resolution records it
+    ambiguous_symbol rather than redirecting to any branch.
+    A sole local/module binding maps to no entry (for
+    wildcard exports a bound submodule keeps its
+    (file, None) entry so `sub.func()` can follow it).
+    """
+    out: dict[str, tuple] = {}
+    for name, values in state.items():
+        if len(values) > 1:
+            out[name] = (None, None)
+        else:
+            value = next(iter(values))
+            if isinstance(value, tuple) and (
+                    wildcard or value[1] is not None):
+                out[name] = value
+    return out
+
+
+def _python_reexports(code: str, rel_path: str) -> dict:
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return {}
+    return _reexports_from_state(
+        _module_binding_state(tree, rel_path))
+
+
 def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     parser = get_parser(".py")
     if not parser:
@@ -917,11 +1159,11 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 # Only a module-level import is a re-export: an
                 # import inside a function/class/lambda binds a
                 # local name, not a module attribute another
-                # file can import (G10).  Conditional module-
-                # level imports (if/try) still count.
+                # file can import (G10).  The re-export table
+                # itself is derived from the module binding
+                # state at the end of extraction (conditional
+                # imports are ambiguous, never last-branch).
                 module_level = not container and not in_lambda
-                reexports = _REEXPORTS.setdefault(rel_path, {}) \
-                    if module_level else {}
                 wildcard_imports_list = \
                     _WILDCARD_IMPORTS.setdefault(rel_path, []) \
                     if module_level else []
@@ -937,7 +1179,6 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         nm = node_text(src, child)
                         local_names.add(nm)
                         imported_symbols[nm] = (target_file, nm)
-                        reexports[nm] = (target_file, nm)
                         if not container and not in_lambda:
                             binding_events.append(
                                 (node.end_byte, "symbol", nm,
@@ -951,7 +1192,6 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             alias = node_text(src, alias_n)
                             local_names.add(alias)
                             imported_symbols[alias] = (target_file, orig)
-                            reexports[alias] = (target_file, orig)
                             if not container and not in_lambda:
                                 binding_events.append(
                                     (node.end_byte, "symbol", alias,
@@ -2246,6 +2486,7 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 edges.append((f"{rel_path}::{child_name}", parent_id,
                               "extends"))
 
+    _REEXPORTS[rel_path] = _python_reexports(code, rel_path)
     symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
 
@@ -2257,11 +2498,15 @@ def _js_specifier_base(import_src: str,
                        rel_path: str) -> Optional[tuple]:
     """(base, explicit_extension) for a JS/TS module specifier.
 
-    Relative specifiers resolve against the importing file;
-    bare specifiers are external (None) unless the import map
-    remaps their prefix.  An explicit .js/.ts/.tsx specifier
-    names exactly one file; anything else is an extensionless
-    base whose eligible candidates are enumerated by
+    Relative specifiers (./ ../ . ..) resolve against the
+    importing file; bare specifiers are external (None)
+    unless the import map remaps their prefix.  A specifier
+    escaping the project root keeps its leading ../ segments
+    in the base, so no indexed candidate matches and it is
+    missing_module — never clamped to a same-named root file.
+    An explicit .js/.ts/.tsx specifier names exactly one
+    file; anything else is an extensionless base whose
+    eligible candidates are enumerated by
     _js_candidate_files() against the indexed file set.  One
     shared model for imports, re-exports, and dependency
     tracking — never a guess from the importer's extension.
@@ -2270,17 +2515,21 @@ def _js_specifier_base(import_src: str,
     file_dir = rel_posix.rsplit("/", 1)[0] \
         if "/" in rel_posix else ""
     target: Optional[str] = None
-    if import_src.startswith("."):
+    if import_src in (".", "..") or import_src.startswith(
+            ("./", "../")):
         parts = ((file_dir + "/" + import_src)
                  if file_dir else import_src).split("/")
         resolved: list = []
+        escaped = 0
         for p in parts:
             if p == "..":
                 if resolved:
                     resolved.pop()
+                else:
+                    escaped += 1
             elif p not in (".", ""):
                 resolved.append(p)
-        target = "/".join(resolved)
+        target = "../" * escaped + "/".join(resolved)
     else:
         for prefix, mapped in sorted(
                 _IMPORT_MAP.items(), key=lambda kv: -len(kv[0])):
@@ -4832,6 +5081,16 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     else:
                         callee_id = _unresolved_target(
                             callee, "missing_symbol")
+                elif callee in local_bound and (
+                        callee in imported_names
+                        or callee in external_names
+                        or callee in namespace_imports):
+                    # A parameter/block/var binding shadows the
+                    # import: the call does not denote the
+                    # imported symbol (pre-existing gap — member
+                    # calls already checked local_bound).
+                    callee_id = _unresolved_target(
+                        callee, "unknown_receiver")
                 elif callee in local_names:
                     callee_id = resolve_bare(callee, container[:-1])
             elif func_node and func_node.type in ("member_expression", "member_expression_chain"):
@@ -4954,11 +5213,17 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         callee_id = f"{rel_path}::" + member_target(
                             ctor_name, callee,
                             effective_pos(node.start_byte))
-                    elif ctor_name in imported_names:
+                    elif ctor_head in imported_names:
+                        # Imported class, or a class reached
+                        # through an imported namespace
+                        # re-export (`new ns.W()`): the rest of
+                        # the chain is the member path.
                         base, original, explicit = \
-                            imported_names[ctor_name]
+                            imported_names[ctor_head]
+                        rest = ctor_name.split(".")[1:]
                         callee_id = import_candidate(
-                            base, explicit, original, callee,
+                            base, explicit, original,
+                            ".".join(rest + [callee]),
                             "instance", f"{obj}.{callee}")
                     elif ctor_head in external_names:
                         callee_id = _unresolved_target(
@@ -5036,11 +5301,13 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         callee_id = f"{rel_path}::" + member_target(
                             ctor_name, callee,
                             effective_pos(node.start_byte))
-                    elif ctor_name in imported_names:
+                    elif ctor_head in imported_names:
                         base, original, explicit = \
-                            imported_names[ctor_name]
+                            imported_names[ctor_head]
+                        rest = ctor_name.split(".")[1:]
                         callee_id = import_candidate(
-                            base, explicit, original, callee,
+                            base, explicit, original,
+                            ".".join(rest + [callee]),
                             "instance",
                             f"new {ctor_name}().{callee}")
                     elif ctor_name.split(".")[0] in external_names:
@@ -5136,15 +5403,21 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     callee_id = f"{rel_path}::" + member_target(
                         obj, callee,
                         effective_pos(node.start_byte))
-                elif callee and obj in imported_names:
+                elif callee and obj.split(".")[0] in \
+                        imported_names:
                     # Imported class name: Widget.stat() names
                     # a static member; Widget.send() naming an
                     # instance method is missing_symbol, checked
                     # against the target file's member kinds.
+                    # A chain through an imported namespace
+                    # re-export (ns.W.stat(), ns.calc()) carries
+                    # the rest as the member path; resolution
+                    # decides whether a kind check applies.
                     base, original, explicit = \
-                        imported_names[obj]
+                        imported_names[obj.split(".")[0]]
                     callee_id = import_candidate(
-                        base, explicit, original, callee,
+                        base, explicit, original,
+                        ".".join(obj.split(".")[1:] + [callee]),
                         "static", f"{obj}.{callee}")
                 elif callee and obj.split(".")[0] in external_names:
                     # External object (e.g. React.createElement):
@@ -5448,7 +5721,7 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     symbols: list[Symbol] = []
     edges: list[Edge] = []
     local_names: set[str] = set()
-    imported_names: dict[str, str] = {}
+    imported_names: dict[str, tuple] = {}
     method_owners: dict[str, list[str]] = {}
     function_names: set[str] = set()
     type_names: set[str] = set()
@@ -5547,12 +5820,15 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         if alias == "_":
                             continue
                         local_names.add(alias)
-                        # Placeholder target `import/path::Fn`: the
-                        # index-level Go package index rewrites it to
-                        # the real symbol ID, or records it
-                        # unresolved when external/unresolved.  The
-                        # placeholder itself is never stored.
-                        imported_names[alias] = import_path
+                        # (import path, explicit alias?): an
+                        # implicit alias is only the assumed
+                        # last path segment — the selector is
+                        # valid only when the target directory's
+                        # real package clause matches it, which
+                        # resolve_go_edges() checks.  An explicit
+                        # alias is valid whatever the clause says.
+                        imported_names[alias] = (
+                            import_path, name_node is not None)
                     elif c.type in ("import_spec_list", "import_declaration"):
                         _import_specs(c)
             _import_specs(node)
@@ -6062,7 +6338,16 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                     f"{pkg_alias}.{fn}",
                                     "unknown_receiver"), "calls"))
                         elif pkg_alias in imported_names:
-                            edges.append((caller_id, f"{imported_names[pkg_alias]}::{fn}", "calls"))
+                            import_path, explicit_alias = \
+                                imported_names[pkg_alias]
+                            edges.append((caller_id,
+                                "__go_import__::" + json.dumps(
+                                    {"path": import_path,
+                                     "alias": pkg_alias,
+                                     "explicit": explicit_alias,
+                                     "name": fn},
+                                    separators=(",", ":")),
+                                "calls"))
                         elif pkg_alias in type_names:
                             # Type.Method(...) names the
                             # container; the method may live in
@@ -8016,6 +8301,11 @@ def resolve_reexport_edges(symbols_set: set, edges: list,
     module attribute.  When the redirected target does not
     exist but the shadowed definition does, the reference is
     unresolved rather than an edge to the shadowed definition.
+    A (None, None) entry is a name with several possible final
+    bindings (conditional imports of differing targets, a
+    conditional import competing with a local definition):
+    the reference is ambiguous_symbol, never a redirect to
+    any branch and never an edge to the local definition.
     Returns the number of edges redirected.  Single hop only.
     """
     redirected = 0
@@ -8036,6 +8326,11 @@ def resolve_reexport_edges(symbols_set: set, edges: list,
         if not entry:
             continue
         src_file, original = entry
+        if src_file is None:
+            edges[i] = (frm, _unresolved_target(
+                to, "ambiguous_symbol"),
+                kind) + tuple(edge[3:])
+            continue
         new_target = f"{src_file}::{original}{remainder}"
         if new_target in symbols_set:
             if new_target != to:
@@ -8132,39 +8427,14 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
 
     all_names: Optional[set] = None
     dynamic_all = False
-    reexports: dict[str, tuple] = {}
-    bound_names: set = set()
     direct = {id(stmt) for stmt in tree.body}
 
-    def record_import(stmt) -> None:
-        if isinstance(stmt, ast.ImportFrom):
-            if stmt.level:
-                src_file = _resolve_relative_module(
-                    actual, stmt.level, stmt.module)
-            elif stmt.module:
-                src_file = dotted_to_file(stmt.module)
-            else:
-                return
-            for alias in stmt.names:
-                if alias.name == "*":
-                    continue  # chained wildcard: not followed
-                reexports[alias.asname or alias.name] = (
-                    src_file, alias.name)
-        elif isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                if alias.asname:
-                    reexports[alias.asname] = (
-                        dotted_to_file(alias.name), None)
-                else:
-                    first = alias.name.split(".")[0]
-                    reexports[first] = (dotted_to_file(first), None)
-
     def visit_module(node) -> None:
-        """Walk module-level code (not function/class bodies).
-
-        Collects bound/re-exported names from conditional blocks as
-        well as plain top-level statements, and flags any `__all__`
-        binding that is not a plain top-level literal assignment.
+        """Walk module-level code (not function/class bodies),
+        flagging any `__all__` binding that is not a plain
+        top-level literal assignment.  Bound/re-exported names
+        come from _module_binding_state() below, so conditional
+        imports are ambiguous rather than last-branch-wins.
         """
         nonlocal dynamic_all
         for child in ast.iter_child_nodes(node):
@@ -8241,7 +8511,6 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
                         child.value is None:
                     # Annotation alone does not bind the name.
                     names = []
-                bound_names.update(names)
                 if "__all__" in names and not plain_all_stmt:
                     dynamic_all = True
                 if isinstance(child, ast.AugAssign) and \
@@ -8250,24 +8519,20 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
                     dynamic_all = True
             elif isinstance(child, (ast.For, ast.AsyncFor)):
                 names = _ast_target_names(child.target)
-                bound_names.update(names)
                 if "__all__" in names:
                     dynamic_all = True
             elif isinstance(child, (ast.With, ast.AsyncWith)):
                 for item in child.items:
                     if item.optional_vars is not None:
                         names = _ast_target_names(item.optional_vars)
-                        bound_names.update(names)
                         if "__all__" in names:
                             dynamic_all = True
             elif isinstance(child, ast.ExceptHandler):
                 if child.name:
-                    bound_names.add(child.name)
                     if child.name == "__all__":
                         dynamic_all = True
             elif isinstance(child, ast.NamedExpr):
                 names = _ast_target_names(child.target)
-                bound_names.update(names)
                 if "__all__" in names:
                     dynamic_all = True
             elif isinstance(child, ast.Delete):
@@ -8279,7 +8544,6 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
                             t.value.id == "__all__":
                         dynamic_all = True
             elif isinstance(child, (ast.Import, ast.ImportFrom)):
-                record_import(child)
                 for alias in child.names:
                     bound = alias.asname or (
                         alias.name.split(".")[0]
@@ -8289,12 +8553,10 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
                         dynamic_all = True
             elif isinstance(child, (ast.MatchAs, ast.MatchStar)):
                 if child.name:
-                    bound_names.add(child.name)
                     if child.name == "__all__":
                         dynamic_all = True
             elif isinstance(child, ast.MatchMapping):
                 if child.rest:
-                    bound_names.add(child.rest)
                     if child.rest == "__all__":
                         dynamic_all = True
             # Mutating __all__ in place (append/extend/insert/...)
@@ -8315,6 +8577,9 @@ def _python_wildcard_exports(project_dir: str, target_file: str,
             visit_module(child)
 
     visit_module(tree)
+    state = _module_binding_state(tree, actual)
+    reexports = _reexports_from_state(state, wildcard=True)
+    bound_names = set(state)
     # Plain top-level literal __all__ handling, in statement order.
     for stmt in tree.body:
         targets: list = []
@@ -8410,6 +8675,12 @@ def resolve_wildcard_edges(edges: list, symbols_set: set,
             return None, "ambiguous_symbol"
         if first not in exports:
             return eval_spec(spec.get("fallback") or {"id": None})
+        if reexports.get(first) == (None, None):
+            # Several possible final bindings in the target
+            # (conditional imports of differing targets, or a
+            # conditional import competing with a local def):
+            # ambiguous, never the local candidate or a branch.
+            return None, "ambiguous_symbol"
         candidate = f"{actual}::{first}{remainder}"
         if candidate in symbols_set:
             return candidate, None
@@ -8518,7 +8789,7 @@ def resolve_go_edges(edges: list, symbols_set: set,
     Two placeholder shapes, because one file cannot know which
     file of a package defines a name:
 
-    - Cross-package `import/path::Fn` (extract_go): the package
+    - Cross-package `__go_import__::` (extract_go): the package
       index maps (package directory, name) -> symbol IDs from
       every indexed Go file.  With a go.mod, an import under the
       module path maps to that directory exactly (the module
@@ -8526,7 +8797,10 @@ def resolve_go_edges(edges: list, symbols_set: set,
       Without one, the longest directory suffix of the import
       path is used.  _test.go files are never cross-package
       candidates, and candidates from several package names in
-      one directory are ambiguous, never merged.
+      one directory are ambiguous, never merged.  An implicit
+      import alias (assumed last path segment) only matches
+      files whose real package clause equals it; an explicit
+      alias matches whatever the clause says.
     - Sibling `__go_sibling__::` (bare calls and known-type /
       type-named method calls): candidates are declarations in
       the caller's own directory whose package clause matches
@@ -8564,6 +8838,10 @@ def resolve_go_edges(edges: list, symbols_set: set,
     # Package clause per Go file, read lazily and cached: the
     # symbol set alone cannot distinguish two packages sharing
     # a directory (or a package from its external test package).
+    # Parsed with tree-sitter, never regex-scraped: a block
+    # comment containing `package server` before the real
+    # clause must not fabricate membership, and a header
+    # comment longer than any fixed read cap must not lose it.
     pkg_cache: dict[str, Optional[str]] = {}
 
     def package_of(file: str) -> Optional[str]:
@@ -8572,17 +8850,23 @@ def resolve_go_edges(edges: list, symbols_set: set,
         name: Optional[str] = None
         full = os.path.join(project_dir,
                             file.replace("/", os.sep))
-        if _within_root(Path(project_dir).expanduser().resolve(),
-                        Path(full)):
+        parser = get_parser(".go")
+        if parser is not None and _within_root(
+                Path(project_dir).expanduser().resolve(),
+                Path(full)):
             try:
-                with open(full, encoding="utf-8",
-                          errors="replace") as fh:
-                    head = fh.read(8192)
+                with open(full, "rb") as fh:
+                    src = fh.read()
             except OSError:
-                head = ""
-            m = re.search(r"(?m)^package\s+([A-Za-z_]\w*)", head)
-            if m:
-                name = m.group(1)
+                src = b""
+            if src:
+                tree = parser.parse(src)
+                for child in tree.root_node.children:
+                    if child.type == "package_clause":
+                        for sub in child.children:
+                            if sub.type == "package_identifier":
+                                name = node_text(src, sub)
+                        break
         pkg_cache[file] = name
         return name
 
@@ -8685,13 +8969,24 @@ def resolve_go_edges(edges: list, symbols_set: set,
                 kept.append((frm, _unresolved_target(
                     raw, fallback), kind) + rest)
             continue
-        to_file, sep, fn = to.partition("::")
-        if kind != "calls" or not sep or to_file.endswith(".go") \
-                or "::" in fn or not caller_file.endswith(".go") \
-                or to.startswith(UNRESOLVED_PREFIX):
+        if kind != "calls" or \
+                not to.startswith("__go_import__::") or \
+                not caller_file.endswith(".go"):
             kept.append((frm, to, kind) + rest)
             continue
-        import_path = to_file
+        try:
+            spec = json.loads(to[len("__go_import__::"):])
+        except ValueError:
+            spec = {}
+        if not isinstance(spec, dict) or not isinstance(
+                spec.get("path"), str) or not isinstance(
+                spec.get("name"), str):
+            kept.append((frm, _unresolved_target(
+                to, "missing_symbol"), kind) + rest)
+            continue
+        import_path = spec["path"]
+        fn = spec["name"]
+        raw = f"{import_path}::{fn}"
         pkg_dir: Optional[str] = None
         reason: Optional[str] = None
         if module is not None:
@@ -8731,6 +9026,15 @@ def resolve_go_edges(edges: list, symbols_set: set,
                     continue
                 by_package.setdefault(package_of(file),
                                       []).append(sym_id)
+            if not spec.get("explicit"):
+                # Implicit alias: the selector name is the
+                # package clause, not the directory — a
+                # directory whose files declare a different
+                # package (whatever a comment claims) is not
+                # what this selector denotes.
+                by_package = {
+                    pkg: ids for pkg, ids in by_package.items()
+                    if pkg == spec.get("alias")}
             if len(by_package) == 1:
                 candidates = next(iter(by_package.values()))
             elif len(by_package) > 1:
@@ -8746,7 +9050,7 @@ def resolve_go_edges(edges: list, symbols_set: set,
                     reason = "missing_symbol"
                 else:
                     reason = "missing_module"
-            kept.append((frm, _unresolved_target(to, reason),
+            kept.append((frm, _unresolved_target(raw, reason),
                          kind) + rest)
     return kept, resolved
 
@@ -8960,8 +9264,12 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                                 with no addressable symbol
     star_sources is [(base, explicit)] for `export * from ...`
     (which never re-exports the default).  Only top-level
-    export statements count.  This table redirects names; it
-    does not gatekeep them — a named import of a symbol that
+    export statements count; an import-then-export facade
+    (`import {calc} from ...; export {calc};`, likewise
+    `export default main;` / `export {ns};` for a namespace
+    import) redirects through the import binding instead of
+    naming a phantom local symbol.  This table redirects
+    names; it does not gatekeep them — a named import of a symbol that
     exists in the target file but is not exported still
     resolves by name (CommonJS interop and plain scripts have
     no ESM export table to check against), while a default
@@ -9009,6 +9317,57 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                         stack.extend(cur.children)
         return names
 
+    # Top-level import bindings, for import-then-export
+    # facades: local name -> export-table entry denoting the
+    # imported value itself.
+    imports: dict[str, tuple] = {}
+    for stmt in tree.root_node.children:
+        if stmt.type != "import_statement":
+            continue
+        source = stmt.child_by_field_name("source")
+        if source is None:
+            continue
+        spec = _js_specifier_base(
+            node_text(src, source).strip("\"'"), rel_path)
+
+        def record_import(local: str, entry: tuple) -> None:
+            imports[local] = entry if spec else ("external",)
+
+        def find_imports(n: Any) -> None:
+            if n.type == "named_imports":
+                for sub in n.children:
+                    if sub.type == "import_specifier":
+                        idents = [node_text(src, c)
+                                  for c in sub.children
+                                  if c.type in ("identifier",
+                                                "default")]
+                        if idents and spec:
+                            record_import(idents[-1], (
+                                "reexport", spec[0], spec[1],
+                                idents[0]))
+                        elif idents:
+                            record_import(idents[-1],
+                                          ("external",))
+            elif n.type == "namespace_import":
+                for sub in n.children:
+                    if sub.type == "identifier":
+                        record_import(
+                            node_text(src, sub),
+                            ("namespace", spec[0], spec[1])
+                            if spec else ("external",))
+            elif n.type == "import_clause":
+                for sub in n.children:
+                    find_imports(sub)
+                for sub in n.children:
+                    if sub.type == "identifier":
+                        record_import(
+                            node_text(src, sub),
+                            ("reexport", spec[0], spec[1],
+                             "default")
+                            if spec else ("external",))
+        for child in stmt.children:
+            find_imports(child)
+
     for stmt in tree.root_node.children:
         if stmt.type != "export_statement":
             continue
@@ -9046,7 +9405,8 @@ def _js_exports(code: str, rel_path: str) -> tuple:
                         ("reexport", spec[0], spec[1], original)
                         if spec else ("external",))
                 else:
-                    exports[exported] = ("local", original)
+                    exports[exported] = imports.get(
+                        original, ("local", original))
             continue
         if source is not None:
             # export * from "..."
@@ -9066,10 +9426,25 @@ def _js_exports(code: str, rel_path: str) -> tuple:
         if is_default:
             if decl is None:
                 exports["default"] = ("unknown",)
-            elif decl.type in ("identifier",
-                               "member_expression"):
-                exports["default"] = (
-                    "local", node_text(src, decl))
+            elif decl.type == "identifier":
+                name = node_text(src, decl)
+                exports["default"] = imports.get(
+                    name, ("local", name))
+            elif decl.type == "member_expression":
+                text = node_text(src, decl)
+                head, _, rest = text.partition(".")
+                entry = imports.get(head)
+                if entry is None:
+                    exports["default"] = ("local", text)
+                elif entry[0] == "namespace":
+                    exports["default"] = (
+                        "reexport", entry[1], entry[2], rest)
+                elif entry[0] == "reexport":
+                    exports["default"] = (
+                        "reexport", entry[1], entry[2],
+                        entry[3] + "." + rest)
+                else:
+                    exports["default"] = entry
             else:
                 names = decl_names(decl)
                 exports["default"] = (
@@ -9098,7 +9473,11 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
     file's export table (default, alias, re-export and
     `export *` chains, cycle-guarded; an explicit export beats
     a star re-export, and two star sources exporting the same
-    name to different symbols is ambiguous_symbol).  A member
+    name to different symbols is ambiguous_symbol, as is
+    ambiguity inside a star chain — never swallowed into a
+    by-name guess).  Resolution is memoized per
+    (file, name, member) so `export *` diamonds stay linear,
+    with a work cap degrading to ambiguous_symbol.  A member
     call is handed to the member-kind pass as a
     `__js_member__::` placeholder; anything unresolvable
     becomes an __unresolved__ candidate with its reason, never
@@ -9133,68 +9512,194 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
             return None, "ambiguous_symbol"
         return None, "missing_module"
 
+    kinds_cache: dict[str, Optional[dict]] = {}
+
+    def kinds_of(target_file: str) -> Optional[dict]:
+        if target_file in kinds_cache:
+            return kinds_cache[target_file]
+        kinds: Optional[dict] = None
+        full = os.path.join(project_dir,
+                            target_file.replace("/", os.sep))
+        if _within_root(Path(project_dir).expanduser().resolve(),
+                        Path(full)) and os.path.isfile(full):
+            try:
+                with open(full, encoding="utf-8",
+                          errors="replace") as fh:
+                    code = fh.read()
+            except OSError:
+                code = None
+            if code is not None:
+                extract_js_ts(
+                    code, target_file,
+                    detect_language(target_file) or "javascript")
+                kinds = _JS_MEMBER_KINDS.get(target_file, {})
+        kinds_cache[target_file] = kinds
+        return kinds
+
+    def dotted_member_target(target_file: str,
+                             qualified: str) -> Optional[str]:
+        """Qualified name for a dotted export value, or None.
+
+        `export default A.calc` denotes a value only when calc
+        is a static member of A (or A is not a known class
+        generation at all, e.g. a namespace): an instance
+        method is not a property of the class, so naming it
+        is missing_symbol, never an edge to A.calc.  A static
+        member of an alias generation targets the real class.
+        """
+        parent, _, last = qualified.rpartition(".")
+        kinds = kinds_of(target_file)
+        if kinds is None or parent not in kinds:
+            return qualified
+        generation = kinds[parent]
+        if generation is None:
+            return None
+        if last in generation[0]:
+            return f"{generation[2]}.{last}"
+        if last in generation[1]:
+            return None
+        return qualified
+
+    # Memoized by (file, name, member): an `export *` diamond
+    # otherwise re-resolves shared subtrees exponentially.
+    # A result computed through a cycle cut (or the work cap)
+    # is tainted — it depended on the visiting set — and is
+    # never memoized, so a later direct resolution of the
+    # same name is not poisoned by an earlier cyclic context.
+    memo: dict[tuple, tuple] = {}
+    visiting: set = set()
+    budget = [100_000]
+
     def resolve_name(target_file: str, name: str,
-                     member: Optional[str],
-                     seen: frozenset) -> tuple:
-        """(target ID or None, reason or None, proven export?).
+                     member: Optional[str]) -> tuple:
+        """(target ID or None, reason or None, proven export?,
+        member-kind check applies?, tainted?).
 
         Proven means an export table actually denotes the
         name (local/re-export/star chain), as opposed to the
         by-name fallback — star resolution only counts proven
         exports, or every star source would claim every name.
+        Kind-applies is False when the member path was consumed
+        by a namespace re-export naming a plain function
+        (`ns.calc()`), so the extraction-time static guess
+        must not demote it in the member-kind pass.
         """
-        if (target_file, name) in seen:
-            return None, "missing_symbol", False  # cycle
-        seen = seen | {(target_file, name)}
+        key = (target_file, name, member)
+        if key in memo:
+            return memo[key]
+        if key in visiting:
+            return None, "missing_symbol", False, False, True
+        if budget[0] <= 0:
+            return None, "ambiguous_symbol", True, False, True
+        budget[0] -= 1
+        visiting.add(key)
+        try:
+            result = compute_name(target_file, name, member)
+        finally:
+            visiting.discard(key)
+        if not result[4]:
+            memo[key] = result
+        return result
+
+    def compute_name(target_file: str, name: str,
+                     member: Optional[str]) -> tuple:
         table = exports_of(target_file)
         suffix = f".{member}" if member else ""
         if table is None:
             # Indexed but unreadable now: fall back to the
             # name as written rather than inventing a verdict.
-            return f"{target_file}::{name}{suffix}", None, False
+            return (f"{target_file}::{name}{suffix}", None,
+                    False, bool(member), False)
         exports, stars = table
         entry = exports.get(name)
         if entry is not None:
             if entry[0] == "local":
-                return f"{target_file}::{entry[1]}{suffix}", None, True
+                qualified = entry[1]
+                if "." in qualified and not member:
+                    checked = dotted_member_target(
+                        target_file, qualified)
+                    if checked is None:
+                        return (None, "missing_symbol", True,
+                                False, False)
+                    qualified = checked
+                return (f"{target_file}::{qualified}{suffix}",
+                        None, True, bool(member), False)
             if entry[0] == "external":
-                return None, "external", True
+                return None, "external", True, False, False
             if entry[0] == "unknown":
-                return None, "missing_symbol", True
+                return None, "missing_symbol", True, False, False
             if entry[0] == "namespace":
                 if not member:
-                    return None, "missing_symbol", True
+                    return (None, "missing_symbol", True,
+                            False, False)
                 head, _, rest = member.partition(".")
                 nxt, reason = pick_file(entry[1], entry[2])
                 if nxt is None:
-                    return None, reason, True
-                return resolve_name(nxt, head, rest or None, seen)
+                    return None, reason, True, False, False
+                return resolve_name(nxt, head, rest or None)
             # reexport
             nxt, reason = pick_file(entry[1], entry[2])
             if nxt is None:
-                return None, reason, True
-            return resolve_name(nxt, entry[3], member, seen)
+                return None, reason, True, False, False
+            return resolve_name(nxt, entry[3], member)
         if name == "default":
             # No default export: never guess by alias.
-            return None, "missing_symbol", False
+            return None, "missing_symbol", False, False, False
         if stars:
-            found: dict[str, str] = {}
+            found: dict[str, bool] = {}
+            proven_reasons: list = []
+            tainted = False
             for base, explicit in stars:
-                nxt, _reason = pick_file(base, explicit)
+                nxt, reason = pick_file(base, explicit)
                 if nxt is None:
+                    # An ambiguous star source (several eligible
+                    # extensionless files) could export the
+                    # name: ambiguity, never swallowed.  A
+                    # missing source keeps the by-name fallback
+                    # below (documented CommonJS interop).
+                    if reason == "ambiguous_symbol":
+                        proven_reasons.append(reason)
                     continue
-                target, _r, proven = resolve_name(
-                    nxt, name, member, seen)
-                if target is not None and proven:
-                    found[target] = target
+                target, reason, proven, kind_applies, sub = \
+                    resolve_name(nxt, name, member)
+                tainted = tainted or sub
+                if not proven:
+                    continue
+                if target is not None:
+                    found[target] = kind_applies
+                elif reason is not None:
+                    proven_reasons.append(reason)
+            if len(found) > 1 or (
+                    found and proven_reasons) or \
+                    "ambiguous_symbol" in proven_reasons or \
+                    len(set(proven_reasons)) > 1:
+                return (None, "ambiguous_symbol", True,
+                        False, tainted)
             if len(found) == 1:
-                return next(iter(found)), None, True
-            if len(found) > 1:
-                return None, "ambiguous_symbol", True
+                target = next(iter(found))
+                return (target, None, True, found[target],
+                        tainted)
+            if proven_reasons:
+                # A star source provably exports the name but
+                # it is unaddressable/external: that verdict,
+                # not a by-name edge to an unexported local.
+                return (None, proven_reasons[0], True,
+                        False, tainted)
+        if "." in name and not member:
+            # Dotted re-export original (`export default
+            # W.send` through an imported class): same
+            # member-kind check as a local dotted export.
+            checked = dotted_member_target(target_file, name)
+            if checked is None:
+                return (None, "missing_symbol", True,
+                        False, False)
+            return (f"{target_file}::{checked}", None,
+                    False, False, False)
         # Not exported (or no export table): resolve by name
         # when the symbol exists — see _js_exports.  Existence
         # validation at insert decides edge vs missing_symbol.
-        return f"{target_file}::{name}{suffix}", None, False
+        return (f"{target_file}::{name}{suffix}", None,
+                False, bool(member), False)
 
     out: list = []
     resolved = 0
@@ -9224,9 +9729,15 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
         qualified_guess = name + (f".{member}" if member else "")
         target_file, reason = pick_file(base, explicit)
         target = None
+        kind_applies = bool(member)
         if target_file is not None:
-            target, reason, _proven = resolve_name(
-                target_file, name, member, frozenset())
+            try:
+                target, reason, _proven, kind_applies, _t = \
+                    resolve_name(target_file, name, member)
+            except RecursionError:
+                # A re-export chain deeper than the interpreter
+                # stack: ambiguous, never a crashed index.
+                target, reason = None, "ambiguous_symbol"
         if target is None:
             # Raw form: the concrete candidate ID when the
             # specifier was explicit (so a later-created file
@@ -9246,7 +9757,7 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
                 kind) + rest)
             continue
         resolved += 1
-        if required in ("static", "instance"):
+        if required in ("static", "instance") and kind_applies:
             out.append((frm, "__js_member__::" + json.dumps(
                 {"target": target, "kind": required,
                  "raw": raw or target},
@@ -9387,11 +9898,10 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
             deps.add(target_file[:-3] + "/__init__.py")
 
     if lang == "python":
-        reexports: dict[str, tuple] = {}
         try:
             tree = ast.parse(code)
         except (SyntaxError, ValueError):
-            _REEXPORTS[rel_path] = reexports
+            _REEXPORTS[rel_path] = {}
             return deps
         # Dependency discovery is broad (every import anywhere
         # can affect this file's own edges), but the re-export
@@ -9423,85 +9933,11 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
                         add_py_module(
                             dotted_to_file(".".join(parts[:i])))
 
-        def visit_module(node) -> None:
-            """Module-level bindings in source order.
-
-            Conditional blocks (if/try/for/while/with/match)
-            execute at module level, so their imports count;
-            function/class/lambda bodies do not.  The last
-            binding of a name wins: a later def/class/
-            assignment/import shadows an earlier re-export,
-            and a later import shadows an earlier definition.
-            """
-            for child in ast.iter_child_nodes(node):
-                if isinstance(child, (ast.FunctionDef,
-                                      ast.AsyncFunctionDef,
-                                      ast.ClassDef)):
-                    reexports.pop(child.name, None)
-                    continue
-                if isinstance(child, ast.Lambda):
-                    continue
-                if isinstance(child, ast.ImportFrom):
-                    if child.level:
-                        target_file = _resolve_relative_module(
-                            rel_posix, child.level,
-                            child.module)
-                    elif child.module:
-                        target_file = dotted_to_file(
-                            child.module)
-                    else:
-                        continue
-                    for alias in child.names:
-                        if alias.name != "*":
-                            reexports[alias.asname
-                                      or alias.name] = (
-                                target_file, alias.name)
-                    continue
-                if isinstance(child, ast.Import):
-                    for alias in child.names:
-                        reexports.pop(
-                            alias.asname
-                            or alias.name.split(".")[0], None)
-                    continue
-                if isinstance(child, (ast.Assign, ast.AnnAssign,
-                                      ast.AugAssign)):
-                    tgts = child.targets if isinstance(
-                        child, ast.Assign) else [child.target]
-                    if not (isinstance(child, ast.AnnAssign)
-                            and child.value is None):
-                        for tgt in tgts:
-                            for nm in _ast_target_names(tgt):
-                                reexports.pop(nm, None)
-                elif isinstance(child, (ast.For, ast.AsyncFor)):
-                    for nm in _ast_target_names(child.target):
-                        reexports.pop(nm, None)
-                elif isinstance(child, (ast.With, ast.AsyncWith)):
-                    for item in child.items:
-                        if item.optional_vars is not None:
-                            for nm in _ast_target_names(
-                                    item.optional_vars):
-                                reexports.pop(nm, None)
-                elif isinstance(child, ast.ExceptHandler):
-                    if child.name:
-                        reexports.pop(child.name, None)
-                elif isinstance(child, ast.NamedExpr):
-                    for nm in _ast_target_names(child.target):
-                        reexports.pop(nm, None)
-                elif isinstance(child, ast.Delete):
-                    for tgt in child.targets:
-                        for nm in _ast_target_names(tgt):
-                            reexports.pop(nm, None)
-                elif isinstance(child, (ast.MatchAs,
-                                        ast.MatchStar)):
-                    if child.name:
-                        reexports.pop(child.name, None)
-                elif isinstance(child, ast.MatchMapping):
-                    if child.rest:
-                        reexports.pop(child.rest, None)
-                visit_module(child)
-
-        visit_module(tree)
-        _REEXPORTS[rel_path] = reexports
+        # Module-level bindings only (G10), with conditional
+        # imports ambiguous rather than last-branch-wins:
+        # see _module_binding_state().
+        _REEXPORTS[rel_path] = _reexports_from_state(
+            _module_binding_state(tree, rel_posix))
         return deps
     if lang == "rust":
         _symbols, edges = extract_rust(code, rel_path)
@@ -9574,7 +10010,18 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
             if to.startswith(UNRESOLVED_PREFIX) \
                     or to.startswith("__go_sibling__::"):
                 continue
-            import_path = to.partition("::")[0]
+            if to.startswith("__go_import__::"):
+                try:
+                    spec = json.loads(
+                        to[len("__go_import__::"):])
+                except ValueError:
+                    spec = {}
+                import_path = spec.get("path") \
+                    if isinstance(spec, dict) else None
+                if not isinstance(import_path, str):
+                    continue
+            else:
+                import_path = to.partition("::")[0]
             if import_path.endswith(".go"):
                 continue
             # Package directory is a suffix of the import path

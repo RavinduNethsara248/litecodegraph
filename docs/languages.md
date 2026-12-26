@@ -54,8 +54,14 @@ Details that matter:
   An import inside a function or class body binds a local name,
   not a module attribute, so it never redirects another file's
   reference (that reference is `missing_symbol`). Conditional
-  module-level bindings are conservative: a `try:` import whose
-  `except` branch rebinds the name does not redirect.
+  module-level import bindings are conservative: try/except or
+  if/else imports of differing targets, a lone conditional
+  import (`if False: from impl import calculate`), and a
+  conditional import competing with a local definition are
+  all `ambiguous_symbol` — never a redirect to the fallback
+  or last branch. Only a later unconditional binding, or a
+  conditional re-import of the unconditional target, settles
+  the name.
 - Module-level `def`/`class` bindings are tracked in execution
   order: an immediate module/class-body/default reference before
   the definition does not resolve through it, a deferred
@@ -115,11 +121,21 @@ default export is `calculate` edges to `math.js::calculate`
 identifier, and `export {x as default}` forms, class methods
 included); a file with no default export is `missing_symbol`.
 Re-export chains resolve likewise (`export {calc} from ...`,
-`export {default as calc} from ...`, `export * from ...` —
-an explicit export beats a star re-export, and two star
+`export {default as calc} from ...`, `export * from ...`,
+`export * as ns from ...` with `ns.calc()` / `ns.W.stat()`,
+and import-then-export facades — `import {calc} from ...;
+export {calc};`, `export default main;`, `export {ns};` —
+an explicit export beats a star re-export, two star
 sources exporting one name to different symbols is
-`ambiguous_symbol`). Extensionless specifiers (`"./widget"`)
-enumerate the eligible indexed files (`widget.js`/`.ts`/`.tsx`,
+`ambiguous_symbol`, and ambiguity inside a star chain
+propagates as `ambiguous_symbol` rather than being
+swallowed into a by-name guess; `export *` diamonds are
+memoized, so shared subtrees resolve once). A specifier
+escaping the project root (`../x.js` from a root file) is
+`missing_module`, never clamped to a same-named root file,
+and a parameter/block binding shadowing an imported name
+is `unknown_receiver`, never an edge to the import.
+Extensionless specifiers (`"./widget"`) enumerate the eligible indexed files (`widget.js`/`.ts`/`.tsx`,
 `widget/index.*`): exactly one resolves, several is
 `ambiguous_symbol`, none is `missing_module` — no
 Node/bundler/TypeScript precedence is emulated, an explicit
@@ -130,9 +146,13 @@ of a symbol that exists in the target file but is not exported
 still resolves by name (CommonJS interop has no ESM export
 table to check), a default export of a non-addressable
 expression (`export default {calc() {}}`) is `missing_symbol`,
-and a copy of an imported binding (`const f = transform;
-f()`) is not tracked. An import of a missing module is
-`missing_module`. Unknown-receiver calls are
+`export default A.calc` naming an instance method is
+`missing_symbol` (a static member resolves), a copy of an
+imported binding (`const f = transform; f()`, likewise
+`export const g = calc`) is not tracked, and a star
+re-export from a missing/external module does not by itself
+make a name ambiguous (the by-name fallback above applies).
+An import of a missing module is `missing_module`. Unknown-receiver calls are
 recorded `unknown_receiver`, never attributed by unique name;
 `this.run()`, `new A().run()`, and `const x = new A(); x.run()`
 resolve. `this` resets on entry to a non-arrow function or an
@@ -242,12 +262,21 @@ included); a different package in the directory and a
 `_test.go`-only declaration seen from a non-test file are never
 candidates, a shadowed name is `unknown_receiver`, a missing
 name is `missing_symbol`, and predeclared builtins produce no
-row unless a sibling declaration shadows them. Limits: dot
-imports (`import . "pkg"`) do not resolve (recorded
-`missing_symbol`), package-level func-valued variables are not
-symbols (calls to them are `missing_symbol`), and build tags
-are ignored, so same-package duplicates across build-tagged
-files read `ambiguous_symbol`.
+row unless a sibling declaration shadows them. Package
+membership comes from the parsed package clause, never from
+comment text or a capped header read; an implicit import
+alias only matches a directory whose real package clause
+equals the selector name (an explicit alias matches whatever
+the clause says). Limits: dot imports (`import . "pkg"`) do
+not resolve (recorded `missing_symbol`), package-level
+func-valued variables are not symbols (calls to them are
+`missing_symbol`), promoted methods through embedded fields
+(`type Handler struct{ Base }`, `h.Serve()`) and
+interface-typed receivers (`var s Servicer; s.Serve()`) do
+not resolve (recorded `missing_symbol` — only explicit
+type methods do), and build tags are ignored, so
+same-package duplicates across build-tagged files read
+`ambiguous_symbol`.
 
 **Unresolved (no resolved edge):** external, ambiguous, or missing
 packages are recorded unresolved (`external` /

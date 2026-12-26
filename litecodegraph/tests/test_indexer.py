@@ -5878,3 +5878,332 @@ def test_file_blast_seeds_declarations_and_json_full_ids(tmp_path):
     assert "error" in missing, missing
     assert "No symbol or file" in query_blast(conn, "nope.py")
     conn.close()
+
+
+def test_go_package_clause_parsed_not_regex(tmp_path):
+    """The package clause comes from the parse tree: a block
+    comment mentioning `package server` before the real
+    `package other` must not fabricate sibling or
+    cross-package edges, and a >8KB header comment must not
+    lose a real sibling."""
+    _, _, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "server/a.go": ("package server\n\n"
+                        "func Handle() { Validate() }\n"),
+        "server/b.go": ("/*\npackage server\n*/\n"
+                        "package other\n\nfunc Validate() {}\n"),
+        "app/main.go": (
+            "package main\n\n"
+            'import "example.com/demo/server"\n\n'
+            "func main() { server.Validate() }\n"),
+        "app2/main.go": (
+            "package main\n\n"
+            'import server "example.com/demo/server"\n\n'
+            "func main() { server.Validate() }\n"),
+        "big/a.go": ("package big\n\n"
+                     "func Handle() { Validate() }\n"),
+        "big/b.go": ("/*" + "x" * 9000 + "*/\n"
+                     "package big\n\nfunc Validate() {}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert not any(to == "server/b.go::Validate" and
+                   frm in ("server/a.go::Handle",
+                           "app/main.go::main")
+                   for frm, to, _k, _o in edges), edges
+    assert ("server/a.go::Handle", "Validate", "calls",
+            "missing_symbol", "server/a.go") in unresolved, \
+        unresolved
+    assert ("app/main.go::main", "example.com/demo/server::Validate",
+            "calls", "missing_symbol", "app/main.go") \
+        in unresolved, unresolved
+    assert ("big/a.go::Handle", "big/b.go::Validate", "calls",
+            "big/a.go") in edges, edges
+    # An explicit alias makes the selector valid whatever the
+    # real package clause says.
+    assert ("app2/main.go::main", "server/b.go::Validate",
+            "calls", "app2/main.go") in edges, edges
+
+
+def test_go_promoted_and_interface_methods_documented_limit(tmp_path):
+    """Documented limit: promoted methods (embedded fields)
+    and interface-typed receivers do not resolve; they are
+    recorded missing_symbol, never guessed."""
+    _, _, conn = _index_files(tmp_path, {
+        "server/a.go": (
+            "package server\n\n"
+            "type Base struct{}\n"
+            "func (b Base) Serve() {}\n"
+            "type Handler struct{ Base }\n"
+            "type Servicer interface{ Serve() }\n"
+            "func Run(h Handler, s Servicer) {\n"
+            "    h.Serve()\n    s.Serve()\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert not any(frm == "server/a.go::Run"
+                   for frm, _t, _k, _o in edges), edges
+    assert ("server/a.go::Run", "h.Serve", "calls",
+            "missing_symbol", "server/a.go") in unresolved, \
+        unresolved
+    assert ("server/a.go::Run", "s.Serve", "calls",
+            "missing_symbol", "server/a.go") in unresolved, \
+        unresolved
+
+
+def test_python_conditional_reexports_are_ambiguous(tmp_path):
+    """Conditional module-level import bindings never redirect
+    to the fallback/last branch: try/except and if/else with
+    differing targets, a lone `if False:` import, and a
+    conditional import competing with a local def are all
+    ambiguous_symbol.  A later unconditional binding (or a
+    conditional re-import of the unconditional target) still
+    resolves."""
+    proj, db, conn = _index_files(tmp_path, {
+        "impl.py": "def calculate():\n    return 1\n",
+        "fallback.py": "def calculate():\n    return 2\n",
+        "tryfacade.py": (
+            "try:\n    from impl import calculate\n"
+            "except ImportError:\n"
+            "    from fallback import calculate\n"),
+        "iffacade.py": (
+            "import sys\n"
+            "if sys.version_info > (3, 0):\n"
+            "    from impl import calculate\n"
+            "else:\n    from fallback import calculate\n"),
+        "falsefacade.py": (
+            "if False:\n    from impl import calculate\n"),
+        "condthenlocal.py": (
+            "try:\n    from impl import calculate\n"
+            "except ImportError:\n    pass\n\n"
+            "def calculate():\n    return 9\n"),
+        "localthencond.py": (
+            "def calculate():\n    return 9\n\n"
+            "try:\n    from impl import calculate\n"
+            "except ImportError:\n    pass\n"),
+        "settled.py": (
+            "if False:\n    from fallback import calculate\n"
+            "from impl import calculate\n"),
+        "sameagain.py": (
+            "from impl import calculate\n"
+            "if True:\n    from impl import calculate\n"),
+        "app.py": (
+            "from tryfacade import calculate as a\n"
+            "from iffacade import calculate as b\n"
+            "from falsefacade import calculate as c\n"
+            "from condthenlocal import calculate as d\n"
+            "from localthencond import calculate as e\n"
+            "from settled import calculate as f\n"
+            "from sameagain import calculate as g\n\n"
+            "def run():\n"
+            "    return a() + b() + c() + d() + e() + f() + g()\n"),
+        "wildapp.py": (
+            "from tryfacade import *\n\n"
+            "def run():\n    return calculate()\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for facade in ("tryfacade", "iffacade", "falsefacade",
+                   "localthencond"):
+        assert ("app.py::run", f"{facade}.py::calculate",
+                "calls", "ambiguous_symbol", "app.py") \
+            in unresolved, unresolved
+    # condthenlocal's later unconditional def is the final
+    # binding, so d() edges to it.
+    assert ("app.py::run", "condthenlocal.py::calculate",
+            "calls", "app.py") in edges, edges
+    # settled/sameagain resolve to impl; no edge to fallback.
+    assert ("app.py::run", "impl.py::calculate", "calls",
+            "app.py") in edges, edges
+    assert not any(to == "fallback.py::calculate"
+                   for _f, to, _k, _o in edges), edges
+    assert ("wildapp.py::run", "calculate", "calls",
+            "ambiguous_symbol", "wildapp.py") in unresolved, \
+        unresolved
+    # Incremental: the ambiguous sentinel persists in meta, so
+    # reindexing only the caller keeps the verdict.
+    (proj / "app.py").write_text(
+        (proj / "app.py").read_text() + "\n# touch\n")
+    index_project(str(proj), db)
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    conn.close()
+    assert ("app.py::run", "tryfacade.py::calculate", "calls",
+            "ambiguous_symbol", "app.py") in unresolved, \
+        unresolved
+    assert not any(to == "fallback.py::calculate"
+                   for _f, to, _k, _o in edges), edges
+
+
+def test_js_star_diamond_and_ambiguity_propagation(tmp_path):
+    """`export *` diamonds resolve in linear (memoized) time,
+    and ambiguity inside a star chain propagates as
+    ambiguous_symbol instead of being swallowed into a
+    missing_symbol or a by-name edge to an unexported local."""
+    files = {
+        "leaf.js": "export function calc() { return 1; }\n",
+        "app.js": ('import { calc } from "./l0a.js";\n'
+                   "export function run() { return calc(); }\n"),
+        "a.js": "export function calc() { return 1; }\n",
+        "b.js": "export function calc() { return 2; }\n",
+        "mid.js": ('export * from "./a.js";\n'
+                   'export * from "./b.js";\n'),
+        "facade.js": 'export * from "./mid.js";\n',
+        "facade2.js": ('export * from "./mid.js";\n'
+                       "function calc() { return 9; }\n"),
+        "x/widget.js": "export function calc() { return 1; }\n",
+        "x/widget.ts": "export function calc() { return 2; }\n",
+        "facade3.js": 'export * from "./x/widget";\n',
+        "app2.js": (
+            'import { calc as c1 } from "./facade.js";\n'
+            'import { calc as c2 } from "./facade2.js";\n'
+            'import { calc as c3 } from "./facade3.js";\n'
+            "export function run() {\n"
+            "  return c1() + c2() + c3();\n}\n"),
+    }
+    depth = 22
+    for i in range(depth):
+        for side in "ab":
+            if i == depth - 1:
+                nxt = nxt2 = "leaf.js"
+            else:
+                nxt, nxt2 = f"l{i + 1}a.js", f"l{i + 1}b.js"
+            files[f"l{i}{side}.js"] = (
+                f'export * from "./{nxt}";\n'
+                f'export * from "./{nxt2}";\n')
+    _, _, conn = _index_files(tmp_path, files)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "leaf.js::calc", "calls",
+            "app.js") in edges, edges
+    for facade in ("facade", "facade2", "facade3"):
+        assert ("app2.js::run", f"{facade}.js::calc", "calls",
+                "ambiguous_symbol", "app2.js") in unresolved, \
+            unresolved
+    assert not any(to == "facade2.js::calc"
+                   for _f, to, _k, _o in edges), edges
+
+
+def test_js_namespace_reexport_and_import_then_export(tmp_path):
+    """`export * as ns` and import-then-export facades resolve
+    through to the defining symbol, with member-kind checks
+    (ns.calc() is a plain function, ns.W.send() naming an
+    instance method is missing_symbol)."""
+    _, _, conn = _index_files(tmp_path, {
+        "core.js": (
+            "export function calc() { return 1; }\n"
+            "export default function main() { return 2; }\n"
+            "export class W {\n"
+            "  static stat() { return 3; }\n"
+            "  send() { return 4; }\n}\n"),
+        "facade.js": 'export * as ns from "./core.js";\n',
+        "facade2.js": (
+            'import { calc, W } from "./core.js";\n'
+            'import main from "./core.js";\n'
+            "export { calc };\n"
+            "export { W as Widget };\n"
+            "export default main;\n"),
+        "facade3.js": (
+            'import * as ns from "./core.js";\n'
+            "export { ns };\n"),
+        "app.js": (
+            'import { ns } from "./facade.js";\n'
+            'import main2, { calc, Widget } '
+            'from "./facade2.js";\n'
+            'import { ns as ns3 } from "./facade3.js";\n'
+            "export function run() {\n"
+            "  const w = new ns.W();\n"
+            "  return ns.calc() + ns.W.stat() + w.send()\n"
+            "       + calc() + main2() + Widget.stat()\n"
+            "       + ns3.calc();\n}\n"
+            "export function bad() {\n"
+            "  return ns.W.send() + Widget.send();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    for target in ("core.js::calc", "core.js::main",
+                   "core.js::W.stat", "core.js::W.send"):
+        assert ("app.js::run", target, "calls", "app.js") \
+            in edges, edges
+    assert ("app.js::bad", "ns.W.send", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::bad", "Widget.send", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert not any(frm == "app.js::bad"
+                   for frm, _t, _k, _o in edges), edges
+
+
+def test_js_export_default_member_kind(tmp_path):
+    """`export default A.calc` naming an instance method is
+    missing_symbol (it is not a value on the class); a static
+    member resolves, including through an imported class."""
+    _, _, conn = _index_files(tmp_path, {
+        "a.js": ("class A {\n  calc() { return 1; }\n"
+                 "  static make() { return 2; }\n}\n"
+                 "export default A.calc;\n"),
+        "b.js": ("class B {\n  calc() { return 1; }\n"
+                 "  static make() { return 2; }\n}\n"
+                 "export default B.make;\n"),
+        "c.js": ('import { W } from "./core.js";\n'
+                 "export default W.send;\n"),
+        "core.js": ("export class W {\n"
+                    "  static stat() { return 3; }\n"
+                    "  send() { return 4; }\n}\n"),
+        "app.js": (
+            'import f from "./a.js";\n'
+            'import g from "./b.js";\n'
+            'import h from "./c.js";\n'
+            "export function run() {\n"
+            "  return f() + g() + h();\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "b.js::B.make", "calls",
+            "app.js") in edges, edges
+    assert not any(to in ("a.js::A.calc", "core.js::W.send")
+                   for _f, to, _k, _o in edges), edges
+    assert ("app.js::run", "a.js::default", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+    assert ("app.js::run", "c.js::default", "calls",
+            "missing_symbol", "app.js") in unresolved, unresolved
+
+
+def test_js_root_escape_and_shadowed_import(tmp_path):
+    """A specifier escaping the project root is
+    missing_module, never clamped to a same-named root file;
+    a parameter/block binding shadowing an import is
+    unknown_receiver, never an edge to the import."""
+    _, _, conn = _index_files(tmp_path, {
+        "x.js": "export function calc() { return 1; }\n",
+        "app.js": (
+            'import { calc } from "../x.js";\n'
+            "export function run() { return calc(); }\n"),
+        "app2.js": (
+            'import { calc } from "./x.js";\n'
+            "export function run(calc) { return calc(); }\n"
+            "export function block() {\n"
+            "  const calc = () => 2;\n  return calc();\n}\n"
+            "export function ok() { return calc(); }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "../x.js::calc", "calls",
+            "missing_module", "app.js") in unresolved, unresolved
+    assert ("app2.js::run", "calc", "calls",
+            "unknown_receiver", "app2.js") in unresolved, \
+        unresolved
+    assert ("app2.js::block", "calc", "calls",
+            "unknown_receiver", "app2.js") in unresolved, \
+        unresolved
+    assert ("app2.js::ok", "x.js::calc", "calls",
+            "app2.js") in edges, edges
+    assert not any(frm in ("app.js::run", "app2.js::run",
+                           "app2.js::block")
+                   for frm, _t, _k, _o in edges), edges

@@ -14,7 +14,10 @@ All notable changes to litecodegraph. Format follows
   export table under any alias (anonymous defaults are
   addressable as `file::default`); re-export and `export *`
   chains resolve to the defining symbol (two star sources
-  exporting one name is `ambiguous_symbol`); an extensionless
+  exporting one name, or ambiguity inside a star chain, is
+  `ambiguous_symbol`; `export * as ns` and import-then-export
+  facades resolve through, and `export *` diamonds are
+  memoized); an extensionless
   specifier resolves only when exactly one eligible indexed
   candidate file exists (several `ambiguous_symbol`, none
   `missing_module`, explicit extensions exact). Go bare
@@ -24,13 +27,17 @@ All notable changes to litecodegraph. Format follows
   non-test callers, shadowed names are `unknown_receiver`,
   missing names `missing_symbol`, builtins produce no row
   unless shadowed by a sibling declaration). Python
-  re-exports are module-level only with last-binding-wins,
-  so a nested import no longer redirects another file's
-  reference. The index result gains `js_imports_resolved`.
-  Documented limits: JS `require`/heritage edges, named
-  imports of non-exported symbols resolving by name,
-  imported-binding copies, Go dot imports and func-valued
-  variables, and build tags (see docs/languages.md).
+  re-exports are module-level only, so a nested import no
+  longer redirects another file's reference; conditional
+  import bindings (try/except or if/else differing targets,
+  a lone `if False:` import) are `ambiguous_symbol`, never a
+  redirect to the fallback branch. Package membership is
+  read from the parsed Go package clause. The index result
+  gains `js_imports_resolved`. Documented limits: JS
+  `require`/heritage edges, named imports of non-exported
+  symbols resolving by name, imported-binding copies, Go dot
+  imports, func-valued variables, promoted/interface
+  methods, and build tags (see docs/languages.md).
   Resolver semantics changed, so `id_version` is now `4`:
   an older DB is force-reindexed once on the next index.
 - **File blast radius seeds declarations; JSON carries full
@@ -43,8 +50,6 @@ All notable changes to litecodegraph. Format follows
   symbol IDs instead of shortened display names (text output
   unchanged) — a breaking change for JSON consumers that
   parsed the shortened forms.
-
-### Added
 - **Graph integrity: unresolved references are stored separately
   from edges** (external audit C01/G01/G06–G08). Every candidate
   reference is validated at insert: only references whose

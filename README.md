@@ -46,7 +46,7 @@ unknown receiver, external package — is stored separately in an
 `unresolved_edges` table with a machine-readable reason (surfaced by
 `stats` and `export`), never as an edge and never guessed by unique
 name. That is not a proof every edge is correct: resolution is still
-◐ Partial: dynamic
+◐ Partial — dynamic
 dispatch is invisible, and absence of an edge is not proof a call does
 not exist. Treat the graph as a strong, fast hint and verify before a
 refactor.
@@ -103,7 +103,7 @@ the exact unresolved cases: [docs/languages.md](docs/languages.md).
 |---|---|---|---|
 | Python | ◐ Partial | functions, classes, methods, imports incl. aliases and `import *` (literal `__all__` honored), attribute calls, AST class bases | dynamic dispatch; conditional/dynamic `__all__`; `from . import submodule` ambiguity |
 | JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports incl. aliases/default/re-exports, extensionless specifiers, TSX | bare/external imports recorded unresolved (`external`); no `require` or heritage edges yet |
-| Go | ◐ Partial | functions, methods, imports incl. aliases; cross-package and sibling-package calls within the module | external/unresolved imports produce no resolved edge (recorded unresolved with a reason); dot imports unresolved |
+| Go | ◐ Partial | functions, methods, imports incl. aliases; cross-package and sibling-package calls within the module | external/unresolved imports produce no resolved edge (recorded unresolved with a reason); dot imports, promoted/interface methods unresolved |
 | Rust | ◐ Partial | functions, structs, traits/impls, nested/aliased `use` trees, cross-module calls, local/imported macros | wildcard `use` unresolved; `std`/`core`/`alloc` recorded unresolved (`external`), other external crates/macros produce no resolved edge (`missing_module`) |
 
 ## CLI
