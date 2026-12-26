@@ -7232,6 +7232,46 @@ def test_explore_distinguishes_calls_from_inheritance(tmp_path, monkeypatch):
         conn.close()
 
 
+def test_cli_explore_mermaid(tmp_path, monkeypatch, capsys):
+    from litecodegraph.cli import main as cli_main
+
+    (tmp_path / "demo.py").write_text(
+        "class Base: pass\n"
+        "class Child(Base): pass\n"
+        "def build(): return Base()\n"
+    )
+    db = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db)
+    monkeypatch.chdir(tmp_path)
+
+    def diagram(*extra):
+        monkeypatch.setattr(sys, "argv", [
+            "codegraph", "explore", "Base", "--db", db,
+            "--format", "mermaid", *extra])
+        cli_main()
+        return capsys.readouterr().out
+
+    assert diagram() == (
+        'flowchart LR\n'
+        '    n0["demo.py::Base"]\n'
+        '    n1["demo.py::Child"]\n'
+        '    n2["demo.py::build"]\n'
+        '    n1 -->|extends| n0\n'
+        '    n2 -->|calls| n0\n'
+    )
+    limited = diagram("--max-symbols", "1")
+    assert "truncated" in limited
+    assert "build" not in limited and "calls" not in limited
+    assert "extends" in limited
+
+
+def test_mermaid_label_escaping():
+    from litecodegraph.cli import _mermaid_label
+
+    assert _mermaid_label('Convert<u8>["x"]()\n') == (
+        "Convert#60;u8#62;#91;#34;x#34;#93;#40;#41; ")
+
+
 def test_explore_keeps_multiple_kinds_for_the_same_neighbour(tmp_path):
     (tmp_path / "demo.py").write_text(
         "class Base: pass\nclass Child(Base): pass\n")

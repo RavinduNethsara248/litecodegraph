@@ -119,12 +119,19 @@ codegraph callers <symbol> [--db PATH] [--json]
 codegraph blast <target> [--hops N] [--db PATH] [--json]   # default 2 hops
 codegraph search <query> [--db PATH] [--json]
 codegraph show <symbol> [--db PATH] [--json] [--max-chars N] [--limit N] [--max-source-lines N] [--no-source] [--cursor C]
-codegraph explore [<symbol>] [--question TEXT] [--depth N] [--direction both|callers|callees] [--max-chars N] [--max-symbols N] [--max-roots N] [--source none|root] [--max-source-lines N] [--cursor C] [--db PATH] [--json]
+codegraph explore [<symbol>] [--question TEXT] [--depth N] [--direction both|callers|callees] [--max-chars N] [--max-symbols N] [--max-roots N] [--source none|root] [--max-source-lines N] [--cursor C] [--db PATH] [--json | --format mermaid]
 codegraph stats [--db PATH] [--json]
 codegraph watch [--db PATH] <dir> [--interval N] [--once] [--quiet]    # polling reindex
 codegraph export [--format json|graphml] [--db PATH] [--out FILE]
 codegraph diff <before.db> <after.db> [--json]             # call-graph changes
 ```
+
+To share a diagram on GitHub, run
+`codegraph explore run_pipeline --depth 1 --format mermaid` and paste the
+output into a `mermaid` code block. Arrows show the relation and its
+direction, for example from a subclass to its base class. The diagram
+omits unresolved references and edges to symbols outside the current page.
+A `%% Results truncated` comment lists any limits reached.
 
 Symbols can be named three ways — bare (`run`), qualified (`A.run`), or
 full ID (`mod.py::A.run`). An ambiguous bare name is never silently
