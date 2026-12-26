@@ -2607,13 +2607,19 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 qualified = node_text(src, left) \
                     if left.type == "member_expression" else \
                     ".".join(container + (node_text(src, left),))
+                logical = node.type == \
+                    "augmented_assignment_expression" and any(
+                        c.type in ("||=", "??=", "&&=")
+                        for c in node.children)
                 if right is not None and right.type == "class" \
-                        and node.type == "assignment_expression":
+                        and (node.type == "assignment_expression"
+                             or logical):
                     pass  # registered via the class hint below
                 elif right is not None and right.type in (
                         "arrow_function", "function_expression",
                         "generator_function") \
-                        and node.type == "assignment_expression":
+                        and (node.type == "assignment_expression"
+                             or logical):
                     name = qualified.split(".")[-1]
                     local_names.add(name)
                     defined.setdefault(name, []).append(
@@ -2787,13 +2793,18 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         register_generation(
                             child_hint, child_hint_info,
                             node.end_byte)
-            elif node.type == "assignment_expression" \
+            elif node.type in ("assignment_expression",
+                               "augmented_assignment_expression") \
                     and is_top_decl:
                 left = node.child_by_field_name("left")
                 right = node.child_by_field_name("right")
                 if right is not None \
                         and child.id == right.id \
                         and right.type == "class" \
+                        and (node.type == "assignment_expression"
+                             or any(c.type in (
+                                 "||=", "??=", "&&=")
+                                 for c in node.children)) \
                         and left is not None and left.type in (
                             "identifier", "member_expression"):
                     child_hint = node_text(src, left) \
@@ -2934,7 +2945,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             return f"{rel_path}::{top_level[0]}"
         if len(top_level) > 1 or len(candidates) > 1:
             return _unresolved_target(callee, "ambiguous_symbol")
-        if candidates:
+        if candidates or callee in local_names:
+            # Locally bound but no definite callable symbol
+            # (extracted from an unknown source, conditional-
+            # only, logical-uncertain, non-callable): recorded
+            # missing_symbol, never silently dropped or
+            # fabricated.
             return _unresolved_target(callee, "missing_symbol")
         return None
 
@@ -3026,8 +3042,66 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     # name when the module evaluates).
     module_var_names: set[str] = set()
     first_assignment: dict[str, int] = {}
+    conditional_assignment: set[str] = set()
+    # Definite-assignment positions and the last definite
+    # value kind per module name, in scan (textual) order,
+    # plus logical-assignment events: `g ||= arrow` only
+    # definitely stores the arrow when g was definitely
+    # nullish/falsy/unassigned (or already callable);
+    # `g &&= arrow` only when g was definitely truthy.
+    # Otherwise the stored callable is not definite and a
+    # call through g is unresolved, never fabricated.
+    definite_positions: dict[str, list] = {}
+    value_state: dict[str, str] = {}
+    logical_events: list[tuple] = []
 
-    def scan_module_bindings(node: Any) -> None:
+    def value_kind(node: Any) -> str:
+        if node is None:
+            return "unknown"
+        if node.type in ("arrow_function",
+                         "function_expression",
+                         "generator_function", "class"):
+            return "callable"
+        if node.type == "null":
+            return "nullish"
+        if node.type == "identifier" and \
+                node_text(src, node) == "undefined":
+            return "nullish"
+        if node.type == "unary_expression" and any(
+                c.type == "void" for c in node.children):
+            return "nullish"
+        if node.type in ("true", "object", "array",
+                         "new_expression", "regex"):
+            return "truthy"
+        if node.type == "false":
+            return "falsy"
+        if node.type == "number":
+            try:
+                return "falsy" if float(
+                    node_text(src, node).rstrip("n")) == 0 \
+                    else "truthy"
+            except ValueError:
+                return "unknown"
+        if node.type == "string":
+            return "falsy" if node_text(
+                src, node) in ("''", '""') else "truthy"
+        if node.type == "parenthesized_expression":
+            inner = [c for c in node.children
+                     if c.type not in ("(", ")")]
+            return value_kind(inner[0]) if inner else "unknown"
+        return "unknown"
+
+    def scan_module_bindings(node: Any,
+                             conditional: bool = False,
+                             top: bool = False) -> None:
+        # `conditional` = this code may not execute during
+        # module evaluation (an if/loop/switch/try branch, a
+        # ternary/logical right-hand side, a for-of/in head):
+        # an assignment there does not definitely bind the
+        # name, so `if (x) { var f = () => 1; } f();` is
+        # unresolved like the conditional class form
+        # (`if (x) { var W = class {...}; } W.stat();`)
+        # unless an unconditional assignment also binds it.
         if node.type in ("function_declaration",
                          "generator_function_declaration",
                          "function_expression",
@@ -3036,34 +3110,246 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                          "abstract_class_declaration", "class",
                          "internal_module", "module"):
             return
+
+        def record(names: list, pos: int,
+                   is_conditional: bool,
+                   kind: str = "unknown") -> None:
+            for nm in names:
+                if is_conditional:
+                    conditional_assignment.add(nm)
+                    value_state[nm] = "unknown"
+                else:
+                    definite_positions.setdefault(
+                        nm, []).append(pos)
+                    value_state[nm] = kind
+                    if nm not in first_assignment or \
+                            pos < first_assignment[nm]:
+                        first_assignment[nm] = pos
+
         if node.type == "variable_declaration":
             for d in node.children:
                 if d.type != "variable_declarator":
                     continue
-                for nm in pattern_names(
-                        d.child_by_field_name("name")):
-                    module_var_names.add(nm)
-                    if d.child_by_field_name("value") \
-                            is not None and (
-                                nm not in first_assignment
-                                or d.end_byte
-                                < first_assignment[nm]):
-                        first_assignment[nm] = d.end_byte
+                names = pattern_names(
+                    d.child_by_field_name("name"))
+                module_var_names.update(names)
+                val = d.child_by_field_name("value")
+                if val is not None:
+                    record(names, d.end_byte, conditional,
+                           value_kind(val)
+                           if d.child_by_field_name(
+                               "name") is not None
+                           and d.child_by_field_name(
+                               "name").type == "identifier"
+                           else "unknown")
+        elif node.type == "lexical_declaration" and top:
+            # Top-level let/const initializer: the definite
+            # prior value for a later logical assignment.
+            # (Block-scoped lexicals do not bind the module
+            # name and are not recorded.)
+            for d in node.children:
+                if d.type != "variable_declarator":
+                    continue
+                name_node = d.child_by_field_name("name")
+                val = d.child_by_field_name("value")
+                if name_node is not None and \
+                        name_node.type == "identifier" and \
+                        val is not None and not conditional:
+                    nm = node_text(src, name_node)
+                    definite_positions.setdefault(
+                        nm, []).append(d.end_byte)
+                    value_state[nm] = value_kind(val)
         elif node.type == "assignment_expression":
+            left = node.child_by_field_name("left")
+            record(pattern_names(left),
+                   node.end_byte, conditional,
+                   value_kind(
+                       node.child_by_field_name("right"))
+                   if left is not None
+                   and left.type == "identifier"
+                   else "unknown")
+        elif node.type == "augmented_assignment_expression":
+            operator = next((c.type for c in node.children
+                             if c.type.endswith("=")), "")
+            left = node.child_by_field_name("left")
+            names = pattern_names(left)
+            if operator in ("||=", "??=", "&&="):
+                # `g ||= v` / `g ??= v` assign when g is
+                # still the initial undefined/nullish
+                # value, so they bind a pending name;
+                # `g &&= v` may leave it undefined and is
+                # only a conditional binding.  Whether the
+                # right-hand callable is definitely stored
+                # is decided from the prior value state
+                # after the scan (logical_events).
+                if left is not None and \
+                        left.type == "identifier":
+                    logical_events.append((
+                        names[0], operator, node.start_byte,
+                        conditional,
+                        value_state.get(names[0]),
+                        value_kind(node.child_by_field_name(
+                            "right"))))
+                record(names, node.end_byte,
+                       conditional or operator == "&&=",
+                       "callable" if value_kind(
+                           node.child_by_field_name(
+                               "right")) == "callable"
+                       else "unknown")
+            else:
+                # `g += v` rebinds to a non-callable result;
+                # it does not make a pending name usable.
+                for nm in names:
+                    value_state[nm] = "unknown"
+        elif node.type == "update_expression":
             for nm in pattern_names(
-                    node.child_by_field_name("left")):
-                if nm not in first_assignment or \
-                        node.end_byte < first_assignment[nm]:
-                    first_assignment[nm] = node.end_byte
+                    node.child_by_field_name("argument")):
+                value_state[nm] = "unknown"
+        elif node.type == "for_in_statement":
+            left = node.child_by_field_name("left")
+            if left is not None:
+                if left.type in ("lexical_declaration",
+                                 "variable_declaration"):
+                    for d in left.children:
+                        if d.type == "variable_declarator":
+                            record(pattern_names(
+                                d.child_by_field_name("name")),
+                                node.start_byte, True)
+                else:
+                    record(pattern_names(left),
+                           node.start_byte, True)
         for child in node.children:
-            scan_module_bindings(child)
+            child_conditional = conditional
+            if node.type == "if_statement":
+                cond = node.child_by_field_name("condition")
+                if cond is None or child.id != cond.id:
+                    child_conditional = True
+            elif node.type == "while_statement":
+                cond = node.child_by_field_name("condition")
+                if cond is None or child.id != cond.id:
+                    child_conditional = True
+            elif node.type == "for_statement":
+                body = node.child_by_field_name("body")
+                update = node.child_by_field_name("update")
+                if child.id in (body.id if body else -1,
+                                update.id if update else -1):
+                    child_conditional = True
+            elif node.type == "for_in_statement":
+                right = node.child_by_field_name("right")
+                if right is None or child.id != right.id:
+                    child_conditional = True
+            elif node.type == "switch_statement":
+                value = node.child_by_field_name("value")
+                if value is None or child.id != value.id:
+                    child_conditional = True
+            elif node.type == "try_statement":
+                finalizer = node.child_by_field_name(
+                    "finalizer")
+                if finalizer is None or \
+                        child.id != finalizer.id:
+                    child_conditional = True
+            elif node.type == "ternary_expression":
+                cond = node.child_by_field_name("condition")
+                if cond is None or child.id != cond.id:
+                    child_conditional = True
+            elif node.type == "binary_expression" and any(
+                    c.type in ("&&", "||", "??")
+                    for c in node.children):
+                operands = [c for c in node.children
+                            if c.type not in ("&&", "||", "??")]
+                if operands and child.id != operands[0].id:
+                    child_conditional = True
+            elif node.type == \
+                    "augmented_assignment_expression" and any(
+                        c.type in ("||=", "??=", "&&=")
+                        for c in node.children):
+                right = node.child_by_field_name("right")
+                if right is not None and child.id == right.id:
+                    child_conditional = True
+            elif node.type in ("assignment_pattern",
+                               "object_assignment_pattern"):
+                # A destructuring default only evaluates
+                # when the extracted value is undefined.
+                right = node.child_by_field_name("right")
+                if right is not None and child.id == right.id:
+                    child_conditional = True
+            child_top = top and node.type in (
+                "program", "export_statement",
+                "ambient_declaration")
+            scan_module_bindings(child, child_conditional,
+                                 child_top)
 
-    scan_module_bindings(tree.root_node)
+    scan_module_bindings(tree.root_node, top=True)
     for nm in module_var_names | pending_assignment:
         if nm in first_assignment:
             note_bound(nm, first_assignment[nm])
         elif nm not in module_not_yet_bound:
             module_not_yet_bound[nm] = never_bound
+    # Names bound only by conditional assignments: an
+    # immediate use is not-yet-bound (never_bound above, for
+    # var/pending names) and a deferred bare call is
+    # likewise unresolved, matching a conditional class
+    # generation, whose members never resolve.  A hoisted
+    # function or an unconditional top-level binding of the
+    # same name makes the name usable regardless.
+    conditional_only_names = {
+        nm for nm in conditional_assignment
+        if nm not in first_assignment
+        and nm not in module_hoisted_functions
+        and module_not_yet_bound.get(nm, never_bound)
+        >= never_bound}
+    # Logical-assignment storage that is not definite (see
+    # logical_events above): the right-hand callable may
+    # never be stored, so the name is not a definite
+    # callable/class symbol.
+    logical_uncertain_names: set[str] = set()
+    for nm, operator, pos, was_conditional, prior, rhs \
+            in logical_events:
+        if was_conditional or rhs != "callable" or \
+                nm in module_hoisted_functions:
+            continue
+        if prior is None:
+            prior = "unassigned" if (
+                nm in module_var_names
+                or nm in pending_assignment) and not any(
+                    p < pos for p in
+                    definite_positions.get(nm, [])) \
+                else "unknown"
+        if operator == "||=":
+            definite = prior in ("nullish", "falsy",
+                                 "unassigned", "callable")
+        elif operator == "??=":
+            definite = prior in ("nullish", "unassigned",
+                                 "callable")
+        else:  # &&=
+            definite = prior in ("truthy", "callable")
+        if not definite:
+            logical_uncertain_names.add(nm)
+    # A conditional-only or logical-uncertain name is not a
+    # definite symbol: drop its symbol/defined entries so
+    # same-file and cross-file uses land unresolved instead
+    # of edging to a binding that may never exist.  The
+    # name stays in local_names so the use is recorded.
+    indefinite_names = conditional_only_names | \
+        logical_uncertain_names
+    if indefinite_names:
+        local_names.update(indefinite_names)
+        symbols[:] = [
+            s for s in symbols
+            if not any(
+                s[0] == f"{rel_path}::{nm}"
+                or s[0].startswith(f"{rel_path}::{nm}.")
+                for nm in indefinite_names)]
+        for nm in indefinite_names:
+            if nm in defined:
+                defined[nm] = [q for q in defined[nm]
+                               if q != nm
+                               and not q.startswith(nm + ".")]
+                if not defined[nm]:
+                    del defined[nm]
+            defined_classes.discard(nm)
+            if nm in _JS_MEMBER_KINDS.get(rel_path, {}):
+                _JS_MEMBER_KINDS[rel_path][nm] = None
 
     def declared_names(stmts: list) -> set:
         # Block-scoped names declared directly in a statement
@@ -3308,8 +3594,44 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     return parent.start_byte
                 if right is None or cur.id != right.id:
                     return None
+                if left is not None and left.type in (
+                        "object_pattern", "array_pattern") \
+                        and ((getter and stage in (
+                            "method_container",
+                            "container_method_container"))
+                             or stage in (
+                                 "iterator",
+                                 "container_iterator")):
+                    # Destructuring extraction consumes the
+                    # source: getters fire, iterators advance.
+                    return parent.start_byte
                 cur = parent
                 continue
+            if pt == "variable_declarator":
+                value = parent.child_by_field_name("value")
+                name_node = parent.child_by_field_name("name")
+                if value is not None and cur.id == value.id \
+                        and name_node is not None \
+                        and name_node.type in (
+                            "object_pattern", "array_pattern") \
+                        and ((getter and stage in (
+                            "method_container",
+                            "container_method_container"))
+                             or stage in (
+                                 "iterator",
+                                 "container_iterator")):
+                    return parent.start_byte
+                return None
+            if pt == "for_in_statement":
+                right = parent.child_by_field_name("right")
+                if right is not None and cur.id == right.id \
+                        and stage in ("iterator",
+                                      "container_iterator") \
+                        and any(c.type == "of"
+                                for c in parent.children):
+                    # for-of consumes the iterator.
+                    return parent.start_byte
+                return None
             if pt in ("array", "object"):
                 if stage in ("fn", "gen", "iterator",
                              "method_container"):
@@ -3324,6 +3646,14 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 cur = parent
                 continue
             if pt == "spread_element":
+                if (getter and stage in (
+                        "method_container",
+                        "container_method_container")) \
+                        or stage in ("iterator",
+                                     "container_iterator"):
+                    # Spread copies properties (getters fire)
+                    # or consumes an iterator.
+                    return parent.start_byte
                 cur = parent
                 continue
             if pt in ("member_expression",
@@ -3496,17 +3826,45 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     bound_instances: dict[str, list[tuple]] = {}
     class_bases: dict[str, str] = {}
     alias_bindings: list[tuple] = []
+    # Deferred binding jobs (destructuring extraction from a
+    # stored container, rest/spread copies, for-of element
+    # extraction): processed to a fixpoint after direct
+    # bindings and aliases are known, so extraction through
+    # an alias/rest/spread chain still denotes the stored
+    # callable.  Symbol candidates are module-level names
+    # bound to a callable by such a job (or a logical
+    # assignment) that collect() could not see directly.
+    binding_jobs: list[tuple] = []
+    symbol_candidates: list[tuple] = []
 
     def bind_callable(path: str, effective: int, node: Any,
                       kind: str = "function") -> None:
-        if path:
-            bound_callables.setdefault(path, []).append(
-                (effective, node, kind))
+        if not path:
+            return
+        entries = bound_callables.setdefault(path, [])
+        if not any(eff == effective and n.id == node.id
+                   and k == kind for eff, n, k in entries):
+            entries.append((effective, node, kind))
+
+    def _key_name(node: Any) -> Optional[str]:
+        if node is None:
+            return None
+        # Plain, quoted, and computed literal keys:
+        # f, 'f', ['f'], [Symbol.iterator].
+        return node_text(src, node).strip("[]\"' ")
+
+    def _method_kind(node: Any) -> str:
+        if any(c.type == "get" for c in node.children):
+            return "getter"
+        if any(c.type == "set" for c in node.children):
+            return "setter"
+        return "function"
 
     def expr_path(node: Any) -> Optional[str]:
         if node is None:
             return None
-        if node.type == "identifier":
+        if node.type in ("identifier",
+                         "shorthand_property_identifier"):
             return node_text(src, node)
         if node.type in ("member_expression",
                          "subscript_expression"):
@@ -3561,6 +3919,9 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                             "call_expression",
                             "new_expression"):
             alias_bindings.append((path, effective, value))
+        elif value.type == "method_definition":
+            bind_callable(path, effective, value,
+                          _method_kind(value))
         elif value.type == "object":
             for pair in value.children:
                 if pair.type == "pair":
@@ -3568,33 +3929,78 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     val = pair.child_by_field_name("value")
                     if key is not None:
                         register_value(
-                            f"{path}."
-                            f"{node_text(src, key).strip(chr(34)+chr(39))}",
+                            f"{path}.{_key_name(key)}",
                             effective, val)
                 elif pair.type == "method_definition":
                     name_node = pair.child_by_field_name("name")
                     if name_node is not None:
-                        kind = "getter" if any(
-                            c.type == "get"
-                            for c in pair.children) else \
-                            "setter" if any(
-                                c.type == "set"
-                                for c in pair.children) \
-                            else "function"
                         bind_callable(
-                            f"{path}.{node_text(src, name_node)}",
-                            effective, pair, kind)
+                            f"{path}.{_key_name(name_node)}",
+                            effective, pair,
+                            _method_kind(pair))
+                elif pair.type == \
+                        "shorthand_property_identifier":
+                    nm = node_text(src, pair)
+                    alias_bindings.append(
+                        (f"{path}.{nm}", effective, pair))
+                elif pair.type == "spread_element":
+                    inner = [c for c in pair.children
+                             if c.type != "..."]
+                    if inner:
+                        binding_jobs.append((
+                            "spread_obj", path, inner[0],
+                            effective))
         elif value.type == "array":
             elems = [c for c in value.children
                      if c.type not in ("[", "]", ",")]
             for idx, elem in enumerate(elems):
-                register_value(f"{path}.{idx}", effective, elem)
+                if elem.type == "spread_element":
+                    inner = [c for c in elem.children
+                             if c.type != "..."]
+                    if inner:
+                        binding_jobs.append((
+                            "spread_arr", path, inner[0],
+                            idx, effective))
+                else:
+                    register_value(f"{path}.{idx}",
+                                   effective, elem)
 
     def collect_bindings(node: Any,
                          container: tuple = (),
-                         class_start: Optional[int] = None) -> None:
+                         class_start: Optional[int] = None,
+                         is_top: bool = False,
+                         namespace_body: bool = False) -> None:
         child_container = container
         child_class_start = class_start
+        if node.type in ("function_declaration",
+                         "generator_function_declaration",
+                         "function_expression",
+                         "generator_function",
+                         "arrow_function",
+                         "method_definition"):
+            # Destructuring parameters extract from the
+            # argument at each call site:
+            # function g({f}) { f(); } g(o);
+            params = node.child_by_field_name("parameters")
+            slots = [c for c in params.children
+                     if c.type not in ("(", ")", ",")] \
+                if params is not None else []
+            for idx, slot in enumerate(slots):
+                pattern = slot
+                if slot.type in ("required_parameter",
+                                 "optional_parameter"):
+                    pattern = slot.child_by_field_name(
+                        "pattern") or slot
+                if pattern.type in (
+                        "assignment_pattern",
+                        "object_assignment_pattern"):
+                    pattern = pattern.child_by_field_name(
+                        "left")
+                if pattern is not None and pattern.type in (
+                        "object_pattern", "array_pattern"):
+                    binding_jobs.append((
+                        "param", pattern, idx, node,
+                        container))
         if node.type in ("internal_module", "module"):
             parts = namespace_parts(node)
             if parts:
@@ -3645,17 +4051,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                                   if c.type in (
                                       "property_identifier",
                                       "private_property_identifier",
+                                      "computed_property_name",
                                       "identifier")), None)
             if name_node is not None:
-                name = node_text(src, name_node)
+                name = _key_name(name_node)
                 if node.type == "method_definition":
-                    kind = "getter" if any(
-                        c.type == "get"
-                        for c in node.children) else \
-                        "setter" if any(
-                            c.type == "set"
-                            for c in node.children) \
-                        else "function"
+                    kind = _method_kind(node)
                     # Static methods/getters are installed
                     # before static blocks/fields evaluate,
                     # regardless of textual order in the body.
@@ -3690,47 +4091,14 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         "array"):
                     child_container = container + (name,)
             elif name_node is not None and val_node is not None:
-                # Destructured callable: const [f] = [arrow],
-                # const {f: g} = {f: arrow}.
-                if name_node.type == "array_pattern" \
-                        and val_node.type == "array":
-                    pats = [c for c in name_node.children
-                            if c.type not in ("[", "]", ",")]
-                    elems = [c for c in val_node.children
-                             if c.type not in ("[", "]", ",")]
-                    for pat, elem in zip(pats, elems):
-                        for nm in pattern_names(pat):
-                            register_value(nm, node.end_byte,
-                                           elem)
-                elif name_node.type == "object_pattern" \
-                        and val_node.type == "object":
-                    pairs = {}
-                    for pair in val_node.children:
-                        if pair.type == "pair":
-                            key = pair.child_by_field_name(
-                                "key")
-                            if key is not None:
-                                pairs[node_text(
-                                    src, key).strip("\"'")] = \
-                                    pair.child_by_field_name(
-                                        "value")
-                    for pat in name_node.children:
-                        if pat.type == "pair_pattern":
-                            key = pat.child_by_field_name("key")
-                            if key is not None:
-                                for nm in pattern_names(
-                                        pat.child_by_field_name(
-                                            "value")):
-                                    register_value(
-                                        nm, node.end_byte,
-                                        pairs.get(node_text(
-                                            src, key).strip(
-                                                "\"'")))
-                        elif pat.type == \
-                                "shorthand_property_identifier_pattern":
-                            nm = node_text(src, pat)
-                            register_value(nm, node.end_byte,
-                                           pairs.get(nm))
+                # Destructuring extraction, from a literal or
+                # a stored container alike: const [f] =
+                # [arrow], const {f: g} = o, const {...rest}
+                # = o.  Deferred as a job so the stored
+                # container's members are known.
+                binding_jobs.append((
+                    "pattern", name_node, val_node,
+                    node.end_byte, container, is_top))
         elif node.type == "assignment_expression":
             left = node.child_by_field_name("left")
             right = node.child_by_field_name("right")
@@ -3739,13 +4107,99 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 register_value(path, node.end_byte, right)
                 child_container = tuple(path.split("."))
             elif left is not None and right is not None:
-                for nm in pattern_names(left):
-                    register_value(nm, node.end_byte, right)
+                binding_jobs.append((
+                    "pattern", left, right, node.end_byte,
+                    container, is_top))
+        elif node.type == "augmented_assignment_expression" \
+                and any(c.type in ("||=", "??=", "&&=")
+                        for c in node.children):
+            # Logical-assignment stored callable, incl. the
+            # member form: g ||= arrow, o.f ??= arrow.  The
+            # right-hand side is treated as stored even
+            # though short-circuiting might skip it
+            # (conservative for invocation tracking).
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            path = expr_path(left)
+            if path is not None and right is not None:
+                register_value(path, node.end_byte, right)
+                child_container = tuple(path.split("."))
+                if is_top and "." not in path and \
+                        right.type in (
+                            "arrow_function",
+                            "function_expression",
+                            "generator_function", "class"):
+                    symbol_candidates.append((
+                        path, right,
+                        "class" if right.type == "class"
+                        else "function"))
+        elif node.type == "for_in_statement":
+            # for (const g of arr) g(); for (const {f} of
+            # xs) f(); — the loop binding denotes an element
+            # of the iterated value.
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if left is not None and right is not None and \
+                    any(c.type == "of" for c in node.children):
+                if left.type in ("lexical_declaration",
+                                 "variable_declaration"):
+                    for d in left.children:
+                        if d.type == "variable_declarator":
+                            local_names.update(pattern_names(
+                                d.child_by_field_name("name")))
+                            binding_jobs.append((
+                                "element",
+                                d.child_by_field_name("name"),
+                                right, right.end_byte,
+                                container, False))
+                else:
+                    local_names.update(pattern_names(left))
+                    binding_jobs.append((
+                        "element", left, right,
+                        right.end_byte, container, False))
         for child in node.children:
+            # Addressable top-level scope, mirroring
+            # collect(): program statements, export/ambient
+            # wrappers, declaration wrappers, a namespace
+            # body, and a top-level expression statement.
+            child_is_top = False
+            child_namespace_body = False
+            if node.type == "program":
+                child_is_top = True
+            elif node.type in ("export_statement",
+                               "ambient_declaration",
+                               "expression_statement",
+                               "sequence_expression",
+                               "assignment_expression",
+                               "lexical_declaration",
+                               "variable_declaration"):
+                child_is_top = is_top
+            elif node.type == "statement_block" \
+                    and namespace_body:
+                child_is_top = True
+            elif node.type in ("internal_module", "module") \
+                    and is_top \
+                    and namespace_parts(node) \
+                    and child.type == "statement_block":
+                child_namespace_body = True
             collect_bindings(child, child_container,
-                             child_class_start)
+                             child_class_start, child_is_top,
+                             child_namespace_body)
 
     collect_bindings(tree.root_node)
+
+    def class_chain(path: str) -> list:
+        # A class and its known bases, nearest first, so an
+        # inherited static/instance member or getter denotes
+        # the base generation's callable.
+        chain = []
+        seen = set()
+        cur: Optional[str] = path
+        while cur and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            cur = class_bases.get(cur)
+        return chain
 
     def resolve_callable(expr: Any,
                          call_pos: Optional[int]) -> list:
@@ -3810,12 +4264,16 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     obj.child_by_field_name("constructor"))
                 prop = _prop_name(expr)
                 if ctor_path is not None and prop is not None:
-                    entries = bound_callables.get(
-                        f"{ctor_path}.{prop}", [])
-                    return [(node, kind)
-                            for eff, node, kind in entries
-                            if call_pos is None
-                            or eff <= call_pos]
+                    out = []
+                    for base in class_chain(ctor_path):
+                        for cand in (f"{base}.{prop}",
+                                     f"{base}.prototype.{prop}"):
+                            out.extend(
+                                (node, kind) for eff, node, kind
+                                in bound_callables.get(cand, [])
+                                if call_pos is None
+                                or eff <= call_pos)
+                    return out
                 return []
         path = expr_path(expr)
         if path is None:
@@ -3825,73 +4283,918 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                   if call_pos is None or eff <= call_pos]
         if usable:
             return usable
-        # Instance member: a = new A(); a.f()
         obj_path, sep, prop = path.rpartition(".")
         if sep:
+            # Inherited static member: class B extends A;
+            # B.f() denotes A.f.
+            for base in class_chain(obj_path)[1:]:
+                usable.extend(
+                    (node, kind) for eff, node, kind in
+                    bound_callables.get(f"{base}.{prop}", [])
+                    if call_pos is None or eff <= call_pos)
+            # Instance member: a = new A(); a.f(), including
+            # inherited and A.prototype.f forms.
             for eff, class_path in bound_instances.get(
                     obj_path, []):
                 if call_pos is None or eff <= call_pos:
-                    usable.extend(
-                        (node, kind) for e2, node, kind in
-                        bound_callables.get(
-                            f"{class_path}.{prop}", [])
-                        if call_pos is None
-                        or e2 <= call_pos)
-        return usable
+                    for base in class_chain(class_path):
+                        for cand in (
+                                f"{base}.{prop}",
+                                f"{base}.prototype.{prop}"):
+                            usable.extend(
+                                (node, kind)
+                                for e2, node, kind in
+                                bound_callables.get(cand, [])
+                                if call_pos is None
+                                or e2 <= call_pos)
+        seen_ids = set()
+        deduped = []
+        for node, kind in usable:
+            if (node.id, kind) not in seen_ids:
+                seen_ids.add((node.id, kind))
+                deduped.append((node, kind))
+        return deduped
 
-    # Aliases and iterator bindings, resolved after all
-    # direct bindings are known.
-    for path, effective, value in alias_bindings:
-        for node, kind in resolve_callable(value, effective):
-            bind_callable(path, effective, node, kind)
-        if value.type == "new_expression":
-            ctor_path = expr_path(
-                value.child_by_field_name("constructor"))
-            if ctor_path is not None:
-                bound_instances.setdefault(path, []).append(
-                    (effective, ctor_path))
-        source_path = expr_path(value)
-        if source_path is not None:
-            # Class/object alias: const B = A; B.f() denotes
-            # A.f.  Instance alias likewise.
-            for other, entries in list(
-                    bound_callables.items()):
-                if other.startswith(source_path + "."):
-                    for eff, node, kind in entries:
-                        if eff <= effective:
-                            bind_callable(
-                                path + other[len(source_path):],
-                                effective, node, kind)
+    # Stored-container roots: a value that destructuring,
+    # spread/rest, for-of, or consumption may extract from.
+    # A root is ("path", "o.f"), ("expr", literal node),
+    # ("instance", "A"), ("iterator", generator node),
+    # ("values", roots) for Object.values/entries, or
+    # ("array_from", roots).  Extraction binds the target
+    # to the source member's callable nodes (never a
+    # getter/setter: reading a property invokes the getter
+    # and yields its return value, recorded as consumption
+    # in scan_call_sites, not as the extracted callable).
+    def entries_of_path(path: str, pos: int) -> list:
+        direct = [(n, k) for eff, n, k in
+                  bound_callables.get(path, [])
+                  if eff <= pos]
+        if direct:
+            return direct
+        obj_path, sep, prop = path.rpartition(".")
+        out = []
+        if sep:
+            for base in class_chain(obj_path)[1:]:
+                out.extend(
+                    (n, k) for eff, n, k in
+                    bound_callables.get(f"{base}.{prop}", [])
+                    if eff <= pos)
             for eff, class_path in bound_instances.get(
-                    source_path, []):
-                if eff <= effective:
-                    bound_instances.setdefault(
-                        path, []).append(
-                            (effective, class_path))
-        # Iterator alias: const it = gen() / Reflect.apply(gen)
-        gen_nodes = []
-        if value.type == "call_expression":
-            func = value.child_by_field_name("function")
-            args_node = value.child_by_field_name("arguments")
+                    obj_path, []):
+                if eff <= pos:
+                    for base in class_chain(class_path):
+                        for cand in (
+                                f"{base}.{prop}",
+                                f"{base}.prototype.{prop}"):
+                            out.extend(
+                                (n, k) for e2, n, k in
+                                bound_callables.get(cand, [])
+                                if e2 <= pos)
+        seen = set()
+        deduped = []
+        for n, k in out:
+            if (n.id, k) not in seen:
+                seen.add((n.id, k))
+                deduped.append((n, k))
+        return deduped
+
+    def _slots(node: Any) -> list:
+        # Array/array-pattern slots, holes as None.
+        slots: list = []
+        cur = None
+        for c in node.children:
+            if c.type in ("[", "]"):
+                continue
+            if c.type == ",":
+                slots.append(cur)
+                cur = None
+            else:
+                cur = c
+        if cur is not None:
+            slots.append(cur)
+        return slots
+
+    def roots_of_expr(expr: Any, pos: int) -> list:
+        if expr is None:
+            return []
+        if expr.type in ("parenthesized_expression",
+                         "as_expression",
+                         "satisfies_expression",
+                         "non_null_expression",
+                         "instantiation_expression"):
+            inner = [c for c in expr.children
+                     if c.type not in ("(", ")", "as",
+                                       "satisfies", "!")]
+            return roots_of_expr(inner[0], pos) if inner \
+                else []
+        if expr.type == "sequence_expression":
+            operands = [c for c in expr.children
+                        if c.type != ","]
+            return roots_of_expr(operands[-1], pos) \
+                if operands else []
+        if expr.type == "ternary_expression":
+            out = []
+            for field in ("consequence", "alternative"):
+                out.extend(roots_of_expr(
+                    expr.child_by_field_name(field), pos))
+            return out
+        if expr.type == "binary_expression" and any(
+                c.type in ("&&", "||", "??")
+                for c in expr.children):
+            out = []
+            for c in expr.children:
+                if c.type not in ("&&", "||", "??"):
+                    out.extend(roots_of_expr(c, pos))
+            return out
+        if expr.type in ("assignment_expression",
+                         "augmented_assignment_expression"):
+            out = roots_of_expr(
+                expr.child_by_field_name("right"), pos)
+            left_path = expr_path(
+                expr.child_by_field_name("left"))
+            if left_path is not None:
+                out.append(("path", left_path))
+            return out
+        if expr.type == "await_expression":
+            inner = [c for c in expr.children
+                     if c.type != "await"]
+            return roots_of_expr(inner[0], pos) if inner \
+                else []
+        if expr.type == "call_expression":
+            func = expr.child_by_field_name("function")
+            args_node = expr.child_by_field_name("arguments")
             args = [c for c in args_node.children
                     if c.type not in ("(", ")", ",")] \
                 if args_node is not None else []
             if func is not None and func.type in (
                     "member_expression",
-                    "subscript_expression") \
-                    and _prop_name(func) in (
-                        "apply", "construct") \
-                    and node_text(
-                        src, func.child_by_field_name(
-                            "object")) == "Reflect" and args:
-                gen_nodes = resolve_callable(args[0], effective)
-            elif func is not None:
-                gen_nodes = resolve_callable(func, effective)
-        for node, _kind in gen_nodes:
-            if node.type in ("generator_function",
-                             "generator_function_declaration"):
-                bound_iterators.setdefault(path, []).append(
-                    (effective, node))
+                    "subscript_expression"):
+                obj = func.child_by_field_name("object")
+                obj_text = node_text(src, obj) \
+                    if obj is not None else ""
+                prop = _prop_name(func)
+                if obj_text == "Object" and prop in (
+                        "values", "entries") and args:
+                    return [("values",
+                             roots_of_expr(args[0], pos))]
+                if obj_text == "Array" and prop == "from" \
+                        and args:
+                    return [("array_from",
+                             roots_of_expr(args[0], pos))]
+                if prop == "bind":
+                    return roots_of_expr(obj, pos)
+                if obj_text == "Reflect" and prop in (
+                        "apply", "construct") and args:
+                    return [("iterator", n) for n, _k in
+                            resolve_callable(args[0], pos)
+                            if n.type in (
+                                "generator_function",
+                                "generator_function_declaration")]
+            if func is not None:
+                gens = [n for n, _k in
+                        resolve_callable(func, pos)
+                        if n.type in (
+                            "generator_function",
+                            "generator_function_declaration")]
+                if gens:
+                    return [("iterator", n) for n in gens]
+            return []
+        if expr.type == "new_expression":
+            ctor_path = expr_path(
+                expr.child_by_field_name("constructor"))
+            return [("instance", ctor_path)] \
+                if ctor_path is not None else []
+        if expr.type in ("object", "array", "class",
+                         "arrow_function",
+                         "function_expression",
+                         "generator_function",
+                         "method_definition"):
+            return [("expr", expr)]
+        path = expr_path(expr)
+        if path is not None:
+            return [("path", path)]
+        if expr.type in ("member_expression",
+                         "subscript_expression"):
+            prop = _prop_name(expr)
+            if prop is not None:
+                out = []
+                for root in roots_of_expr(
+                        expr.child_by_field_name("object"),
+                        pos):
+                    out.extend(member_roots(root, prop, pos))
+                return out
+        return []
+
+    def entries_of_root(root: tuple, pos: int) -> list:
+        kind, val = root
+        if kind == "path":
+            return entries_of_path(val, pos)
+        if kind == "instance":
+            return entries_of_path(val, pos)
+        if kind == "iterator":
+            return [(val, "iterator")]
+        if kind == "expr":
+            if val.type in ("arrow_function",
+                            "function_expression",
+                            "generator_function"):
+                return [(val, "function")]
+            if val.type == "method_definition":
+                return [(val, _method_kind(val))]
+            if val.type == "class":
+                return class_callable_nodes(val)
+            return resolve_callable(val, pos)
+        return []
+
+    def member_roots(root: tuple, key: str, pos: int) -> list:
+        kind, val = root
+        if kind == "path":
+            return [("path", f"{val}.{key}")]
+        if kind == "instance":
+            return [("path", f"{val}.{key}")]
+        if kind == "values":
+            out = []
+            for sub in val:
+                for mroots in all_member_roots(
+                        sub, pos).values():
+                    out.extend(mroots)
+            return out
+        if kind == "array_from":
+            out = []
+            for sub in val:
+                out.extend(element_roots(sub, pos))
+            return out
+        if kind != "expr":
+            return []
+        if val.type == "object":
+            out = []
+            for pair in val.children:
+                if pair.type == "pair":
+                    k = pair.child_by_field_name("key")
+                    if k is not None and \
+                            _key_name(k) == key:
+                        out.extend(roots_of_expr(
+                            pair.child_by_field_name("value"),
+                            pos))
+                elif pair.type == "method_definition":
+                    name_node = pair.child_by_field_name(
+                        "name")
+                    if name_node is not None and \
+                            _key_name(name_node) == key:
+                        out.append(("expr", pair))
+                elif pair.type == \
+                        "shorthand_property_identifier" \
+                        and node_text(src, pair) == key:
+                    out.append(("path", key))
+                elif pair.type == "spread_element":
+                    inner = [c for c in pair.children
+                             if c.type != "..."]
+                    if inner:
+                        for sub in roots_of_expr(
+                                inner[0], pos):
+                            out.extend(member_roots(
+                                sub, key, pos))
+            return out
+        if val.type == "array":
+            if not key.isdigit():
+                return []
+            idx = int(key)
+            slots = _slots(val)
+            out = []
+            for i, slot in enumerate(slots):
+                if slot is None:
+                    continue
+                if slot.type == "spread_element":
+                    if i <= idx:
+                        inner = [c for c in slot.children
+                                 if c.type != "..."]
+                        if inner:
+                            for sub in roots_of_expr(
+                                    inner[0], pos):
+                                out.extend(element_roots(
+                                    sub, pos))
+                elif i == idx:
+                    out.extend(roots_of_expr(slot, pos))
+            return out
+        if val.type == "class":
+            out = []
+            body = next((c for c in val.children
+                         if c.type == "class_body"), None)
+            if body is not None:
+                for member in body.children:
+                    name_node = member.child_by_field_name(
+                        "name")
+                    if name_node is None or \
+                            _key_name(name_node) != key:
+                        continue
+                    if member.type == "method_definition":
+                        out.append(("expr", member))
+                    elif member.type in (
+                            "field_definition",
+                            "public_field_definition"):
+                        out.extend(roots_of_expr(
+                            member.child_by_field_name(
+                                "value"), pos))
+            return out
+        out = []
+        for sub in roots_of_expr(val, pos):
+            if sub != root:
+                out.extend(member_roots(sub, key, pos))
+        return out
+
+    def all_member_roots(root: tuple, pos: int) -> dict:
+        kind, val = root
+        out: dict = {}
+
+        def add(key: str, roots: list) -> None:
+            if roots:
+                out.setdefault(key, []).extend(roots)
+
+        if kind in ("path", "instance"):
+            prefixes = [val]
+            if kind == "path":
+                prefixes.extend(class_chain(val)[1:])
+                for eff, class_path in bound_instances.get(
+                        val, []):
+                    if eff <= pos:
+                        prefixes.extend(
+                            class_chain(class_path))
+            keys = set()
+            for prefix in prefixes:
+                for registry in (bound_callables,
+                                 bound_instances,
+                                 bound_iterators):
+                    for other in registry:
+                        if other.startswith(prefix + "."):
+                            keys.add(other[
+                                len(prefix) + 1:].split(
+                                    ".")[0])
+            for key in keys:
+                add(key, member_roots(root, key, pos))
+            return out
+        if kind == "values":
+            idx = 0
+            for sub in val:
+                for mroots in all_member_roots(
+                        sub, pos).values():
+                    add(str(idx), mroots)
+                    idx += 1
+            return out
+        if kind == "array_from":
+            idx = 0
+            for sub in val:
+                for eroot in element_roots(sub, pos):
+                    add(str(idx), [eroot])
+                    idx += 1
+            return out
+        if kind != "expr":
+            return out
+        if val.type == "object":
+            for pair in val.children:
+                if pair.type == "pair":
+                    k = pair.child_by_field_name("key")
+                    if k is not None:
+                        add(_key_name(k), roots_of_expr(
+                            pair.child_by_field_name("value"),
+                            pos))
+                elif pair.type == "method_definition":
+                    name_node = pair.child_by_field_name(
+                        "name")
+                    if name_node is not None:
+                        add(_key_name(name_node),
+                            [("expr", pair)])
+                elif pair.type == \
+                        "shorthand_property_identifier":
+                    nm = node_text(src, pair)
+                    add(nm, [("path", nm)])
+                elif pair.type == "spread_element":
+                    inner = [c for c in pair.children
+                             if c.type != "..."]
+                    if inner:
+                        for sub in roots_of_expr(
+                                inner[0], pos):
+                            for key, mroots in \
+                                    all_member_roots(
+                                        sub, pos).items():
+                                add(key, mroots)
+            return out
+        if val.type == "array":
+            idx = 0
+            for slot in _slots(val):
+                if slot is None:
+                    idx += 1
+                elif slot.type == "spread_element":
+                    inner = [c for c in slot.children
+                             if c.type != "..."]
+                    if inner:
+                        for sub in roots_of_expr(
+                                inner[0], pos):
+                            for eroot in element_roots(
+                                    sub, pos):
+                                add(str(idx), [eroot])
+                                idx += 1
+                else:
+                    add(str(idx), roots_of_expr(slot, pos))
+                    idx += 1
+            return out
+        if val.type == "class":
+            body = next((c for c in val.children
+                         if c.type == "class_body"), None)
+            if body is not None:
+                for member in body.children:
+                    name_node = member.child_by_field_name(
+                        "name")
+                    if name_node is not None:
+                        add(_key_name(name_node),
+                            member_roots(
+                                root, _key_name(name_node),
+                                pos))
+            return out
+        return out
+
+    def element_roots(root: tuple, pos: int) -> list:
+        kind, val = root
+        if kind == "values":
+            out = []
+            for sub in val:
+                for mroots in all_member_roots(
+                        sub, pos).values():
+                    out.extend(mroots)
+            return out
+        if kind == "array_from":
+            out = []
+            for sub in val:
+                out.extend(element_roots(sub, pos))
+            return out
+        if kind == "expr" and val.type == "array":
+            out = []
+            for slot in _slots(val):
+                if slot is None:
+                    continue
+                if slot.type == "spread_element":
+                    inner = [c for c in slot.children
+                             if c.type != "..."]
+                    if inner:
+                        for sub in roots_of_expr(
+                                inner[0], pos):
+                            out.extend(element_roots(
+                                sub, pos))
+                else:
+                    out.extend(roots_of_expr(slot, pos))
+            return out
+        members = all_member_roots(root, pos)
+        out = []
+        for key in sorted(
+                (k for k in members if k.isdigit()),
+                key=int):
+            out.extend(members[key])
+        return out
+
+    def iterator_nodes_of_root(root: tuple, pos: int) -> list:
+        kind, val = root
+        if kind == "iterator":
+            return [val]
+        if kind == "path":
+            return [n for eff, n in
+                    bound_iterators.get(val, [])
+                    if eff <= pos]
+        if kind == "expr":
+            out = []
+            for sub in roots_of_expr(val, pos):
+                out.extend(iterator_nodes_of_root(sub, pos))
+            return out
+        return []
+
+    def iterator_nodes_of_expr(expr: Any, pos: int) -> list:
+        out = []
+        for root in roots_of_expr(expr, pos):
+            out.extend(iterator_nodes_of_root(root, pos))
+        return out
+
+    def copy_root_to_target(target: str, root: tuple,
+                            effective: int, depth: int = 0,
+                            visited: Optional[set] = None,
+                            source_pos: Optional[int] = None
+                            ) -> None:
+        # effective = when the target binding is usable;
+        # source_pos = when the source value is read (they
+        # differ for destructuring parameters: read at the
+        # call site, usable inside the body).
+        src_pos = effective if source_pos is None \
+            else source_pos
+        if visited is None:
+            visited = set()
+        marker = (target, root[0],
+                  root[1] if isinstance(root[1], str)
+                  else getattr(root[1], "id", id(root[1])))
+        if marker in visited:
+            return
+        visited.add(marker)
+        for node, kind in entries_of_root(root, src_pos):
+            if kind not in ("getter", "setter", "iterator"):
+                bind_callable(target, effective, node, kind)
+        if root[0] == "path":
+            for eff, node in bound_iterators.get(
+                    root[1], []):
+                if eff <= src_pos and (
+                        effective, node) not in \
+                        bound_iterators.get(target, []):
+                    bound_iterators.setdefault(
+                        target, []).append((effective, node))
+            for eff, class_path in bound_instances.get(
+                    root[1], []):
+                if eff <= src_pos and (
+                        effective, class_path) not in \
+                        bound_instances.get(target, []):
+                    bound_instances.setdefault(
+                        target, []).append(
+                            (effective, class_path))
+        elif root[0] == "instance":
+            if (effective, root[1]) not in \
+                    bound_instances.get(target, []):
+                bound_instances.setdefault(target, []).append(
+                    (effective, root[1]))
+        if depth >= 3:
+            return
+        for key, mroots in all_member_roots(
+                root, src_pos).items():
+            for mroot in mroots:
+                copy_root_to_target(
+                    f"{target}.{key}", mroot, effective,
+                    depth + 1, visited, src_pos)
+
+    def _target_path(pattern: Any) -> Optional[str]:
+        if pattern is None:
+            return None
+        if pattern.type in (
+                "identifier",
+                "shorthand_property_identifier_pattern"):
+            return node_text(src, pattern)
+        return expr_path(pattern)
+
+    def bind_pattern(pattern: Any, roots: list,
+                     effective: int, container: tuple,
+                     is_top: bool,
+                     source_pos: Optional[int] = None
+                     ) -> None:
+        src_pos = effective if source_pos is None \
+            else source_pos
+        if pattern is None:
+            return
+        if pattern.type in (
+                "identifier",
+                "shorthand_property_identifier_pattern",
+                "member_expression",
+                "subscript_expression"):
+            target = _target_path(pattern)
+            if target is None:
+                return
+            for root in roots:
+                copy_root_to_target(
+                    target, root, effective,
+                    source_pos=src_pos)
+            if is_top and not container and "." not in target \
+                    and any(kind == "function"
+                            for root in roots
+                            for _n, kind in entries_of_root(
+                                root, src_pos)):
+                symbol_candidates.append(
+                    (target, pattern, "function"))
+            return
+        if pattern.type == "object_pattern":
+            extracted = set()
+            for child in pattern.children:
+                if child.type == "pair_pattern":
+                    k = child.child_by_field_name("key")
+                    if k is not None:
+                        extracted.add(_key_name(k))
+                elif child.type == \
+                        "shorthand_property_identifier_pattern":
+                    extracted.add(node_text(src, child))
+                elif child.type in (
+                        "assignment_pattern",
+                        "object_assignment_pattern"):
+                    left = child.child_by_field_name("left")
+                    if left is not None and left.type in (
+                            "identifier",
+                            "shorthand_property_identifier_pattern"):
+                        extracted.add(node_text(src, left))
+            for child in pattern.children:
+                if child.type == "pair_pattern":
+                    k = child.child_by_field_name("key")
+                    if k is None:
+                        continue
+                    mroots = []
+                    for root in roots:
+                        mroots.extend(member_roots(
+                            root, _key_name(k), effective))
+                    bind_pattern(
+                        child.child_by_field_name("value"),
+                        mroots, effective, container, is_top,
+                        src_pos)
+                elif child.type == \
+                        "shorthand_property_identifier_pattern":
+                    nm = node_text(src, child)
+                    mroots = []
+                    for root in roots:
+                        mroots.extend(member_roots(
+                            root, nm, src_pos))
+                    bind_pattern(child, mroots, effective,
+                                 container, is_top, src_pos)
+                elif child.type == "rest_pattern":
+                    inner = next(
+                        (c for c in child.children
+                         if c.type != "..."), None)
+                    target = _target_path(inner)
+                    if target is None:
+                        continue
+                    for root in roots:
+                        for key, mroots in \
+                                all_member_roots(
+                                    root, effective).items():
+                            if key in extracted:
+                                continue
+                            for mroot in mroots:
+                                copy_root_to_target(
+                                    f"{target}.{key}", mroot,
+                                    effective,
+                                    source_pos=src_pos)
+                elif child.type in (
+                        "assignment_pattern",
+                        "object_assignment_pattern"):
+                    left = child.child_by_field_name("left")
+                    default = child.child_by_field_name(
+                        "right")
+                    mroots = []
+                    if left is not None and left.type in (
+                            "identifier",
+                            "shorthand_property_identifier_pattern"):
+                        nm = node_text(src, left)
+                        for root in roots:
+                            mroots.extend(member_roots(
+                                root, nm, effective))
+                    else:
+                        mroots = list(roots)
+                    mroots.extend(roots_of_expr(
+                        default, src_pos))
+                    bind_pattern(left, mroots, effective,
+                                 container, is_top, src_pos)
+            return
+        if pattern.type == "array_pattern":
+            for idx, slot in enumerate(_slots(pattern)):
+                if slot is None:
+                    continue
+                if slot.type == "rest_pattern":
+                    inner = next(
+                        (c for c in slot.children
+                         if c.type != "..."), None)
+                    target = _target_path(inner)
+                    if target is None:
+                        continue
+                    eroot_list = []
+                    for root in roots:
+                        eroot_list.extend(element_roots(
+                            root, src_pos))
+                    for i, eroot in enumerate(eroot_list):
+                        copy_root_to_target(
+                            f"{target}.{i}", eroot, effective,
+                            source_pos=src_pos)
+                elif slot.type in (
+                        "assignment_pattern",
+                        "object_assignment_pattern"):
+                    mroots = []
+                    for root in roots:
+                        mroots.extend(member_roots(
+                            root, str(idx), effective))
+                    mroots.extend(roots_of_expr(
+                        slot.child_by_field_name("right"),
+                        effective))
+                    bind_pattern(
+                        slot.child_by_field_name("left"),
+                        mroots, effective, container, is_top,
+                        src_pos)
+                else:
+                    mroots = []
+                    for root in roots:
+                        mroots.extend(member_roots(
+                            root, str(idx), src_pos))
+                    bind_pattern(slot, mroots, effective,
+                                 container, is_top, src_pos)
+            return
+        if pattern.type in ("assignment_pattern",
+                            "object_assignment_pattern"):
+            bind_pattern(
+                pattern.child_by_field_name("left"),
+                list(roots) + roots_of_expr(
+                    pattern.child_by_field_name("right"),
+                    src_pos),
+                effective, container, is_top, src_pos)
+            return
+        if pattern.type == "rest_pattern":
+            inner = next((c for c in pattern.children
+                          if c.type != "..."), None)
+            target = _target_path(inner)
+            if target is not None:
+                eroot_list = []
+                for root in roots:
+                    eroot_list.extend(element_roots(
+                        root, src_pos))
+                for i, eroot in enumerate(eroot_list):
+                    copy_root_to_target(
+                        f"{target}.{i}", eroot, effective,
+                        source_pos=src_pos)
+            return
+        if pattern.type == "pair_pattern":
+            k = pattern.child_by_field_name("key")
+            if k is not None:
+                mroots = []
+                for root in roots:
+                    mroots.extend(member_roots(
+                        root, _key_name(k), effective))
+                bind_pattern(
+                    pattern.child_by_field_name("value"),
+                    mroots, effective, container, is_top,
+                    src_pos)
+
+    # Aliases, iterator bindings, and deferred binding jobs,
+    # resolved to a fixpoint after all direct bindings are
+    # known, so extraction through an alias/rest/spread
+    # chain still denotes the stored callable.
+    def resolve_aliases() -> None:
+        for path, effective, value in alias_bindings:
+            for node, kind in resolve_callable(
+                    value, effective):
+                if kind not in ("getter", "setter"):
+                    bind_callable(path, effective, node, kind)
+            if value.type == "new_expression":
+                ctor_path = expr_path(
+                    value.child_by_field_name("constructor"))
+                if ctor_path is not None and (
+                        effective, ctor_path) not in \
+                        bound_instances.get(path, []):
+                    bound_instances.setdefault(
+                        path, []).append(
+                            (effective, ctor_path))
+            source_path = expr_path(value)
+            if source_path is not None:
+                # Class/object alias: const B = A; B.f()
+                # denotes A.f.  Instance alias likewise.
+                for other, entries in list(
+                        bound_callables.items()):
+                    if other.startswith(source_path + "."):
+                        for eff, node, kind in entries:
+                            if eff <= effective:
+                                bind_callable(
+                                    path + other[
+                                        len(source_path):],
+                                    effective, node, kind)
+                for eff, class_path in bound_instances.get(
+                        source_path, []):
+                    if eff <= effective and (
+                            effective, class_path) not in \
+                            bound_instances.get(path, []):
+                        bound_instances.setdefault(
+                            path, []).append(
+                                (effective, class_path))
+                for eff, node in bound_iterators.get(
+                        source_path, []):
+                    if eff <= effective and (
+                            effective, node) not in \
+                            bound_iterators.get(path, []):
+                        bound_iterators.setdefault(
+                            path, []).append(
+                                (effective, node))
+            # Iterator alias: const it = gen() /
+            # Reflect.apply(gen)
+            gen_nodes = []
+            if value.type == "call_expression":
+                func = value.child_by_field_name("function")
+                args_node = value.child_by_field_name(
+                    "arguments")
+                args = [c for c in args_node.children
+                        if c.type not in ("(", ")", ",")] \
+                    if args_node is not None else []
+                if func is not None and func.type in (
+                        "member_expression",
+                        "subscript_expression") \
+                        and _prop_name(func) in (
+                            "apply", "construct") \
+                        and node_text(
+                            src, func.child_by_field_name(
+                                "object")) == "Reflect" \
+                        and args:
+                    gen_nodes = resolve_callable(
+                        args[0], effective)
+                elif func is not None:
+                    gen_nodes = resolve_callable(
+                        func, effective)
+            for node, _kind in gen_nodes:
+                if node.type in (
+                        "generator_function",
+                        "generator_function_declaration") \
+                        and (effective, node) not in \
+                        bound_iterators.get(path, []):
+                    bound_iterators.setdefault(
+                        path, []).append((effective, node))
+
+    def process_binding_jobs() -> None:
+        for job in list(binding_jobs):
+            if job[0] in ("pattern", "element"):
+                _kind, pattern, value, effective, \
+                    container, is_top = job
+                roots = roots_of_expr(value, effective)
+                if job[0] == "element":
+                    eroot_list = []
+                    for root in roots:
+                        eroot_list.extend(element_roots(
+                            root, effective))
+                    roots = eroot_list
+                bind_pattern(pattern, roots, effective,
+                             container, is_top)
+            elif job[0] == "spread_obj":
+                _kind, path, inner, effective = job
+                for root in roots_of_expr(inner, effective):
+                    for key, mroots in all_member_roots(
+                            root, effective).items():
+                        for mroot in mroots:
+                            copy_root_to_target(
+                                f"{path}.{key}", mroot,
+                                effective)
+            elif job[0] == "spread_arr":
+                _kind, path, inner, idx, effective = job
+                eroot_list = []
+                for root in roots_of_expr(inner, effective):
+                    eroot_list.extend(element_roots(
+                        root, effective))
+                for i, eroot in enumerate(eroot_list):
+                    copy_root_to_target(
+                        f"{path}.{idx + i}", eroot, effective)
+            elif job[0] == "param":
+                _kind, pattern, idx, func_node, container = job
+                stack = [tree.root_node]
+                while stack:
+                    cur = stack.pop()
+                    stack.extend(cur.children)
+                    if cur.type not in (
+                            "call_expression",
+                            "new_expression"):
+                        continue
+                    func = cur.child_by_field_name(
+                        "function"
+                        if cur.type == "call_expression"
+                        else "constructor")
+                    if func is None or not any(
+                            n.id == func_node.id
+                            for n, _k in resolve_callable(
+                                func, cur.start_byte)):
+                        continue
+                    args_node = cur.child_by_field_name(
+                        "arguments")
+                    args = [c for c in args_node.children
+                            if c.type not in (
+                                "(", ")", ",")] \
+                        if args_node is not None else []
+                    if idx < len(args):
+                        bind_pattern(
+                            pattern,
+                            roots_of_expr(
+                                args[idx], cur.start_byte),
+                            func_node.start_byte, container,
+                            False, cur.start_byte)
+
+    for _round in range(12):
+        before = (
+            sum(len(v) for v in bound_callables.values()),
+            sum(len(v) for v in bound_instances.values()),
+            sum(len(v) for v in bound_iterators.values()),
+            len(binding_jobs), len(alias_bindings))
+        resolve_aliases()
+        process_binding_jobs()
+        after = (
+            sum(len(v) for v in bound_callables.values()),
+            sum(len(v) for v in bound_instances.values()),
+            sum(len(v) for v in bound_iterators.values()),
+            len(binding_jobs), len(alias_bindings))
+        if after == before:
+            break
+
+    # Definite top-level extracted/logical callables that
+    # collect() could not see directly become symbols, so a
+    # definite call resolves; indefinite names never do.
+    _candidate_seen: set = set()
+    for target, node, kind in symbol_candidates:
+        if target in indefinite_names or "." in target \
+                or (target, kind) in _candidate_seen:
+            continue
+        _candidate_seen.add((target, kind))
+        if target in defined.get(target, []):
+            continue
+        symbols.append((
+            f"{rel_path}::{target}", target, kind, rel_path,
+            node.start_point[0] + 1, node.end_point[0] + 1))
+        defined.setdefault(target, []).append(target)
+        local_names.add(target)
+        if kind == "class":
+            defined_classes.add(target)
 
     call_sites: list[tuple] = []
 
@@ -3911,10 +5214,130 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 call_sites.append(
                     (context_id, exec_pos, target.id, pos))
 
+        def record_getters(roots: list, pos: int,
+                           keys: Optional[set] = None
+                           ) -> None:
+            # Reading properties (destructuring, spread,
+            # Object.assign/values) executes getters.
+            for root in roots:
+                members = all_member_roots(root, pos)
+                for key, mroots in members.items():
+                    if keys is not None and key not in keys:
+                        continue
+                    for mroot in mroots:
+                        record([(n, k) for n, k in
+                                entries_of_root(mroot, pos)
+                                if k == "getter"],
+                               pos, mode="unknown")
+
+        def record_iterator_roots(roots: list,
+                                  pos: int) -> None:
+            # Consuming an iterable advances a generator
+            # iterator and calls Symbol.iterator.
+            for root in roots:
+                record([(n, "function") for n in
+                        iterator_nodes_of_root(root, pos)],
+                       pos, mode="next")
+                for mroot in member_roots(
+                        root, "Symbol.iterator", pos):
+                    record(entries_of_root(mroot, pos),
+                           pos, mode="unknown")
+
+        def record_iterator_expr(expr: Any, pos: int) -> None:
+            record_iterator_roots(
+                roots_of_expr(expr, pos), pos)
+
+        def consume_pattern(pattern: Any, roots: list,
+                            pos: int) -> None:
+            if pattern is None:
+                return
+            if pattern.type in ("member_expression",
+                                "subscript_expression"):
+                target = expr_path(pattern)
+                if target is not None:
+                    record([(n, k) for n, k in
+                            entries_of_path(target, pos)
+                            if k == "setter"],
+                           pos, mode="unknown")
+                return
+            if pattern.type == "object_pattern":
+                keys = set()
+                has_rest = False
+                for child in pattern.children:
+                    if child.type == "pair_pattern":
+                        k = child.child_by_field_name("key")
+                        if k is not None:
+                            keys.add(_key_name(k))
+                    elif child.type == \
+                            "shorthand_property_identifier_pattern":
+                        keys.add(node_text(src, child))
+                    elif child.type == "rest_pattern":
+                        has_rest = True
+                    elif child.type in (
+                            "assignment_pattern",
+                            "object_assignment_pattern"):
+                        left = child.child_by_field_name(
+                            "left")
+                        if left is not None and left.type in (
+                                "identifier",
+                                "shorthand_property_identifier_pattern"):
+                            keys.add(node_text(src, left))
+                record_getters(
+                    roots, pos, None if has_rest else keys)
+                for child in pattern.children:
+                    if child.type == "pair_pattern":
+                        k = child.child_by_field_name("key")
+                        if k is None:
+                            continue
+                        mroots = []
+                        for root in roots:
+                            mroots.extend(member_roots(
+                                root, _key_name(k), pos))
+                        consume_pattern(
+                            child.child_by_field_name(
+                                "value"), mroots, pos)
+                    elif child.type in (
+                            "assignment_pattern",
+                            "object_assignment_pattern"):
+                        left = child.child_by_field_name(
+                            "left")
+                        if left is not None and left.type \
+                                not in (
+                                    "identifier",
+                                    "shorthand_property_identifier_pattern"):
+                            consume_pattern(left, roots, pos)
+                return
+            if pattern.type == "array_pattern":
+                record_iterator_roots(roots, pos)
+                for idx, slot in enumerate(_slots(pattern)):
+                    if slot is None or slot.type == \
+                            "rest_pattern":
+                        continue
+                    mroots = []
+                    for root in roots:
+                        mroots.extend(member_roots(
+                            root, str(idx), pos))
+                    if slot.type in (
+                            "assignment_pattern",
+                            "object_assignment_pattern"):
+                        consume_pattern(
+                            slot.child_by_field_name("left"),
+                            mroots, pos)
+                    else:
+                        consume_pattern(slot, mroots, pos)
+                return
+            if pattern.type in ("assignment_pattern",
+                                "object_assignment_pattern"):
+                consume_pattern(
+                    pattern.child_by_field_name("left"),
+                    roots, pos)
+
         def record_expr_callables(expr: Any, pos: int) -> None:
             # A callable passed to an unknown callee, or
             # returned/yielded/thrown to an immediate caller,
-            # may be invoked then: conservative.
+            # may be invoked then: conservative.  An iterator
+            # passed likewise may be consumed then
+            # (Array.from(gen()), foo(it)).
             if expr is None:
                 return
             if expr.type in ("array", "object"):
@@ -3925,8 +5348,16 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 record_expr_callables(
                     expr.child_by_field_name("value"), pos)
                 return
+            if expr.type == "spread_element":
+                inner = [c for c in expr.children
+                         if c.type != "..."]
+                if inner:
+                    record_iterator_expr(inner[0], pos)
+                    record_expr_callables(inner[0], pos)
+                return
             record(resolve_callable(expr, pos), pos,
                    mode="unknown")
+            record_iterator_expr(expr, pos)
 
         child_container = container
         if node.type in ("internal_module", "module"):
@@ -3999,6 +5430,33 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         args[0], node.start_byte),
                         node.start_byte)
                     handled = True
+                elif node_text(src, obj) == "Object" \
+                        and prop == "assign" and args:
+                    # Object.assign copies properties:
+                    # source getters fire, like spread.
+                    for arg in args[1:]:
+                        record_getters(
+                            roots_of_expr(
+                                arg, node.start_byte),
+                            node.start_byte)
+                    handled = True
+                elif node_text(src, obj) == "Object" \
+                        and prop in ("values", "entries") \
+                        and args:
+                    record_getters(
+                        roots_of_expr(
+                            args[0], node.start_byte),
+                        node.start_byte)
+                    handled = True
+                elif node_text(src, obj) == "Reflect" \
+                        and prop == "get" and len(args) >= 2:
+                    key = node_text(src, args[1]).strip(
+                        "\"'")
+                    record_getters(
+                        roots_of_expr(
+                            args[0], node.start_byte),
+                        node.start_byte, {key})
+                    handled = True
             if not handled and func is not None:
                 obj_text = node_text(
                     src, func.child_by_field_name("object")) \
@@ -4023,6 +5481,33 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         node.start_byte)
             for arg in args:
                 record_expr_callables(arg, node.start_byte)
+            if func is not None:
+                # Destructuring parameters extract from the
+                # argument at the call: source getters fire
+                # / iterators advance there.
+                for target, _k in resolve_callable(
+                        func, node.start_byte):
+                    params = target.child_by_field_name(
+                        "parameters")
+                    if params is None:
+                        continue
+                    slots = [c for c in params.children
+                             if c.type not in ("(", ")", ",")]
+                    for slot, arg in zip(slots, args):
+                        pattern = slot
+                        if slot.type in (
+                                "required_parameter",
+                                "optional_parameter"):
+                            pattern = slot.child_by_field_name(
+                                "pattern") or slot
+                        if pattern.type in (
+                                "object_pattern",
+                                "array_pattern"):
+                            consume_pattern(
+                                pattern,
+                                roots_of_expr(
+                                    arg, node.start_byte),
+                                node.start_byte)
         elif node.type == "decorator":
             for child in node.children:
                 if child.type != "@":
@@ -4035,8 +5520,16 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             for child in node.children:
                 if child.type not in ("return", "yield",
                                       "throw", ";", "*"):
-                    record_expr_callables(
-                        child, node.start_byte)
+                    if node.type == "yield_expression" \
+                            and any(c.type == "*"
+                                    for c in node.children):
+                        # yield* delegates: the operand
+                        # iterator is consumed here.
+                        record_iterator_expr(
+                            child, node.start_byte)
+                    else:
+                        record_expr_callables(
+                            child, node.start_byte)
         elif node.type in ("member_expression",
                            "subscript_expression"):
             # Getter access executes the getter.
@@ -4060,10 +5553,92 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                            node.start_byte, mode="unknown")
         elif node.type == "assignment_expression":
             left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
             record([(n, k) for n, k in resolve_callable(
                         left, node.start_byte)
                     if k == "setter"],
                    node.start_byte, mode="unknown")
+            if left is not None and left.type in (
+                    "object_pattern", "array_pattern") \
+                    and right is not None:
+                # Destructuring assignment extraction:
+                # source getters fire / iterator advances,
+                # member targets invoke setters.
+                consume_pattern(
+                    left,
+                    roots_of_expr(right, node.start_byte),
+                    node.start_byte)
+        elif node.type == \
+                "augmented_assignment_expression":
+            # Logical assignment reads then may write:
+            # getter (also recorded by the member node
+            # itself) and setter may both fire.
+            left = node.child_by_field_name("left")
+            if any(c.type in ("||=", "??=", "&&=")
+                   for c in node.children):
+                record([(n, k) for n, k in resolve_callable(
+                            left, node.start_byte)
+                        if k in ("getter", "setter")],
+                       node.start_byte, mode="unknown")
+        elif node.type == "variable_declarator":
+            name_node = node.child_by_field_name("name")
+            val_node = node.child_by_field_name("value")
+            if name_node is not None and name_node.type in (
+                    "object_pattern", "array_pattern") \
+                    and val_node is not None:
+                consume_pattern(
+                    name_node,
+                    roots_of_expr(val_node, node.start_byte),
+                    node.start_byte)
+        elif node.type == "spread_element":
+            inner = [c for c in node.children
+                     if c.type != "..."]
+            parent = ancestors[-1] if ancestors else None
+            if inner:
+                if parent is not None and parent.type in (
+                        "object", "jsx_opening_element",
+                        "jsx_self_closing_element"):
+                    # Object/JSX spread copies properties:
+                    # getters fire.
+                    record_getters(
+                        roots_of_expr(
+                            inner[0], node.start_byte),
+                        node.start_byte)
+                else:
+                    # Array/call spread consumes an
+                    # iterator.
+                    record_iterator_expr(
+                        inner[0], node.start_byte)
+        elif node.type == "for_in_statement" and any(
+                c.type == "of" for c in node.children):
+            # for-of consumes the iterable; a destructuring
+            # head then extracts from each element (getters
+            # fire).
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if right is not None:
+                record_iterator_expr(
+                    right, node.start_byte)
+                pattern = None
+                if left is not None and left.type in (
+                        "lexical_declaration",
+                        "variable_declaration"):
+                    for d in left.children:
+                        if d.type == "variable_declarator":
+                            pattern = d.child_by_field_name(
+                                "name")
+                elif left is not None:
+                    pattern = left
+                if pattern is not None and pattern.type in (
+                        "object_pattern", "array_pattern"):
+                    eroot_list = []
+                    for root in roots_of_expr(
+                            right, node.start_byte):
+                        eroot_list.extend(element_roots(
+                            root, node.start_byte))
+                    consume_pattern(
+                        pattern, eroot_list,
+                        node.start_byte)
         for child in node.children:
             child_context = context_id
             child_exec = exec_pos
@@ -4330,7 +5905,8 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             if name_node and val_node and val_node.type in ("arrow_function", "function_expression", "generator_function", "class"):
                 enclosing = ".".join(container + (node_text(src, name_node),))
                 container = container + (node_text(src, name_node),)
-        elif node.type == "assignment_expression":
+        elif node.type in ("assignment_expression",
+                           "augmented_assignment_expression"):
             left = node.child_by_field_name("left")
             right = node.child_by_field_name("right")
             path = expr_path(left)
@@ -4385,6 +5961,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     else:
                         callee_id = _unresolved_target(
                             callee, "missing_symbol")
+                elif callee in indefinite_names:
+                    # Conditional-only / logical-uncertain
+                    # binding: may never hold the callable,
+                    # immediate or deferred.
+                    callee_id = _unresolved_target(
+                        callee, "missing_symbol")
                 elif callee in local_names:
                     callee_id = resolve_bare(callee, container[:-1])
             elif func_node and func_node.type in ("member_expression", "member_expression_chain"):
@@ -4425,8 +6007,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 elif callee and obj_node is not None \
                         and obj_node.type in ("identifier",
                                               "member_expression") \
-                        and in_tdz(obj.split(".")[0],
-                                   node.start_byte):
+                        and obj.split(".")[0] \
+                        not in inner_names \
+                        and (in_tdz(obj.split(".")[0],
+                                    node.start_byte)
+                             or obj.split(".")[0]
+                             in indefinite_names):
                     # Immediate member call through a binding
                     # still in its TDZ (`Widget.stat()` before
                     # `class Widget`, `x.send()` before
@@ -4438,13 +6024,20 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         f"{obj}.{callee}", "unknown_receiver")
                 elif callee and obj_node is not None \
                         and obj_node.type == "new_expression" \
-                        and in_tdz(
+                        and (in_tdz(
                             node_text(
                                 src,
                                 obj_node.child_by_field_name(
                                     "constructor") or obj_node
                             ).split(".")[0],
-                            node.start_byte):
+                            node.start_byte)
+                             or node_text(
+                                 src,
+                                 obj_node.child_by_field_name(
+                                     "constructor")
+                                 or obj_node
+                             ).split(".")[0]
+                             in indefinite_names):
                     # new Widget().send() before the class
                     # declaration initializes: TDZ.
                     ctor = obj_node.child_by_field_name(
@@ -4906,7 +6499,9 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 if ctor_name and ctor_name.split(".")[0] \
                         not in local_bound and not in_tdz(
                             ctor_name.split(".")[0],
-                            node.start_byte):
+                            node.start_byte) \
+                        and ctor_name.split(".")[0] \
+                        not in indefinite_names:
                     gen = generation_at(
                         ctor_name,
                         effective_pos(node.start_byte)) \
