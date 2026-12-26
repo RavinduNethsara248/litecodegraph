@@ -289,7 +289,11 @@ edit/delete/rename/recreate sequence; that is evidence for the
 covered constructs (including extensionless JS/TS imports,
 JS/Python re-export facades, and Go sibling-package and
 module-root calls), not a universal guarantee, so use
-`--force` for a from-scratch rebuild when in doubt.
+`--force` for a from-scratch rebuild when in doubt. JS/TS
+dependency specifiers (imports, re-exports, literal
+`require`/`import()`) are read from the syntax tree, so legal
+trivia such as a comment between `from` and the specifier
+cannot hide a facade's dependency on its target.
 
 Symlinks: directory symlinks are never followed. A file symlink
 whose target resolves inside the project root is indexed under

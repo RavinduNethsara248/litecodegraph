@@ -3093,6 +3093,60 @@ def _graph_tables(db_path):
         conn.close()
 
 
+def test_comment_separated_reexport_invalidates_facade(tmp_path):
+    """R02: re-export dependency discovery comes from the syntax
+    tree, not a regex requiring `from\\s+`.  A comment between
+    `from` and the specifier (`export {calc} from /*c*/
+    "./core.js"`, named and star forms) still records the
+    facade's dependency on core.js, so retargeting core.js
+    invalidates the facades and their importers transitively
+    and incremental tables equal a force index.  (With the old
+    regex the facades had no deps and kept stale edges to the
+    previous implementation.)"""
+    proj, db, conn = _index_files(tmp_path, {
+        "impl1.js": "export function calc() { return 1; }\n",
+        "impl2.js": "export function calc() { return 2; }\n",
+        "core.js": 'export { calc } from "./impl1.js";\n',
+        "facade.js": ('export { calc } from /* comment */ '
+                      '"./core.js";\n'),
+        "barrel.js": 'export * from /*c*/ "./core.js";\n',
+        "app.js": ('import { calc } from "./facade.js";\n'
+                   "export function run() { return calc(); }\n"),
+        "app2.js": ('import { calc } from "./barrel.js";\n'
+                    "export function run2() { return calc(); }\n"),
+    })
+    deps = dict(conn.execute(
+        "SELECT key, value FROM meta WHERE key IN "
+        "('deps:facade.js', 'deps:barrel.js')").fetchall())
+    edges = _all_edges(conn)
+    conn.close()
+    assert json.loads(deps["deps:facade.js"]) == ["core.js"], deps
+    assert json.loads(deps["deps:barrel.js"]) == ["core.js"], deps
+    assert ("app.js::run", "impl1.js::calc", "calls",
+            "app.js") in edges, edges
+    assert ("app2.js::run2", "impl1.js::calc", "calls",
+            "app2.js") in edges, edges
+    # Retarget the re-export chain; neither facade nor importer
+    # changes, so only dependency invalidation can move them.
+    (proj / "core.js").write_text(
+        'export { calc } from "./impl2.js";\n')
+    result = index_project(str(proj), db)
+    assert result["invalidated"] >= 4, result
+    conn = connect(db)
+    edges = _all_edges(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "impl2.js::calc", "calls",
+            "app.js") in edges, edges
+    assert ("app2.js::run2", "impl2.js::calc", "calls",
+            "app2.js") in edges, edges
+    assert not any(t == "impl1.js::calc"
+                   for _f, t, _k, _o in edges), edges
+    force_db = str(tmp_path / "force.db")
+    index_project(str(proj), force_db, force=True)
+    assert _graph_tables(db) == _graph_tables(force_db)
+
+
 def test_incremental_equals_force_across_edit_sequence(tmp_path):
     """Differential: after every edit/delete/rename/recreate in a
     multi-language fixture, incremental tables (symbols, edges,
