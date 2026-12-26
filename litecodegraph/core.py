@@ -235,6 +235,24 @@ CREATE TABLE IF NOT EXISTS meta (
 # cannot be reconstructed from an old DB — only reindexing can.
 ID_VERSION = "4"
 
+# Resolver/extraction semantics version, persisted as
+# meta.resolver_version.  Bump this whenever a change to
+# extraction or resolution could make stored edges, unresolved
+# rows, or dependency tokens stale in ways per-file invalidation
+# cannot see (a new edge kind the old resolver never emitted, a
+# changed candidate policy, new dependency discovery).  A
+# populated DB whose marker is missing or different is
+# force-reindexed once on the next index/watch run, through the
+# same atomic rebuild path as an ID-version mismatch, and the
+# new marker is persisted with that rebuild — so the rebuild
+# happens exactly once, not on every run.  This is separate
+# from ID_VERSION: semantics can change without the ID scheme
+# changing (e.g. literal relative require() edges, #41, landed
+# after ID_VERSION reached "4", so pre-#41 DBs would never have
+# gained those edges incrementally).  1 = first persisted marker;
+# every DB built before it exists is treated as older.
+RESOLVER_VERSION = "1"
+
 # Synthetic module-level node per file.  `@` cannot appear in an
 # identifier in any supported language, so file::@module can
 # never collide with a real declaration (file::file could).
@@ -10698,8 +10716,9 @@ def _revalidate_stored_edges(cur) -> tuple:
 
 class _ForceRebuildNeeded(Exception):
     """Internal: an incremental run found the existing DB incompatible
-    (ID version, project root, or config fingerprint) and the rebuild
-    must go through the atomic temp-DB path in index_project()."""
+    (ID/resolver version, project root, or config fingerprint)
+    and the rebuild must go through the atomic temp-DB path in
+    index_project()."""
 
 
 def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
@@ -10757,14 +10776,19 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         #     Also covers an explicit --db reused for a new project.
         #   * Config fingerprint: go.mod / import-map changes can
         #     stale stored edges invisibly to per-file invalidation.
+        #   * Resolver version: extraction/resolution semantics
+        #     changed since this DB was built (or it predates the
+        #     marker), so stored edges/deps may be stale invisibly.
         meta = dict(cur.execute(
             "SELECT key, value FROM meta WHERE key IN "
-            "('id_version', 'project_root', 'config_fingerprint')"
+            "('id_version', 'resolver_version', 'project_root', "
+            "'config_fingerprint')"
         ).fetchall())
         has_symbols = cur.execute(
             "SELECT COUNT(*) FROM symbols").fetchone()[0] > 0
         if has_symbols and (
                 meta.get("id_version") != ID_VERSION
+                or meta.get("resolver_version") != RESOLVER_VERSION
                 or (meta.get("project_root") is not None
                     and meta["project_root"] != project_dir)
                 or (meta.get("config_fingerprint") is not None
@@ -11107,6 +11131,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         "INSERT INTO meta (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [("id_version", ID_VERSION),
+         ("resolver_version", RESOLVER_VERSION),
          ("project_root", project_dir),
          ("indexed_at", indexed_at),
          ("config_fingerprint", config_fingerprint),
@@ -11190,7 +11215,8 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     """Index a project, incrementally by default.
 
     A force rebuild — explicit, or triggered by an incompatible
-    existing DB (ID version / project root / config fingerprint) —
+    existing DB (ID version / resolver version / project root /
+    config fingerprint) —
     is atomic: it builds a replacement DB beside the target and
     swaps it in only on success, so a failed rebuild preserves the
     prior graph.  Files that cannot be read keep their previously
@@ -11908,7 +11934,9 @@ def _graph_generation(cur, complete: bool, failed: list) -> str:
     `indexed_at` alone cannot do this: it has second precision.
     """
     h = hashlib.sha256()
-    h.update(f"id_version={ID_VERSION}\ncomplete={complete}\n"
+    h.update(f"id_version={ID_VERSION}\n"
+             f"resolver_version={RESOLVER_VERSION}\n"
+             f"complete={complete}\n"
              f"failed={json.dumps(failed)}\n".encode())
     for table, query in (
         ("files", "SELECT path, hash FROM files ORDER BY path"),
