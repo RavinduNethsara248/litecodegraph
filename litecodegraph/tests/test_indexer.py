@@ -7039,6 +7039,54 @@ def test_mcp_show_explore_tools(tmp_path, monkeypatch):
         "INDEX_NOT_FOUND", env
 
 
+@pytest.mark.parametrize(("tool", "argument", "empty_result"), [
+    ("codegraph_callers", "symbol", "No callers found."),
+    ("codegraph_blast", "target", "1-hop: (none)"),
+])
+def test_mcp_distinguishes_missing_targets_from_no_callers(
+    tmp_path, tool, argument, empty_result,
+):
+    import litecodegraph.mcp as mcp
+
+    (tmp_path / "mod.py").write_text("def untouched():\n    pass\n")
+    db_path = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db_path)
+
+    def call(target):
+        return mcp._handle_message({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": {
+                "db": db_path, argument: target,
+            }},
+        })["result"]
+
+    missing = call("unknown_symbol")
+    assert missing["isError"] is True
+    assert "unknown_symbol" in missing["content"][0]["text"]
+
+    known = call("untouched")
+    assert known["isError"] is False
+    assert empty_result in known["content"][0]["text"]
+
+
+def test_mcp_blast_accepts_a_file_and_search_accepts_no_matches(tmp_path):
+    import litecodegraph.mcp as mcp
+
+    (tmp_path / "mod.py").write_text("# No declarations.\n")
+    db_path = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db_path)
+
+    text, is_error = mcp._handle_tool("codegraph_blast", {
+        "db": db_path, "target": "mod.py",
+    })
+    assert not is_error and "1-hop: (none)" in text
+
+    text, is_error = mcp._handle_tool("codegraph_search", {
+        "db": db_path, "query": "unknown_symbol",
+    })
+    assert not is_error and "unknown_symbol" in text
+
+
 def test_cli_show_explore_json_and_exit_codes(
         tmp_path, monkeypatch, capsys):
     from litecodegraph.cli import main as cli_main

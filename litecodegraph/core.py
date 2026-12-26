@@ -11706,16 +11706,20 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
     return "\n".join(lines)
 
 
-def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> str:
+def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
+                  *, raise_on_missing: bool = False) -> str:
     cur = conn.cursor()
     matches = _resolve_symbol(conn, symbol)
     if not matches:
-        if as_json:
-            return json.dumps({"error": f"No symbol '{symbol}' found.",
+        text = f"No symbol '{symbol}' found."
+        if as_json and not raise_on_missing:
+            return json.dumps({"error": text,
                                **_completeness_fields(conn)})
         warning = _completeness_warning(conn)
-        text = f"No symbol '{symbol}' found."
-        return f"{warning}\n{text}" if warning else text
+        text = f"{warning}\n{text}" if warning else text
+        if raise_on_missing:
+            raise LookupError(text)
+        return text
     out: dict[str, Any] = {"symbol": symbol, "callers": []}
     text_lines = []
     if len(matches) > 1:
@@ -11754,7 +11758,8 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) 
     return "\n".join(text_lines).strip()
 
 
-def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: bool = False) -> str:
+def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2,
+                as_json: bool = False, *, raise_on_missing: bool = False) -> str:
     cur = conn.cursor()
     matches = _resolve_symbol(conn, target)
     if len(matches) > 1:
@@ -11781,15 +11786,17 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
             except sqlite3.Error:
                 known_file = None
             if not known_file:
-                if as_json:
+                text = f"No symbol or file '{target}' found."
+                if as_json and not raise_on_missing:
                     return json.dumps(
-                        {"error": f"No symbol or file "
-                                  f"'{target}' found.",
+                        {"error": text,
                          **_completeness_fields(conn)},
                         indent=2)
                 warning = _completeness_warning(conn)
-                text = f"No symbol or file '{target}' found."
-                return f"{warning}\n{text}" if warning else text
+                text = f"{warning}\n{text}" if warning else text
+                if raise_on_missing:
+                    raise LookupError(text)
+                return text
             seed_ids = [f"{target}::{MODULE_SENTINEL}"]
         target_id = f"{target}::{MODULE_SENTINEL}"
         target_file = target
