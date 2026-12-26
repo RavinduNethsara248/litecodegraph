@@ -7384,3 +7384,189 @@ def test_cursor_offset_validated_against_result(tmp_path):
         assert env["error"]["code"] == "INVALID_CURSOR", env
         _assert_envelope_budget(env, 2048)
     conn.close()
+
+
+def test_mcp_stdio_huge_int_is_parse_error_and_keeps_serving():
+    """A wire integer past Python's digit limit raises ValueError
+    (not JSONDecodeError) in json.loads; it must still be a
+    -32700 Parse error, and the loop must answer the next
+    message.  Undecodable bytes are a per-line parse error too,
+    not a UnicodeDecodeError that ends the session."""
+    import subprocess
+    from pathlib import Path
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, PYTHONPATH=repo_root)
+    huge = b'{"jsonrpc": "2.0", "id": ' + b"9" * 5000 + \
+        b', "method": "ping"}\n'
+    proc = subprocess.run(
+        [sys.executable, "-m", "litecodegraph.mcp"],
+        input=huge + b"\xff\xfe not utf-8\n"
+        b'{"jsonrpc": "2.0", "id": 7, "method": "ping"}\n',
+        capture_output=True, timeout=30, env=env)
+    assert proc.returncode == 0, proc.stderr
+    lines = [json.loads(line)
+             for line in proc.stdout.splitlines() if line.strip()]
+    assert lines[0]["error"]["code"] == -32700, lines
+    assert lines[0]["id"] is None
+    assert lines[1]["error"]["code"] == -32700, lines
+    assert lines[2] == {"jsonrpc": "2.0", "id": 7, "result": {}}
+
+
+def test_ambiguous_lookup_bounded_count_and_page(tmp_path):
+    """Ambiguity reports the exact COUNT total while fetching
+    only a bounded first page of candidates (candidate_cap),
+    however many same-named symbols the index holds; the
+    budget invariant still holds at the minimum max_chars."""
+    from litecodegraph.core import context_show, context_explore
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+    conn.close()
+    write_conn = sqlite3.connect(db)
+    write_conn.executemany(
+        "INSERT INTO symbols (id, name, kind, file, line_start,"
+        " line_end) VALUES (?, 'run', 'function', ?, 1, 2)",
+        [(f"f{i:03d}.py::run", f"f{i:03d}.py")
+         for i in range(120)])
+    write_conn.commit(); write_conn.close()
+    conn = connect_readonly(db)
+    traced = []
+    conn.set_trace_callback(traced.append)
+    for env in (context_show(conn, "run", max_chars=100000),
+                context_explore(conn, "run", max_chars=100000)):
+        assert env["ok"] is False, env
+        assert env["error"]["code"] == "AMBIGUOUS_SYMBOL", env
+        assert env["error"]["candidate_count"] == 120, env
+        assert len(env["error"]["candidates"]) == 50, env
+        assert env["coverage"]["truncated"] is True, env
+        assert env["coverage"]["reasons"] == ["candidate_cap"], env
+    # The resolver counted, then fetched one bounded page; no
+    # unbounded symbol scan reached SQLite.
+    assert any("COUNT(*)" in sql for sql in traced), traced
+    assert any("LIMIT 50" in sql for sql in traced), traced
+    # A tight budget sheds candidates but keeps both reasons.
+    env = context_show(conn, "run", max_chars=2048)
+    assert env["error"]["candidate_count"] == 120, env
+    assert len(env["error"]["candidates"]) < 50, env
+    assert env["coverage"]["reasons"] == \
+        ["candidate_cap", "max_chars"], env
+    _assert_envelope_budget(env, 2048)
+    conn.close()
+
+
+def test_show_relations_counted_and_page_fetched_bounded(tmp_path):
+    """Show totals come from COUNT and each page from
+    LIMIT/OFFSET over the concatenated relation stream
+    (callers, callees, extends, unresolved), so a hub's whole
+    neighbourhood is never materialized for one page; paging
+    across relation boundaries yields each item once, in
+    order."""
+    from litecodegraph.core import context_show
+    proj = tmp_path / "proj"; proj.mkdir()
+    (proj / "mod.py").write_text(
+        "def callee_b():\n    return 2\n\n"
+        "def callee_a():\n    return 1\n\n"
+        "class Calc:\n    def compute_total(self):\n"
+        "        return 1\n\n"
+        "def hub(obj):\n    callee_a()\n    callee_b()\n"
+        "    return obj.compute_total()\n\n"
+        "def caller_2():\n    return hub(None)\n\n"
+        "def caller_1():\n    return hub(None)\n")
+    db = str(tmp_path / "index.db")
+    index_project(str(proj), db, force=True)
+    conn = connect_readonly(db)
+    traced = []
+    conn.set_trace_callback(traced.append)
+    seen, cursor = [], None
+    while True:
+        env = context_show(conn, "hub", limit=2,
+                           include_source=False, cursor=cursor)
+        assert env["ok"], env
+        for relation in ("callers", "callees", "extends",
+                         "unresolved"):
+            seen += [(relation,
+                      item.get("id") or item.get("raw_target"))
+                     for item in env[relation]]
+        cursor = env["next_cursor"]
+        if cursor is None:
+            break
+    assert seen == [
+        ("callers", "mod.py::caller_1"),
+        ("callers", "mod.py::caller_2"),
+        ("callees", "mod.py::callee_a"),
+        ("callees", "mod.py::callee_b"),
+        ("unresolved", "obj.compute_total")], seen
+    assert env["coverage"]["relations"] == {
+        "callers": {"returned": 0, "total": 2},
+        "callees": {"returned": 0, "total": 2},
+        "extends": {"returned": 0, "total": 0},
+        "unresolved": {"returned": 1, "total": 1}}, env
+    relation_sql = [sql for sql in traced
+                    if "FROM edges" in sql
+                    or "FROM unresolved_edges" in sql]
+    assert any("COUNT(DISTINCT" in sql for sql in relation_sql), \
+        relation_sql
+    assert any("COUNT(*)" in sql for sql in relation_sql), \
+        relation_sql
+    fetches = [sql for sql in relation_sql if "COUNT" not in sql]
+    assert fetches and all("LIMIT" in sql and "OFFSET" in sql
+                           for sql in fetches), fetches
+    conn.close()
+
+
+def test_lone_surrogate_and_colliding_args_invalid_argument(
+        tmp_path, monkeypatch, capsys):
+    """Lone surrogates (JSON \\ud800, undecodable argv bytes)
+    and MCP argument names colliding with the context
+    functions' own parameters (`conn`, `expected_root`) are
+    INVALID_ARGUMENT envelopes — never a UnicodeEncodeError
+    traceback, a duplicate-keyword TypeError, or an internal
+    error — with or without an index present."""
+    import litecodegraph.mcp as mcp
+    from litecodegraph.cli import main as cli_main
+    from litecodegraph.core import context_show, context_explore
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+
+    env = context_show(conn, "\ud800hub")
+    assert env["error"]["code"] == "INVALID_ARGUMENT", env
+    env = context_explore(conn, question="who \udfff calls hub")
+    assert env["error"]["code"] == "INVALID_ARGUMENT", env
+    conn.close()
+
+    def call(name, args):
+        resp = mcp._handle_message({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": args}})
+        result = resp["result"]
+        return json.loads(result["content"][0]["text"]), \
+            result["isError"]
+
+    for name, args in (
+            ("codegraph_show", {"symbol": "\ud800hub", "db": db}),
+            ("codegraph_show", {"symbol": "\ud800hub"}),
+            ("codegraph_explore",
+             {"question": "who \udfff", "db": db}),
+            ("codegraph_show",
+             {"symbol": "hub", "db": db, "conn": 1}),
+            ("codegraph_show",
+             {"symbol": "hub", "db": db,
+              "expected_root": str(proj)}),
+            ("codegraph_explore",
+             {"symbol": "hub", "db": db, "conn": None,
+              "expected_root": None})):
+        env, is_error = call(name, args)
+        assert is_error, (name, args, env)
+        assert env["error"]["code"] == "INVALID_ARGUMENT", \
+            (name, args, env)
+
+    # CLI: surrogateescape argv text is the same envelope,
+    # printed cleanly with a nonzero exit.
+    for argv in (["codegraph", "show", "\udcff\udcfe",
+                  "--db", db, "--json"],
+                 ["codegraph", "explore", "--question",
+                  "who \udcff calls hub", "--db", db, "--json"]):
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as excinfo:
+            cli_main()
+        assert excinfo.value.code == 1
+        env = json.loads(capsys.readouterr().out)
+        assert env["error"]["code"] == "INVALID_ARGUMENT", env

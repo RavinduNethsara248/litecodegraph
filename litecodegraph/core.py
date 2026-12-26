@@ -11225,6 +11225,44 @@ def _resolve_symbol(conn: sqlite3.Connection, symbol: str) -> list:
     return rows
 
 
+def _resolve_symbol_bounded(conn: sqlite3.Connection,
+                            symbol: str, limit: int) -> tuple:
+    """(first_page_rows, total) with _resolve_symbol's exact
+    precedence (exact ID, then qualified suffix, then every
+    match), but bounded: one COUNT aggregate decides which
+    class wins and its total, and only `limit` rows are ever
+    fetched.  Show/explore ambiguity must not materialize
+    every same-named symbol in a large index just to report
+    that the name is ambiguous."""
+    suffix = "::" + symbol
+    dotted_suffix = "::" + symbol.replace(".", "::")
+    partial_suffix = "." + symbol
+    qual = ("(substr(id, -length(?)) = ? "
+            "OR substr(id, -length(?)) = ? "
+            "OR substr(id, -length(?)) = ?)")
+    qual_params = [suffix, suffix, dotted_suffix, dotted_suffix,
+                   partial_suffix, partial_suffix]
+    base = ("kind != 'file' AND (id = ? OR name = ? OR "
+            + qual + ")")
+    base_params = [symbol, symbol] + qual_params
+    total_all, total_exact, total_qual = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(id = ?), 0), "
+        f"COALESCE(SUM({qual}), 0) FROM symbols WHERE {base}",
+        [symbol] + qual_params + base_params).fetchone()
+    if total_exact:
+        where, where_params, total = "id = ?", [symbol], total_exact
+    elif ("." in symbol or "::" in symbol) and total_qual:
+        where, where_params, total = qual, qual_params, total_qual
+    else:
+        where, where_params, total = "1", [], total_all
+    rows = conn.execute(
+        "SELECT id, name, kind, file, line_start, line_end "
+        f"FROM symbols WHERE {base} AND ({where}) "
+        "ORDER BY file, line_start, id LIMIT ?",
+        base_params + where_params + [limit]).fetchall()
+    return rows, total
+
+
 def _ambiguous(symbol: str, matches: list, as_json: bool = False,
                conn: Optional[sqlite3.Connection] = None) -> str:
     """Report every candidate for an ambiguous lookup; never pick one.
@@ -11725,6 +11763,11 @@ _EDGE_SCAN_CAP = 20000
 _UNRESOLVED_CAP = 1000
 _CANDIDATE_SCAN_CAP = 500
 _CANDIDATE_RETURN_CAP = 10
+# Ambiguity reports a COUNT total plus at most this many
+# candidate rows (the first page, deterministic order);
+# fetching every same-named symbol is unbounded work for an
+# error envelope.  More matches flag candidate_cap.
+_AMBIGUOUS_PAGE_CAP = 50
 _SIGNATURE_CAP = 200
 # index.failed is a bounded sample in the envelope: at most
 # this many paths, each echo-capped, plus failed_count /
@@ -11905,7 +11948,8 @@ def _shrink_error_envelope(env: dict, max_chars: int) -> dict:
         if isinstance(candidates, list) and candidates:
             candidates.pop()
             env["coverage"]["truncated"] = True
-            env["coverage"]["reasons"] = ["max_chars"]
+            env["coverage"]["reasons"] = sorted(
+                set(env["coverage"]["reasons"]) | {"max_chars"})
             continue
         if "hint" in error:
             del error["hint"]
@@ -11980,7 +12024,7 @@ def _check_bool(name: str, value: Any):
 def _unknown_problem(unknown: dict) -> str:
     """Bounded unknown-argument message: at most 5 names,
     each echo-capped, plus a count of the rest."""
-    names = sorted(unknown)
+    names = sorted(unknown, key=str)
     shown = ", ".join(_cap_echo(name, 48) for name in names[:5])
     if len(names) > 5:
         shown += f", and {len(names) - 5} more"
@@ -12002,6 +12046,14 @@ def _check_text(name: str, value: Any):
             or len(value) > 2048:
         return (f"{name} must be a non-empty string of at most "
                 "2048 characters.")
+    # Lone surrogates (JSON "\ud800", undecodable argv bytes
+    # via surrogateescape) cannot be UTF-8 encoded: binding
+    # one into SQLite or printing it raises
+    # UnicodeEncodeError.  Reject as INVALID_ARGUMENT here,
+    # before any lookup, never as an internal error/crash.
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        return (f"{name} must be valid Unicode text "
+                "(lone surrogates are not allowed).")
     return None
 
 
@@ -12126,17 +12178,26 @@ def _source_window(source: str, line_start: int,
 
 
 def _ambiguous_envelope(conn, symbol: str, matches: list,
-                        max_chars: int) -> dict:
+                        total: int, max_chars: int) -> dict:
+    """Ambiguity error from a bounded first page: `matches`
+    holds at most _AMBIGUOUS_PAGE_CAP rows while `total` is
+    the COUNT of every match, so candidate_count is exact
+    without fetching them all."""
     candidates = [{"id": r[0], "kind": r[2], "file": r[3],
                    "line_start": r[4],
                    "location": f"{r[3]}:{r[4]}"} for r in matches]
     env = _error_envelope(
         conn, max_chars, "AMBIGUOUS_SYMBOL",
         f"Ambiguous symbol '{_cap_echo(symbol)}': "
-        f"{len(matches)} matches. "
+        f"{total} matches. "
         "Use a qualified name or full ID.",
-        candidates=[], candidate_count=len(candidates),
+        candidates=[], candidate_count=total,
         hint="Retry with a canonical symbol ID.")
+    if total > len(candidates):
+        # The fetched page is not the whole match set, even
+        # if every fetched candidate fits the budget.
+        env["coverage"]["truncated"] = True
+        env["coverage"]["reasons"] = ["candidate_cap"]
     # Candidates are packed whole within the budget; any that
     # do not fit are flagged, never silently dropped.  The
     # coverage flag itself costs chars, so the final shrink
@@ -12146,7 +12207,8 @@ def _ambiguous_envelope(conn, symbol: str, matches: list,
         if not _fits(env, max_chars):
             env["error"]["candidates"].pop()
             env["coverage"]["truncated"] = True
-            env["coverage"]["reasons"] = ["max_chars"]
+            env["coverage"]["reasons"] = sorted(
+                set(env["coverage"]["reasons"]) | {"max_chars"})
             break
     return _shrink_error_envelope(env, max_chars)
 
@@ -12194,14 +12256,16 @@ def context_show(conn: sqlite3.Connection, symbol: Any = None, *,
         return _error_envelope(conn, budget, "INVALID_ARGUMENT",
                                " ".join(problems))
 
-    matches = _resolve_symbol(conn, symbol)
+    matches, match_total = _resolve_symbol_bounded(
+        conn, symbol, _AMBIGUOUS_PAGE_CAP)
     if not matches:
         return _error_envelope(
             conn, max_chars, "SYMBOL_NOT_FOUND",
             f"No symbol '{_cap_echo(symbol)}' found.",
             hint="Search first, or check the spelling.")
-    if len(matches) > 1:
-        return _ambiguous_envelope(conn, symbol, matches, max_chars)
+    if match_total > 1:
+        return _ambiguous_envelope(
+            conn, symbol, matches, match_total, max_chars)
 
     fingerprint = _fingerprint({
         "tool": "show", "symbol": matches[0][0],
@@ -12221,55 +12285,59 @@ def context_show(conn: sqlite3.Connection, symbol: Any = None, *,
                                  cache=cache)
     cur = conn.cursor()
 
-    def neighbours(sql, relation):
-        # Raw rows only: signatures (a source read + hash check
-        # each) are computed for the returned page, not for
-        # every neighbour of a high fan-in symbol.
-        rows = cur.execute(sql, (root["id"],)).fetchall()
-        return [(relation, row)
-                for row in sorted(rows, key=lambda r: r[0])]
+    # Relations are counted, never materialized: a COUNT per
+    # relation gives the exact total, and only the requested
+    # page window [offset, offset+limit) of the concatenated
+    # deterministic stream (callers, callees, extends,
+    # unresolved; ID order within each) is fetched, via
+    # LIMIT/OFFSET per relation.  A hub with 100k callers
+    # costs one count plus at most `limit` rows, however
+    # small the char budget.  Signatures likewise are
+    # computed only for the returned page.
+    def neighbour_spec(relation, join_on, where):
+        return (relation,
+                "SELECT COUNT(DISTINCT s.id) FROM edges e "
+                f"JOIN symbols s ON s.id = e.{join_on} "
+                f"WHERE {where}",
+                "SELECT DISTINCT s.id, s.name, s.kind, s.file, "
+                "s.line_start, s.line_end FROM edges e "
+                f"JOIN symbols s ON s.id = e.{join_on} "
+                f"WHERE {where} ORDER BY s.id LIMIT ? OFFSET ?")
 
-    stream: list = []
-    totals = {}
+    specs = []
     if include_callers:
-        items = neighbours(
-            "SELECT DISTINCT s.id, s.name, s.kind, s.file, "
-            "s.line_start, s.line_end FROM edges e JOIN symbols s "
-            "ON s.id = e.from_id WHERE e.to_id = ? "
-            "AND e.kind = 'calls'", "callers")
-        totals["callers"] = len(items)
-        stream += items
+        specs.append(neighbour_spec(
+            "callers", "from_id",
+            "e.to_id = ? AND e.kind = 'calls'"))
     if include_callees:
-        items = neighbours(
-            "SELECT DISTINCT s.id, s.name, s.kind, s.file, "
-            "s.line_start, s.line_end FROM edges e JOIN symbols s "
-            "ON s.id = e.to_id WHERE e.from_id = ? "
-            "AND e.kind = 'calls'", "callees")
-        totals["callees"] = len(items)
-        stream += items
-        items = neighbours(
-            "SELECT DISTINCT s.id, s.name, s.kind, s.file, "
-            "s.line_start, s.line_end FROM edges e JOIN symbols s "
-            "ON s.id = e.to_id WHERE e.from_id = ? "
-            "AND e.kind = 'extends'", "extends")
-        totals["extends"] = len(items)
-        stream += items
+        specs.append(neighbour_spec(
+            "callees", "to_id",
+            "e.from_id = ? AND e.kind = 'calls'"))
+        specs.append(neighbour_spec(
+            "extends", "to_id",
+            "e.from_id = ? AND e.kind = 'extends'"))
     if include_unresolved:
+        specs.append((
+            "unresolved",
+            "SELECT COUNT(*) FROM unresolved_edges "
+            "WHERE from_id = ?",
+            "SELECT raw_target, kind, reason, owner_file FROM "
+            "unresolved_edges WHERE from_id = ? ORDER BY "
+            "raw_target, kind, reason, owner_file "
+            "LIMIT ? OFFSET ?"))
+    totals = {}
+    for relation, count_sql, _fetch_sql in specs:
         try:
-            rows = cur.execute(
-                "SELECT raw_target, kind, reason, owner_file FROM "
-                "unresolved_edges WHERE from_id = ? ORDER BY "
-                "raw_target, kind, reason", (root["id"],)).fetchall()
+            totals[relation] = cur.execute(
+                count_sql, (root["id"],)).fetchone()[0]
         except sqlite3.Error:
-            rows = []
-        items = [("unresolved",
-                  {"raw_target": r[0], "kind": r[1],
-                   "reason": r[2], "owner_file": r[3],
-                   "relation": "unresolved"}) for r in rows]
-        totals["unresolved"] = len(items)
-        stream += items
+            if relation != "unresolved":
+                raise
+            # Legacy DB without unresolved_edges: no rows.
+            totals[relation] = 0
+    stream_total = sum(totals.values())
 
-    if offset > len(stream):
+    if offset > stream_total:
         return _error_envelope(
             conn, max_chars, "INVALID_CURSOR",
             "Cursor offset is beyond this result; start again "
@@ -12323,7 +12391,7 @@ def context_show(conn: sqlite3.Connection, symbol: Any = None, *,
     env["coverage"]["reasons"] = sorted(
         {"limit", "max_chars", "max_source_lines"})
     env["coverage"]["truncated"] = False
-    if offset < len(stream):
+    if offset < stream_total:
         env["next_cursor"] = _make_cursor(
             "show", generation, fingerprint, offset)
     # Phase 1: source up to half the budget, so neighbours are
@@ -12345,10 +12413,40 @@ def context_show(conn: sqlite3.Connection, symbol: Any = None, *,
     if source_lines:
         pack_source(max_chars // 2)
 
+    # Fetch only this page's window of the stream: walk the
+    # relations in order, skipping whole relations before
+    # the offset and LIMIT/OFFSET-ing the ones the window
+    # overlaps.  At most `limit` rows are materialized.
+    page_rows: list = []
+    skip, remaining = offset, limit
+    for relation, _count_sql, fetch_sql in specs:
+        if remaining <= 0:
+            break
+        if skip >= totals[relation]:
+            skip -= totals[relation]
+            continue
+        take = min(remaining, totals[relation] - skip)
+        try:
+            rows = cur.execute(
+                fetch_sql, (root["id"], take, skip)).fetchall()
+        except sqlite3.Error:
+            if relation != "unresolved":
+                raise
+            rows = []
+        if relation == "unresolved":
+            page_rows += [(relation,
+                           {"raw_target": r[0], "kind": r[1],
+                            "reason": r[2], "owner_file": r[3],
+                            "relation": "unresolved"})
+                          for r in rows]
+        else:
+            page_rows += [(relation, row) for row in rows]
+        remaining -= len(rows)
+        skip = 0
+
     # Pack lazily in stream order: signature reads (cached
     # per file) happen only for items actually attempted, so
     # a tight budget never pays for a full page of reads.
-    page_rows = stream[offset:offset + limit]
     returned = {k: 0 for k in totals}
     packed = 0
     first_item = None
@@ -12396,13 +12494,13 @@ def context_show(conn: sqlite3.Connection, symbol: Any = None, *,
         pack_source(max_chars)  # fill leftover with more source
 
     consumed = offset + packed
-    if consumed >= len(stream):
+    if consumed >= stream_total:
         env["next_cursor"] = None
-    if consumed < len(stream):
+    if consumed < stream_total:
         env["next_cursor"] = _make_cursor(
             "show", generation, fingerprint, consumed)
         reasons.append("limit" if packed == limit
-                       and offset + limit < len(stream)
+                       and offset + limit < stream_total
                        else "max_chars")
     if source_total > len(packed_source) and include_source \
             and offset == 0 and source:
@@ -12466,12 +12564,12 @@ def context_show(conn: sqlite3.Connection, symbol: Any = None, *,
                     env["coverage"]["truncated"] = True
                 shed = True
                 break
-        if not shed or (packed == 0 and offset < len(stream)):
+        if not shed or (packed == 0 and offset < stream_total):
             return _error_envelope(
                 conn, max_chars, "BUDGET_TOO_SMALL",
                 "max_chars cannot hold a valid show envelope; "
                 "increase max_chars.")
-    if packed == 0 and offset < len(stream):
+    if packed == 0 and offset < stream_total:
         # Shedding for coverage growth must not produce an
         # empty page whose cursor loops forever.
         return _error_envelope(
@@ -12627,15 +12725,16 @@ def context_explore(conn: sqlite3.Connection, symbol: Any = None,
     candidates_total = 0
     candidates_capped = False
     if symbol is not None:
-        matches = _resolve_symbol(conn, symbol)
+        matches, match_total = _resolve_symbol_bounded(
+            conn, symbol, _AMBIGUOUS_PAGE_CAP)
         if not matches:
             return _error_envelope(
                 conn, max_chars, "SYMBOL_NOT_FOUND",
                 f"No symbol '{_cap_echo(symbol)}' found.",
                 hint="Search first, or check the spelling.")
-        if len(matches) > 1:
+        if match_total > 1:
             return _ambiguous_envelope(
-                conn, symbol, matches, max_chars)
+                conn, symbol, matches, match_total, max_chars)
         root_rows = matches
         entry = {"type": "symbol", "symbol": symbol}
     else:
@@ -13120,8 +13219,8 @@ def _render_error_text(env: dict) -> str:
     for cand in error.get("candidates", []):
         lines.append(f"  - {cand['id']} ({cand['location']})")
     if env["coverage"].get("truncated"):
-        lines.append("(candidate list truncated to fit "
-                     "max_chars; narrow the query)")
+        lines.append("(candidate list truncated; "
+                     "narrow the query)")
     if error.get("hint"):
         lines.append(f"Hint: {error['hint']}")
     return "\n".join(lines)

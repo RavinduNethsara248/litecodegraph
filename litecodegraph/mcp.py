@@ -35,11 +35,28 @@ from litecodegraph.core import (
     query_stats,
     context_show,
     context_explore,
+    _check_text,
     _dumps,
     _error_envelope,
     _find_db,
     _find_db_bound,
+    _unknown_problem,
 )
+
+# Whitelists for the structured tools: only these argument
+# names may reach the context functions.  Anything else —
+# including names that collide with the functions' own
+# parameters (`conn`, `expected_root`), which would raise a
+# duplicate-keyword TypeError if splatted through — is an
+# INVALID_ARGUMENT envelope, never an internal error.
+_SHOW_ARGS = frozenset({
+    "symbol", "max_chars", "limit", "max_source_lines",
+    "include_source", "include_callers", "include_callees",
+    "include_unresolved", "cursor"})
+_EXPLORE_ARGS = frozenset({
+    "symbol", "question", "direction", "depth", "max_chars",
+    "max_symbols", "max_roots", "source", "max_source_lines",
+    "include_unresolved", "cursor"})
 
 PROTOCOL = "2024-11-05"
 
@@ -170,7 +187,13 @@ def _handle_tool(name: str, args: dict) -> str:
     # Structured show/explore: every outcome, including a
     # missing index and invalid arguments, is a schema_version 1
     # envelope; isError mirrors ok=false.  Unknown arguments are
-    # rejected by the context functions, never ignored.
+    # rejected, never ignored — checked here against a
+    # whitelist before the DB lookup, so colliding names
+    # (`conn`, `expected_root`) cannot reach the context
+    # functions as duplicate keywords.  Symbol/question text
+    # is likewise validated up front (a lone surrogate is
+    # INVALID_ARGUMENT, not an internal error, whether or
+    # not the index exists).
     if name in ("codegraph_show", "codegraph_explore"):
         kwargs = {k: v for k, v in args.items() if k != "db"}
         max_chars = kwargs.get("max_chars", 12000)
@@ -178,6 +201,24 @@ def _handle_tool(name: str, args: dict) -> str:
                 or not isinstance(max_chars, int) \
                 or not 2048 <= max_chars <= 100000:
             max_chars = 12000
+        allowed = _SHOW_ARGS if name == "codegraph_show" \
+            else _EXPLORE_ARGS
+        unknown = {k: v for k, v in kwargs.items()
+                   if k not in allowed}
+        problems = []
+        if unknown:
+            problems.append(_unknown_problem(unknown))
+        for field in ("symbol", "question"):
+            if field in allowed and field in kwargs \
+                    and kwargs[field] is not None:
+                problem = _check_text(field, kwargs[field])
+                if problem:
+                    problems.append(problem)
+        if problems:
+            env = _error_envelope(
+                None, max_chars, "INVALID_ARGUMENT",
+                " ".join(problems))
+            return _dumps(env), True
         if db_path is not None and not isinstance(db_path, str):
             env = _error_envelope(
                 None, max_chars, "INVALID_ARGUMENT",
@@ -289,23 +330,65 @@ def _handle_message(msg):
     return _rpc_error(rid, -32601, f"Method not found: {method}")
 
 
+def _send(response) -> None:
+    """Serialize and write one response; a response that
+    cannot be serialized (deeply nested echoed id, lone
+    surrogate under a non-ASCII-safe encoder, ...) degrades
+    to a plain Internal error instead of killing the loop."""
+    try:
+        text = json.dumps(response)
+    except (ValueError, RecursionError, TypeError):
+        text = json.dumps(
+            _rpc_error(None, -32603, "Internal error"))
+    print(text, flush=True)
+
+
 def main():
-    """Stdio JSON-RPC loop (MCP protocol 2024-11-05)."""
+    """Stdio JSON-RPC loop (MCP protocol 2024-11-05).
+
+    The loop survives malformed input and keeps serving:
+    unparseable lines — bad JSON, an integer past Python's
+    digit limit (ValueError, not JSONDecodeError), nesting
+    past the recursion limit, undecodable bytes — get a
+    -32700 Parse error; a handler or serialization failure
+    gets -32603.  One hostile line must never end the
+    session."""
     while True:
-        line = sys.stdin.readline()
-        if not line:
+        # Read bytes when available so undecodable input is
+        # a parse error per line, not a UnicodeDecodeError
+        # that tears down the text stream.
+        stream = sys.stdin
+        buffer = getattr(stream, "buffer", None)
+        raw = buffer.readline() if buffer is not None \
+            else stream.readline()
+        if not raw:
             break
+        if isinstance(raw, bytes):
+            try:
+                line = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                _send(_rpc_error(None, -32700, "Parse error"))
+                continue
+        else:
+            line = raw
         line = line.strip()
         if not line:
             continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError:
-            print(json.dumps(_rpc_error(None, -32700, "Parse error")), flush=True)
+        except (ValueError, RecursionError):
+            _send(_rpc_error(None, -32700, "Parse error"))
             continue
-        response = _handle_message(msg)
+        try:
+            response = _handle_message(msg)
+        except Exception:
+            rid = msg.get("id") if isinstance(msg, dict) else None
+            if not (rid is None or isinstance(
+                    rid, (str, int, float, bool))):
+                rid = None
+            response = _rpc_error(rid, -32603, "Internal error")
         if response is not None:
-            print(json.dumps(response), flush=True)
+            _send(response)
 
 
 if __name__ == "__main__":

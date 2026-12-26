@@ -34,6 +34,10 @@ from litecodegraph.core import (
     load_import_map,
     _find_db_bound,
     _completeness_warning,
+    _check_text,
+    _dumps,
+    _error_envelope,
+    _render_error_text,
 )
 
 
@@ -233,6 +237,29 @@ def main():
         return
 
     # ── query commands ──
+    if args.command in ("show", "explore"):
+        # Validate the lookup text before the DB lookup: a
+        # lone surrogate (undecodable argv bytes arrive via
+        # surrogateescape) is an INVALID_ARGUMENT envelope
+        # with a nonzero exit, never a UnicodeEncodeError
+        # traceback from SQLite or print().
+        problems = []
+        for field, value in (("symbol", args.symbol),
+                             ("question",
+                              getattr(args, "question", None))):
+            if value is not None:
+                problem = _check_text(field, value)
+                if problem:
+                    problems.append(problem)
+        if problems:
+            budget = args.max_chars \
+                if 2048 <= args.max_chars <= 100000 else 12000
+            env = _error_envelope(
+                None, budget, "INVALID_ARGUMENT",
+                " ".join(problems))
+            print(_dumps(env) if args.json
+                  else _render_error_text(env))
+            sys.exit(1)
     try:
         db_path, expected_root = _find_db_bound(args.db)
     except FileNotFoundError as e:

@@ -100,7 +100,9 @@ JSON envelope (`schema_version: 1`) as the tool text, with
   `INVALID_ARGUMENT` (including unknown arguments — they are
   rejected, never ignored), `SYMBOL_NOT_FOUND`,
   `AMBIGUOUS_SYMBOL` (with `candidates`; ranking never
-  settles identity), `INDEX_NOT_FOUND`, `INVALID_CURSOR`,
+  settles identity; `candidate_count` is the exact total
+  while at most 50 candidates are fetched, more setting
+  `candidate_cap`), `INDEX_NOT_FOUND`, `INVALID_CURSOR`,
   `STALE_CURSOR`, `BUDGET_TOO_SMALL`, `INTERNAL_ERROR`.
   Raw exception text is not part of the contract.
 
