@@ -5,7 +5,8 @@ Usage:
     codegraph callers <symbol> [--db PATH] [--json]
     codegraph blast <target> [--hops N] [--db PATH] [--json]
     codegraph search <query> [--db PATH] [--json]
-    codegraph show <symbol> [--db PATH] [--json]
+    codegraph show <symbol> [--db PATH] [--json] [--max-chars N]
+    codegraph explore [<symbol>] [--question TEXT] [--db PATH] [--json]
     codegraph stats [--db PATH] [--json]
 """
 
@@ -25,6 +26,7 @@ from litecodegraph.core import (
     query_blast,
     query_search,
     query_show,
+    query_explore,
     query_stats,
     export_graph,
     watch_project,
@@ -51,7 +53,8 @@ def main():
             "  codegraph index .\n"
             "  codegraph callers format_tokens\n"
             "  codegraph blast format_tokens --hops 2\n"
-            "  codegraph search report --json"
+            "  codegraph search report --json\n"
+            "  codegraph explore --question 'how does format_tokens work' --json"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -87,8 +90,41 @@ def main():
     p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     # show
-    p = sub.add_parser("show", help="Show symbol: source + callers + callees (ambiguous names report candidates)")
+    p = sub.add_parser("show", help="Show symbol: budgeted structured context (source window + callers/callees; ambiguous names report candidates)")
     p.add_argument("symbol", help="Bare name, qualified name, or full symbol ID")
+    p.add_argument("--max-chars", type=int, default=12000,
+                   help="Character budget for the serialized JSON envelope (2048-100000, default 12000)")
+    p.add_argument("--limit", type=int, default=40,
+                   help="Max relation items per page (default 40)")
+    p.add_argument("--max-source-lines", type=int, default=80,
+                   help="Max source lines in the window (default 80)")
+    p.add_argument("--no-source", action="store_true",
+                   help="Omit the source window")
+    p.add_argument("--cursor", help="Continuation cursor from a previous show page")
+    p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+
+    # explore
+    p = sub.add_parser("explore", help="Explore budgeted context from a symbol or a question (keywords -> candidate roots)")
+    p.add_argument("symbol", nargs="?",
+                   help="Bare name, qualified name, or full symbol ID (omit with --question)")
+    p.add_argument("--question",
+                   help="Natural-language question; keywords propose candidate roots")
+    p.add_argument("--direction", choices=["both", "callers", "callees"],
+                   default="both", help="Traversal direction (default both)")
+    p.add_argument("--depth", type=int, default=2,
+                   help="Traversal depth 0-4 (default 2)")
+    p.add_argument("--max-chars", type=int, default=12000,
+                   help="Character budget for the serialized JSON envelope (2048-100000, default 12000)")
+    p.add_argument("--max-symbols", type=int, default=50,
+                   help="Max symbols per page (default 50); the char budget is primary")
+    p.add_argument("--max-roots", type=int, default=3,
+                   help="Max candidate roots for --question (default 3)")
+    p.add_argument("--source", choices=["none", "root"], default="root",
+                   help="Include root source windows (default root)")
+    p.add_argument("--max-source-lines", type=int, default=40,
+                   help="Max source lines per root window (default 40)")
+    p.add_argument("--cursor", help="Continuation cursor from a previous explore page")
     p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
     p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
@@ -227,9 +263,34 @@ def main():
                 warning = _completeness_warning(conn)
                 if warning:
                     print(warning, file=sys.stderr)
-        elif args.command == "show":
-            print(query_show(conn, args.symbol, as_json,
-                             expected_root=expected_root))
+        elif args.command in ("show", "explore"):
+            if args.command == "show":
+                out = query_show(
+                    conn, args.symbol, as_json,
+                    expected_root=expected_root,
+                    max_chars=args.max_chars, limit=args.limit,
+                    max_source_lines=args.max_source_lines,
+                    include_source=not args.no_source,
+                    cursor=args.cursor)
+            else:
+                out = query_explore(
+                    conn, args.symbol, args.question, as_json,
+                    expected_root=expected_root,
+                    direction=args.direction, depth=args.depth,
+                    max_chars=args.max_chars,
+                    max_symbols=args.max_symbols,
+                    max_roots=args.max_roots, source=args.source,
+                    max_source_lines=args.max_source_lines,
+                    cursor=args.cursor)
+            print(out)
+            # A structured error envelope (ambiguous, not
+            # found, invalid argument, stale cursor, ...) is
+            # printed in full, then the CLI exits nonzero so
+            # scripts and agents can tell it from success.
+            if as_json and not json.loads(out)["ok"]:
+                sys.exit(1)
+            if not as_json and out.startswith("Error ["):
+                sys.exit(1)
         elif args.command == "stats":
             print(query_stats(conn, as_json))
     except sqlite3.Error as e:

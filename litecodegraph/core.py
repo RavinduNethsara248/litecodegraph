@@ -10971,6 +10971,12 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     cur.execute("INSERT INTO symbols_fts(rowid, name, file, kind) SELECT rowid, name, file, kind FROM symbols")
     indexed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     failed_sorted = sorted(set(failed_reads))
+    # Generation: content hash of the graph being published, so
+    # show/explore cursors can pin to this exact graph state
+    # (indexed_at has only second precision).  Computed inside
+    # the transaction, before commit, from the stored rows.
+    generation = _graph_generation(
+        cur, not failed_sorted, failed_sorted)
     cur.executemany(
         "DELETE FROM meta WHERE key = ?",
         [(k,) for k in sorted(meta_deletes - set(meta_updates))],
@@ -10986,6 +10992,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
          # later queries (CLI or MCP) can tell "complete
          # graph, no callers" from "incomplete graph, no indexed
          # callers" instead of only the indexing caller knowing.
+         ("index_generation", generation),
          ("index_complete", "0" if failed_sorted else "1"),
          ("index_failed", json.dumps(failed_sorted))]
         + sorted(meta_updates.items()),
@@ -11017,6 +11024,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         "db": db_path,
         "project_root": project_dir,
         "indexed_at": indexed_at,
+        "generation": generation,
     }
 
 def _atomic_force_rebuild(project_dir: str, db_path: str,
@@ -11587,101 +11595,1190 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
     return "\n".join(text_lines)
 
 
-def query_show(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
-               expected_root: Optional[str] = None) -> str:
-    cur = conn.cursor()
+# ── Structured show / explore (schema_version 1) ─────────────────────────────
+#
+# One-call budgeted context for agents, shared by the CLI and MCP.
+# Design rules (docs/mcp.md has the public contract):
+#   * `max_chars` is the primary budget and bounds the exact
+#     escaped, compact serialized JSON envelope — never source
+#     text alone, and the JSON is never cut mid-string.  IDs are
+#     never truncated; an item that cannot fit whole is omitted
+#     (and flagged) or, when even an empty page cannot hold the
+#     next item, reported as BUDGET_TOO_SMALL.
+#   * Ambiguity is never settled by ranking: a symbol lookup with
+#     several matches returns AMBIGUOUS_SYMBOL with candidates.
+#     Ranking only orders presentation (explore symbols) and the
+#     explicitly-labelled candidate roots of a question query.
+#   * Pagination is deterministic recomputation pinned to the
+#     index generation (a content hash of the stored graph, see
+#     _graph_generation): a cursor carries tool, generation, a
+#     fingerprint of the query parameters, and the offset into
+#     the deterministic item order.  Same generation + same
+#     parameters => no duplicates or omissions across pages.
+#     Cursors are unsigned — they cannot elevate access, because
+#     the DB is chosen by the caller and the parameters must
+#     match the fingerprint.
+#   * Source is returned only through _read_source's trust and
+#     freshness gates; stale/missing/unverified source is
+#     withheld and labelled, never presented as current.
+
+import base64 as _base64
+
+_CONTEXT_SCHEMA = 1
+_MAX_CHARS_DEFAULT = 12000
+_MAX_CHARS_MIN = 2048
+_MAX_CHARS_MAX = 100000
+_TRAVERSAL_CAP = 2000
+_SIGNATURE_CAP = 200
+
+
+def _graph_generation(cur, complete: bool, failed: list) -> str:
+    """Content hash identifying one published graph state.
+
+    Hashes the stored files (path+content hash), symbols, edges
+    and unresolved rows in a fixed order, plus completeness.
+    A no-op reindex therefore keeps the same generation (cursors
+    stay valid), while any graph change produces a new one.
+    `indexed_at` alone cannot do this: it has second precision.
+    """
+    h = hashlib.sha256()
+    h.update(f"id_version={ID_VERSION}\ncomplete={complete}\n"
+             f"failed={json.dumps(failed)}\n".encode())
+    for table, query in (
+        ("files", "SELECT path, hash FROM files ORDER BY path"),
+        ("symbols", "SELECT id, name, kind, file, line_start, "
+                    "line_end FROM symbols ORDER BY id"),
+        ("edges", "SELECT from_id, to_id, kind, owner_file FROM "
+                  "edges ORDER BY from_id, to_id, kind, owner_file"),
+        ("unresolved", "SELECT from_id, raw_target, kind, reason, "
+                       "owner_file FROM unresolved_edges ORDER BY "
+                       "from_id, raw_target, kind, reason, owner_file"),
+    ):
+        h.update(f"[{table}]\n".encode())
+        for row in cur.execute(query):
+            h.update(json.dumps(row, ensure_ascii=True).encode())
+            h.update(b"\n")
+    return h.hexdigest()[:32]
+
+
+def _index_generation(conn: sqlite3.Connection) -> Optional[str]:
+    """Stored generation, or None for a DB that predates it."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'index_generation'"
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row and row[0] else None
+
+
+def _index_block(conn: sqlite3.Connection) -> dict:
+    complete, failed = _index_completeness(conn)
+    try:
+        meta = dict(conn.execute(
+            "SELECT key, value FROM meta WHERE key IN "
+            "('indexed_at')").fetchall())
+    except sqlite3.Error:
+        meta = {}
+    return {"generation": _index_generation(conn),
+            "complete": complete, "failed": failed,
+            "indexed_at": meta.get("indexed_at")}
+
+
+def _dumps(obj: Any) -> str:
+    """The exact serialization the char budget is measured on."""
+    return json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+
+
+def _envelope(conn: sqlite3.Connection, max_chars: int) -> dict:
+    return {"schema_version": _CONTEXT_SCHEMA, "ok": True,
+            "index": _index_block(conn),
+            "budget": {"unit": "characters", "limit": max_chars,
+                       "used": 0},
+            "coverage": {"truncated": False, "reasons": []},
+            "next_cursor": None}
+
+
+def _finalize(env: dict, max_chars: int) -> int:
+    """Set budget.used to the exact serialized length (fixed
+    point: the digit count of `used` itself is part of it)."""
+    for _ in range(6):
+        size = len(_dumps(env))
+        if env["budget"]["used"] == size:
+            return size
+        env["budget"]["used"] = size
+    return len(_dumps(env))
+
+
+def _fits(env: dict, max_chars: int) -> bool:
+    return _finalize(env, max_chars) <= max_chars
+
+
+def _error_envelope(conn, max_chars: int, code: str, message: str,
+                    **extra) -> dict:
+    env = _envelope(conn, max_chars) if conn is not None else {
+        "schema_version": _CONTEXT_SCHEMA, "ok": False,
+        "index": {"generation": None, "complete": None,
+                  "failed": [], "indexed_at": None},
+        "budget": {"unit": "characters", "limit": max_chars,
+                   "used": 0},
+        "coverage": {"truncated": False, "reasons": []},
+        "next_cursor": None}
+    env["ok"] = False
+    env["error"] = {"code": code, "message": message, **extra}
+    _finalize(env, max_chars)
+    return env
+
+
+def _check_int(name: str, value: Any, lo: int, hi: int):
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not lo <= value <= hi:
+        return (f"{name} must be an integer between {lo} and "
+                f"{hi}, got {value!r}.")
+    return None
+
+
+def _check_bool(name: str, value: Any):
+    if not isinstance(value, bool):
+        return f"{name} must be a boolean, got {value!r}."
+    return None
+
+
+def _check_text(name: str, value: Any):
+    if not isinstance(value, str) or not value.strip() \
+            or len(value) > 2048:
+        return (f"{name} must be a non-empty string of at most "
+                "2048 characters.")
+    return None
+
+
+def _fingerprint(params: dict) -> str:
+    return hashlib.sha256(
+        _dumps(params).encode()).hexdigest()[:16]
+
+
+def _make_cursor(tool: str, generation, fingerprint: str,
+                 offset: int) -> str:
+    raw = _dumps({"v": 1, "tool": tool, "gen": generation,
+                  "fp": fingerprint, "off": offset})
+    return _base64.urlsafe_b64encode(raw.encode()).decode()
+
+
+def _parse_cursor(cursor, tool: str, generation, fingerprint: str):
+    """(offset, error_code, error_message)."""
+    if cursor is None:
+        return 0, None, None
+    try:
+        raw = _base64.urlsafe_b64decode(
+            cursor.encode() + b"=" * (-len(cursor) % 4))
+        data = json.loads(raw.decode())
+        if not isinstance(data, dict) or data.get("v") != 1 \
+                or not isinstance(data.get("off"), int) \
+                or isinstance(data.get("off"), bool) \
+                or data["off"] < 0:
+            raise ValueError
+    except Exception:
+        return None, "INVALID_CURSOR", \
+            "Cursor is malformed; start again without a cursor."
+    if data.get("tool") != tool or data.get("fp") != fingerprint:
+        return None, "INVALID_CURSOR", \
+            ("Cursor does not belong to this query (tool or "
+             "parameters differ); start again without a cursor.")
+    if data.get("gen") != generation:
+        return None, "STALE_CURSOR", \
+            ("The index changed since this cursor was issued; "
+             "start again without a cursor.")
+    return data["off"], None, None
+
+
+def _signature(source: str) -> Optional[str]:
+    """Declaration line(s) from fresh source: the first
+    non-empty lines up to a `:`/`{`/`;` terminator, at most 3
+    lines, whitespace-collapsed and length-capped (flagged by
+    the caller via _SIGNATURE_CAP when it had to cut)."""
+    parts = []
+    for line in source.splitlines():
+        stripped = line.strip()
+        if not stripped and not parts:
+            continue
+        if stripped:
+            parts.append(stripped)
+        if len(parts) >= 3 or stripped.endswith((":", "{", ";")):
+            break
+    if not parts:
+        return None
+    joined = " ".join(parts)
+    return joined[:_SIGNATURE_CAP]
+
+
+def _symbol_block(conn, row, expected_root, with_signature=True):
+    """Structured symbol entry; signature only from fresh,
+    hash-verified source (None + source_status otherwise)."""
+    sym_id, name, kind, file, ls, le = row
+    block = {"id": sym_id, "kind": kind,
+             "file": file, "line_start": ls, "line_end": le,
+             "location": f"{file}:{ls}",
+             "signature": None, "source_status": "not_checked"}
+    if kind == "file":
+        block["source_status"] = "not_applicable"
+        return block, ""
+    if with_signature:
+        stale_out: dict = {}
+        source = _read_source(conn, sym_id, os.getcwd(),
+                              stale_out=stale_out,
+                              expected_root=expected_root)
+        block["source_status"] = stale_out.get(
+            "source_status", "unverified")
+        if source:
+            block["signature"] = _signature(source)
+            if block["signature"] and \
+                    len(block["signature"]) >= _SIGNATURE_CAP:
+                block["signature_truncated"] = True
+        return block, source
+    return block, ""
+
+
+def _source_window(source: str, line_start: int,
+                   max_lines: int) -> tuple:
+    """(lines, total) — numbered source lines from line_start,
+    capped at max_lines; total is the symbol's line count."""
+    raw = source.splitlines()
+    total = len(raw)
+    lines = [{"line": line_start + i, "text": text}
+             for i, text in enumerate(raw[:max_lines])]
+    return lines, total
+
+
+def _ambiguous_envelope(conn, symbol: str, matches: list,
+                        max_chars: int) -> dict:
+    candidates = [{"id": r[0], "kind": r[2], "file": r[3],
+                   "line_start": r[4],
+                   "location": f"{r[3]}:{r[4]}"} for r in matches]
+    env = _error_envelope(
+        conn, max_chars, "AMBIGUOUS_SYMBOL",
+        f"Ambiguous symbol '{symbol}': {len(matches)} matches. "
+        "Use a qualified name or full ID.",
+        candidates=[], candidate_count=len(candidates),
+        hint="Retry with a canonical symbol ID.")
+    # Candidates are packed whole within the budget; any that
+    # do not fit are flagged, never silently dropped.
+    for cand in candidates:
+        env["error"]["candidates"].append(cand)
+        if not _fits(env, max_chars):
+            env["error"]["candidates"].pop()
+            env["coverage"]["truncated"] = True
+            env["coverage"]["reasons"] = ["max_chars"]
+            break
+    _finalize(env, max_chars)
+    return env
+
+
+def context_show(conn: sqlite3.Connection, symbol: Any = None, *,
+                 max_chars: int = _MAX_CHARS_DEFAULT,
+                 limit: int = 40, max_source_lines: int = 80,
+                 include_source: bool = True,
+                 include_callers: bool = True,
+                 include_callees: bool = True,
+                 include_unresolved: bool = True,
+                 cursor: Optional[str] = None,
+                 expected_root: Optional[str] = None,
+                 **unknown) -> dict:
+    """Structured show envelope (schema_version 1).
+
+    Root symbol with signature and a numbered source window,
+    plus caller/callee/extends/unresolved relations packed
+    whole within `max_chars` of serialized JSON.  `limit` caps
+    relation items per page; `next_cursor` continues the
+    deterministic relation order on the same index generation.
+    Source is included on the first page only.
+    """
+    problems = [p for p in (
+        _check_text("symbol", symbol),
+        _check_int("max_chars", max_chars,
+                   _MAX_CHARS_MIN, _MAX_CHARS_MAX),
+        _check_int("limit", limit, 1, 200),
+        _check_int("max_source_lines", max_source_lines, 0, 300),
+        _check_bool("include_source", include_source),
+        _check_bool("include_callers", include_callers),
+        _check_bool("include_callees", include_callees),
+        _check_bool("include_unresolved", include_unresolved),
+    ) if p]
+    if unknown:
+        problems.append("unknown argument(s): "
+                        + ", ".join(sorted(unknown)) + ".")
+    if cursor is not None and not isinstance(cursor, str):
+        problems.append("cursor must be a string.")
+    if problems:
+        budget = max_chars if isinstance(max_chars, int) \
+            and not isinstance(max_chars, bool) \
+            and _MAX_CHARS_MIN <= max_chars <= _MAX_CHARS_MAX \
+            else _MAX_CHARS_DEFAULT
+        return _error_envelope(conn, budget, "INVALID_ARGUMENT",
+                               " ".join(problems))
+
     matches = _resolve_symbol(conn, symbol)
     if not matches:
-        if as_json:
-            return json.dumps({"error": f"No symbol '{symbol}' found.",
-                               **_completeness_fields(conn)})
-        warning = _completeness_warning(conn)
-        text = f"No symbol '{symbol}' found."
-        return f"{warning}\n{text}" if warning else text
+        return _error_envelope(
+            conn, max_chars, "SYMBOL_NOT_FOUND",
+            f"No symbol '{symbol}' found.",
+            hint="Search first, or check the spelling.")
     if len(matches) > 1:
-        return _ambiguous(symbol, matches, as_json, conn=conn)
-    sym_id, name, kind, file, ls, le = matches[0]
+        return _ambiguous_envelope(conn, symbol, matches, max_chars)
 
-    # Callers/callees/extends: canonical full IDs in JSON,
-    # shortened only in the text rendering below.
-    cur.execute("SELECT DISTINCT e.from_id FROM edges e WHERE e.to_id=? AND e.kind='calls'", (sym_id,))
-    caller_ids = sorted(r[0] for r in cur.fetchall())
-    callers = [_fmt_caller(c) for c in caller_ids]
+    fingerprint = _fingerprint({
+        "tool": "show", "symbol": matches[0][0],
+        "max_source_lines": max_source_lines,
+        "include_source": include_source,
+        "include_callers": include_callers,
+        "include_callees": include_callees,
+        "include_unresolved": include_unresolved})
+    generation = _index_generation(conn)
+    offset, code, message = _parse_cursor(
+        cursor, "show", generation, fingerprint)
+    if code:
+        return _error_envelope(conn, max_chars, code, message)
 
-    cur.execute("SELECT DISTINCT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='calls'", (sym_id,))
-    callee_ids = sorted(r[0] for r in cur.fetchall())
-    callees = [_fmt_caller(c) for c in callee_ids]
+    root, source = _symbol_block(conn, matches[0], expected_root)
+    cur = conn.cursor()
 
-    cur.execute("SELECT DISTINCT e.to_id FROM edges e WHERE e.from_id=? AND e.kind='extends'", (sym_id,))
-    extends_ids = sorted(r[0] for r in cur.fetchall())
-    extends = [r.partition("::")[2] or r for r in extends_ids]
+    def neighbours(sql, relation):
+        # Raw rows only: signatures (a source read + hash check
+        # each) are computed for the returned page, not for
+        # every neighbour of a high fan-in symbol.
+        rows = cur.execute(sql, (root["id"],)).fetchall()
+        return [(relation, row)
+                for row in sorted(rows, key=lambda r: r[0])]
 
-    # Source is read from the indexed project, not from wherever
-    # the query runs — but the stored root is DB-controlled, so
-    # _read_source validates it (exists, is a directory, matches
-    # expected_root when the DB was auto-bound) instead of
-    # trusting it blindly.  Legacy DBs without a stored root fall
-    # back to the cwd only; the old home-directory probing guess
-    # is gone.
-    stale_out: dict = {}
-    source = _read_source(conn, sym_id, os.getcwd(),
-                          stale_out=stale_out,
-                          expected_root=expected_root)
-    stale = bool(stale_out.get("stale"))
-    source_status = stale_out.get("source_status", "unverified")
-    index_complete, index_failed = _index_completeness(conn)
+    stream: list = []
+    totals = {}
+    if include_callers:
+        items = neighbours(
+            "SELECT DISTINCT s.id, s.name, s.kind, s.file, "
+            "s.line_start, s.line_end FROM edges e JOIN symbols s "
+            "ON s.id = e.from_id WHERE e.to_id = ? "
+            "AND e.kind = 'calls'", "callers")
+        totals["callers"] = len(items)
+        stream += items
+    if include_callees:
+        items = neighbours(
+            "SELECT DISTINCT s.id, s.name, s.kind, s.file, "
+            "s.line_start, s.line_end FROM edges e JOIN symbols s "
+            "ON s.id = e.to_id WHERE e.from_id = ? "
+            "AND e.kind = 'calls'", "callees")
+        totals["callees"] = len(items)
+        stream += items
+        items = neighbours(
+            "SELECT DISTINCT s.id, s.name, s.kind, s.file, "
+            "s.line_start, s.line_end FROM edges e JOIN symbols s "
+            "ON s.id = e.to_id WHERE e.from_id = ? "
+            "AND e.kind = 'extends'", "extends")
+        totals["extends"] = len(items)
+        stream += items
+    if include_unresolved:
+        try:
+            rows = cur.execute(
+                "SELECT raw_target, kind, reason, owner_file FROM "
+                "unresolved_edges WHERE from_id = ? ORDER BY "
+                "raw_target, kind, reason", (root["id"],)).fetchall()
+        except sqlite3.Error:
+            rows = []
+        items = [("unresolved",
+                  {"raw_target": r[0], "kind": r[1],
+                   "reason": r[2], "owner_file": r[3],
+                   "relation": "unresolved"}) for r in rows]
+        totals["unresolved"] = len(items)
+        stream += items
 
-    out = {
-        "symbol": sym_id,
-        "kind": kind,
-        "file": file,
-        "lines": [ls, le],
-        "extends": extends_ids,
-        "callers": caller_ids,
-        "callees": callee_ids,
-        "source": source,
-        "stale": stale,
-        "source_status": source_status,
-        "index_complete": index_complete,
-        "index_failed": index_failed,
-    }
-    if as_json:
-        return json.dumps(out, indent=2)
-    qualified = sym_id.partition("::")[2] or name
-    lines = [f"=== {qualified} ({file}:{ls}-{le}) ==="]
-    if source_status == "modified":
+    env = _envelope(conn, max_chars)
+    # Legacy scalar aliases (cheap, kept for existing consumers);
+    # the structured root/relations are the contract.
+    env.update({"symbol": root["id"],
+                "stale": root["source_status"] != "fresh",
+                "source_status": root["source_status"],
+                "index_complete": env["index"]["complete"],
+                "index_failed": env["index"]["failed"],
+                "root": root, "callers": [], "callees": [],
+                "extends": [], "unresolved": []})
+    root["source"] = None
+    source_lines, source_total = ([], 0)
+    if include_source and offset == 0 and source:
+        source_lines, source_total = _source_window(
+            source, root["line_start"], max_source_lines)
+    elif source:
+        source_total = len(source.splitlines())
+    root["source_total_lines"] = source_total
+    if not _fits(env, max_chars):
+        return _error_envelope(
+            conn, max_chars, "BUDGET_TOO_SMALL",
+            "max_chars cannot hold even the root symbol entry; "
+            "increase max_chars.")
+
+    reasons: list = []
+    # Phase 1: source up to half the budget, so neighbours are
+    # not starved; phase 2 (below) fills leftover space.
+    packed_source: list = []
+
+    def pack_source(cap: int) -> None:
+        while len(packed_source) < len(source_lines):
+            packed_source.append(source_lines[len(packed_source)])
+            root["source"] = {"start_line": root["line_start"],
+                              "lines": packed_source}
+            if _finalize(env, max_chars) > cap:
+                packed_source.pop()
+                break
+        root["source"] = ({"start_line": root["line_start"],
+                           "lines": packed_source}
+                          if packed_source else None)
+
+    if source_lines:
+        pack_source(max_chars // 2)
+
+    page = []
+    for relation, row in stream[offset:offset + limit]:
+        if relation == "unresolved":
+            page.append((relation, row))
+        else:
+            block, _ = _symbol_block(conn, row, expected_root)
+            block["relation"] = relation
+            page.append((relation, block))
+    returned = {k: 0 for k in totals}
+    packed = 0
+    for relation, item in page:
+        env[relation].append(item)
+        if not _fits(env, max_chars):
+            env[relation].pop()
+            break
+        returned[relation] += 1
+        packed += 1
+    if page and packed == 0:
+        # The next relation item cannot fit even on an empty
+        # page (source already trimmed to half the budget):
+        # drop the source window and retry once before failing.
+        saved, packed_source = packed_source, []
+        root["source"] = None
+        relation, item = page[0]
+        env[relation].append(item)
+        if _fits(env, max_chars):
+            returned[relation] += 1
+            packed = 1
+            reasons.append("max_chars")
+        else:
+            env[relation].pop()
+            root["source"] = ({"start_line": root["line_start"],
+                               "lines": saved} if saved else None)
+            packed_source = saved
+            return _error_envelope(
+                conn, max_chars, "BUDGET_TOO_SMALL",
+                "max_chars cannot hold the next relation item "
+                "whole; increase max_chars.")
+    if source_lines and packed == len(page):
+        pack_source(max_chars)  # fill leftover with more source
+
+    consumed = offset + packed
+    if consumed < len(stream):
+        env["next_cursor"] = _make_cursor(
+            "show", generation, fingerprint, consumed)
+        reasons.append("limit" if packed == limit
+                       and offset + limit < len(stream)
+                       else "max_chars")
+    if source_total > len(packed_source) and include_source \
+            and offset == 0 and source:
+        reasons.append("max_source_lines"
+                       if len(source_lines) >= max_source_lines
+                       and len(packed_source) == len(source_lines)
+                       else "max_chars")
+    env["coverage"].update({
+        "relations": {k: {"returned": returned[k], "total": v}
+                      for k, v in totals.items()},
+        "source_lines_returned": len(packed_source),
+        "source_lines_total": source_total,
+        "source_included": bool(packed_source),
+    })
+    env["coverage"]["reasons"] = sorted(set(reasons))
+    env["coverage"]["truncated"] = bool(reasons)
+    # Coverage/cursor additions may have pushed the envelope
+    # over budget: shed source lines first, then relation
+    # items (rewinding the cursor), never the flags.
+    while not _fits(env, max_chars):
+        if packed_source:
+            packed_source.pop()
+            root["source"] = ({"start_line": root["line_start"],
+                               "lines": packed_source}
+                              if packed_source else None)
+            env["coverage"]["source_lines_returned"] = \
+                len(packed_source)
+            env["coverage"]["source_included"] = \
+                bool(packed_source)
+            if "max_chars" not in env["coverage"]["reasons"]:
+                env["coverage"]["reasons"] = sorted(
+                    env["coverage"]["reasons"] + ["max_chars"])
+                env["coverage"]["truncated"] = True
+            continue
+        shed = False
+        for relation in ("unresolved", "extends", "callees",
+                         "callers"):
+            if env.get(relation):
+                env[relation].pop()
+                returned[relation] -= 1
+                packed -= 1
+                consumed -= 1
+                env["coverage"]["relations"][relation][
+                    "returned"] = returned[relation]
+                env["next_cursor"] = _make_cursor(
+                    "show", generation, fingerprint, consumed)
+                if "max_chars" not in env["coverage"]["reasons"]:
+                    env["coverage"]["reasons"] = sorted(
+                        env["coverage"]["reasons"] + ["max_chars"])
+                    env["coverage"]["truncated"] = True
+                shed = True
+                break
+        if not shed:
+            return _error_envelope(
+                conn, max_chars, "BUDGET_TOO_SMALL",
+                "max_chars cannot hold a valid show envelope; "
+                "increase max_chars.")
+    _finalize(env, max_chars)
+    return env
+
+
+_STOPWORDS = frozenset(
+    "how does do did what where when why which who whom the a an "
+    "and or of to in on for with from into is are was were be "
+    "been it its this that these those i we you he she they "
+    "work works working used use using".split())
+
+
+def _keywords(question: str) -> list:
+    """Deterministic keyword extraction: whole identifiers plus
+    their snake/camel parts, minus stopwords, order-stable."""
+    seen: list = []
+    for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", question):
+        parts = [token.lower()]
+        parts += [p.lower() for p in
+                  re.findall(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|"
+                             r"[a-z0-9]+", token)]
+        parts += token.lower().split("_")
+        for part in parts:
+            if len(part) >= 3 and part not in _STOPWORDS \
+                    and part not in seen:
+                seen.append(part)
+    return seen[:12]
+
+
+def _question_candidates(conn, question: str) -> list:
+    """Ranked candidate symbols for a question.  Ranking here
+    only proposes roots for exploration — it never settles the
+    identity of a symbol lookup."""
+    keywords = _keywords(question)
+    if not keywords:
+        return [], keywords, False
+    clauses, params = [], []
+    for kw in keywords:
+        like = "%" + kw.replace("\\", "\\\\") \
+            .replace("%", "\\%").replace("_", "\\_") + "%"
+        clauses.append("(lower(name) LIKE ? ESCAPE '\\' OR "
+                       "lower(id) LIKE ? ESCAPE '\\' OR "
+                       "lower(file) LIKE ? ESCAPE '\\')")
+        params += [like, like, like]
+    rows = conn.execute(
+        "SELECT id, name, kind, file, line_start, line_end FROM "
+        "symbols WHERE kind != 'file' AND ("
+        + " OR ".join(clauses) + ") ORDER BY id LIMIT 500",
+        params).fetchall()
+    scored = []
+    for row in rows:
+        sym_id, name, kind, file, ls, le = row
+        name_l = name.lower()
+        name_parts = set(_keywords(name)) | {name_l}
+        qualified = sym_id.partition("::")[2].lower()
+        file_parts = set(re.split(r"[^a-z0-9]+", file.lower()))
+        score, matched = 0, []
+        for kw in keywords:
+            points = 0
+            if name_l == kw:
+                points = 20
+            elif kw in name_parts:
+                points = 10
+            elif kw in name_l:
+                points = 4
+            if kw in qualified and points < 6:
+                points = max(points, 6) if points else 6
+            if kw in file_parts:
+                points += 3
+            if points:
+                score += points
+                matched.append(kw)
+        if score:
+            scored.append((score, row, matched))
+    scored.sort(key=lambda item: (-item[0], item[1][0]))
+    return scored, keywords, len(rows) >= 500
+
+
+def context_explore(conn: sqlite3.Connection, symbol: Any = None,
+                    question: Any = None, *,
+                    direction: str = "both", depth: int = 2,
+                    max_chars: int = _MAX_CHARS_DEFAULT,
+                    max_symbols: int = 50, max_roots: int = 3,
+                    source: str = "root",
+                    max_source_lines: int = 40,
+                    include_unresolved: bool = True,
+                    cursor: Optional[str] = None,
+                    expected_root: Optional[str] = None,
+                    **unknown) -> dict:
+    """Structured explore envelope (schema_version 1).
+
+    Entry is either `symbol` (unique lookup; ambiguity is an
+    error with candidates) or `question` (keywords -> ranked
+    candidate roots, explored multi-root; candidates are
+    proposals, not identity claims).  Breadth-first traversal
+    over callers/callees to `depth`, symbols ordered by
+    (distance, relation, capped path count, ID) and packed
+    whole within `max_chars`; `next_cursor` continues the
+    symbol order on the same index generation.
+    """
+    problems = [p for p in (
+        _check_int("max_chars", max_chars,
+                   _MAX_CHARS_MIN, _MAX_CHARS_MAX),
+        _check_int("depth", depth, 0, 4),
+        _check_int("max_symbols", max_symbols, 1, 200),
+        _check_int("max_roots", max_roots, 1, 5),
+        _check_int("max_source_lines", max_source_lines, 0, 300),
+        _check_bool("include_unresolved", include_unresolved),
+    ) if p]
+    if direction not in ("both", "callers", "callees"):
+        problems.append("direction must be 'both', 'callers' or "
+                        "'callees'.")
+    if source not in ("none", "root"):
+        problems.append("source must be 'none' or 'root'.")
+    if (symbol is None) == (question is None):
+        problems.append("exactly one of symbol or question is "
+                        "required.")
+    elif symbol is not None:
+        p = _check_text("symbol", symbol)
+        if p:
+            problems.append(p)
+    else:
+        p = _check_text("question", question)
+        if p:
+            problems.append(p)
+    if unknown:
+        problems.append("unknown argument(s): "
+                        + ", ".join(sorted(unknown)) + ".")
+    if cursor is not None and not isinstance(cursor, str):
+        problems.append("cursor must be a string.")
+    if problems:
+        budget = max_chars if isinstance(max_chars, int) \
+            and not isinstance(max_chars, bool) \
+            and _MAX_CHARS_MIN <= max_chars <= _MAX_CHARS_MAX \
+            else _MAX_CHARS_DEFAULT
+        return _error_envelope(conn, budget, "INVALID_ARGUMENT",
+                               " ".join(problems))
+
+    candidates: list = []
+    keywords: list = []
+    candidates_total = 0
+    candidates_capped = False
+    if symbol is not None:
+        matches = _resolve_symbol(conn, symbol)
+        if not matches:
+            return _error_envelope(
+                conn, max_chars, "SYMBOL_NOT_FOUND",
+                f"No symbol '{symbol}' found.",
+                hint="Search first, or check the spelling.")
+        if len(matches) > 1:
+            return _ambiguous_envelope(
+                conn, symbol, matches, max_chars)
+        root_rows = matches
+        entry = {"type": "symbol", "symbol": symbol}
+    else:
+        scored, keywords, scan_capped = _question_candidates(
+            conn, question)
+        candidates_total = None if scan_capped else len(scored)
+        candidates_capped = scan_capped or len(scored) > 10
+        # Roots must clear a score floor (a name-token match, or
+        # a third of the top score): weak substring/file matches
+        # stay candidates for the caller to judge, they do not
+        # silently become traversal roots.  The single best
+        # candidate always roots, however weak.
+        if scored:
+            floor = max(10, scored[0][0] // 3)
+            eligible = [item for item in scored
+                        if item[0] >= floor] or scored[:1]
+        else:
+            eligible = []
+        root_rows = [row for _, row, _ in eligible[:max_roots]]
+        root_ids = {r[0] for r in root_rows}
+        candidates = [{"id": row[0], "kind": row[2],
+                       "file": row[3], "line_start": row[4],
+                       "location": f"{row[3]}:{row[4]}",
+                       "score": score, "matched_keywords": matched,
+                       "is_root": row[0] in root_ids}
+                      for score, row, matched in scored[:10]]
+        entry = {"type": "question", "question": question,
+                 "keywords": keywords}
+
+    fingerprint = _fingerprint({
+        "tool": "explore", "entry": entry,
+        "root_ids": [r[0] for r in root_rows],
+        "direction": direction, "depth": depth,
+        "max_roots": max_roots, "source": source,
+        "max_source_lines": max_source_lines,
+        "include_unresolved": include_unresolved})
+    generation = _index_generation(conn)
+    offset, code, message = _parse_cursor(
+        cursor, "explore", generation, fingerprint)
+    if code:
+        return _error_envelope(conn, max_chars, code, message)
+
+    # Breadth-first traversal, server-side capped so a small
+    # response budget never authorizes unbounded work.
+    root_ids = [r[0] for r in root_rows]
+    nodes: dict = {}   # id -> [distance, relation, paths]
+    traversed_edges: set = set()
+    frontier = list(root_ids)
+    visited = set(root_ids)
+    traversal_capped = False
+    cur = conn.cursor()
+    for distance in range(1, depth + 1):
+        if not frontier:
+            break
+        next_frontier: list = []
+        for node_id in sorted(frontier):
+            found = []
+            # Fetch is capped per node (deterministic order) so
+            # one hub cannot make traversal unbounded; hitting
+            # the cap flags traversal_cap and nulls the totals.
+            fetch_cap = _TRAVERSAL_CAP + 1
+            if direction in ("both", "callees"):
+                rows = cur.execute(
+                    "SELECT to_id, kind FROM edges "
+                    "WHERE from_id = ? ORDER BY to_id, kind "
+                    "LIMIT ?", (node_id, fetch_cap)).fetchall()
+                if len(rows) > _TRAVERSAL_CAP:
+                    traversal_capped = True
+                found += [(node_id, r[0], r[1], "callee")
+                          for r in rows]
+            if direction in ("both", "callers"):
+                rows = cur.execute(
+                    "SELECT from_id, kind FROM edges "
+                    "WHERE to_id = ? ORDER BY from_id, kind "
+                    "LIMIT ?", (node_id, fetch_cap)).fetchall()
+                if len(rows) > _TRAVERSAL_CAP:
+                    traversal_capped = True
+                found += [(r[0], node_id, r[1], "caller")
+                          for r in rows]
+            for frm, to, kind, relation in sorted(found):
+                traversed_edges.add((frm, to, kind))
+                neighbour = to if relation == "callee" else frm
+                if neighbour in root_ids:
+                    continue
+                if neighbour in nodes:
+                    entry_node = nodes[neighbour]
+                    if entry_node[0] == distance:
+                        entry_node[2] = min(entry_node[2] + 1, 99)
+                        if entry_node[1] != relation:
+                            entry_node[1] = "mixed"
+                    continue
+                if len(nodes) >= _TRAVERSAL_CAP:
+                    traversal_capped = True
+                    continue
+                nodes[neighbour] = [distance, relation, 1]
+                if neighbour not in visited:
+                    visited.add(neighbour)
+                    next_frontier.append(neighbour)
+        frontier = next_frontier
+
+    relation_rank = {"caller": 0, "callee": 1, "mixed": 2}
+    ordered_ids = sorted(
+        nodes, key=lambda i: (nodes[i][0],
+                              relation_rank[nodes[i][1]],
+                              -min(nodes[i][2], 4), i))
+    depth_reached = max((nodes[i][0] for i in ordered_ids),
+                        default=0)
+
+    env = _envelope(conn, max_chars)
+    env.update({"entry": entry, "roots": [], "candidates": [],
+                "symbols": [], "edges": [], "unresolved": []})
+    root_sources = []
+    for row in root_rows:
+        block, src = _symbol_block(conn, row, expected_root)
+        block["source"] = None
+        block["source_total_lines"] = \
+            len(src.splitlines()) if src else 0
+        env["roots"].append(block)
+        root_sources.append(src)
+    if not _fits(env, max_chars):
+        return _error_envelope(
+            conn, max_chars, "BUDGET_TOO_SMALL",
+            "max_chars cannot hold even the root entries; "
+            "increase max_chars.")
+
+    reasons: list = []
+    if traversal_capped:
+        reasons.append("traversal_cap")
+    if candidates_capped:
+        reasons.append("candidate_cap")
+    # Root source windows share a soft third of the budget on
+    # the first page; leftover space is filled after symbols.
+    packed_source: list = [[] for _ in root_rows]
+    source_windows = []
+    for block, src in zip(env["roots"], root_sources):
+        if source == "root" and offset == 0 and src:
+            lines, _ = _source_window(src, block["line_start"],
+                                      max_source_lines)
+        else:
+            lines = []
+        source_windows.append(lines)
+
+    def pack_root_source(cap: int) -> None:
+        progress = True
+        while progress:
+            progress = False
+            for idx, lines in enumerate(source_windows):
+                if len(packed_source[idx]) >= len(lines):
+                    continue
+                packed_source[idx].append(
+                    lines[len(packed_source[idx])])
+                block = env["roots"][idx]
+                block["source"] = {
+                    "start_line": block["line_start"],
+                    "lines": packed_source[idx]}
+                if _finalize(env, max_chars) > cap:
+                    packed_source[idx].pop()
+                    block["source"] = (
+                        {"start_line": block["line_start"],
+                         "lines": packed_source[idx]}
+                        if packed_source[idx] else None)
+                    continue
+                progress = True
+
+    if any(source_windows):
+        pack_root_source(max_chars // 3)
+
+    # Question candidates (proposals, with scores) next.
+    candidates_packed = 0
+    for cand in candidates:
+        env["candidates"].append(cand)
+        if not _fits(env, max_chars):
+            env["candidates"].pop()
+            reasons.append("max_chars")
+            break
+        candidates_packed += 1
+
+    page_ids = ordered_ids[offset:offset + max_symbols]
+    rows_by_id = {}
+    if page_ids:
+        for i in range(0, len(page_ids), 500):
+            chunk = page_ids[i:i + 500]
+            placeholders = ",".join(["?"] * len(chunk))
+            for row in cur.execute(
+                    "SELECT id, name, kind, file, line_start, "
+                    f"line_end FROM symbols WHERE id IN "
+                    f"({placeholders})", chunk):
+                rows_by_id[row[0]] = row
+    packed = 0
+    for sym_id in page_ids:
+        row = rows_by_id.get(sym_id)
+        if row is None:
+            continue
+        distance, relation, paths = nodes[sym_id]
+        block, _ = _symbol_block(
+            conn, row, expected_root,
+            with_signature=distance <= 1)
+        block.update({"distance": distance, "relation": relation,
+                      "paths": paths})
+        env["symbols"].append(block)
+        if not _fits(env, max_chars):
+            env["symbols"].pop()
+            break
+        packed += 1
+    if page_ids and packed == 0:
+        return _error_envelope(
+            conn, max_chars, "BUDGET_TOO_SMALL",
+            "max_chars cannot hold the next symbol entry whole; "
+            "increase max_chars.")
+    consumed = offset + packed
+    if consumed < len(ordered_ids):
+        env["next_cursor"] = _make_cursor(
+            "explore", generation, fingerprint, consumed)
+        reasons.append("max_symbols"
+                       if packed == max_symbols
+                       and offset + max_symbols < len(ordered_ids)
+                       else "max_chars")
+
+    # Edges incident to this page (or the roots) and unresolved
+    # references from the roots, greedily packed whole.
+    page_set = set(page_ids[:packed]) | set(root_ids)
+    edge_items = [{"from": frm, "to": to, "kind": kind}
+                  for frm, to, kind in sorted(traversed_edges)
+                  if frm in page_set or to in page_set]
+    edges_packed = 0
+    for item in edge_items:
+        env["edges"].append(item)
+        if not _fits(env, max_chars):
+            env["edges"].pop()
+            reasons.append("max_chars")
+            break
+        edges_packed += 1
+    unresolved_items = []
+    if include_unresolved and root_ids:
+        placeholders = ",".join(["?"] * len(root_ids))
+        try:
+            unresolved_items = [
+                {"from": r[0], "raw_target": r[1], "kind": r[2],
+                 "reason": r[3], "owner_file": r[4]}
+                for r in cur.execute(
+                    "SELECT from_id, raw_target, kind, reason, "
+                    "owner_file FROM unresolved_edges WHERE "
+                    f"from_id IN ({placeholders}) ORDER BY "
+                    "from_id, raw_target, kind, reason", root_ids)]
+        except sqlite3.Error:
+            unresolved_items = []
+    unresolved_packed = 0
+    for item in unresolved_items:
+        env["unresolved"].append(item)
+        if not _fits(env, max_chars):
+            env["unresolved"].pop()
+            reasons.append("max_chars")
+            break
+        unresolved_packed += 1
+
+    if any(source_windows) and packed == len(page_ids):
+        pack_root_source(max_chars)
+    source_returned = sum(len(p) for p in packed_source)
+    source_total = sum(b["source_total_lines"]
+                       for b in env["roots"])
+    if source == "root" and offset == 0 and \
+            source_total > source_returned and root_sources and \
+            any(root_sources):
+        reasons.append("max_source_lines"
+                       if all(len(p) == len(w) for p, w in
+                              zip(packed_source, source_windows))
+                       and any(len(w) >= max_source_lines
+                               for w in source_windows)
+                       else "max_chars")
+    env["coverage"].update({
+        "depth_requested": depth,
+        "depth_reached": depth_reached,
+        "roots_returned": len(env["roots"]),
+        "candidates_returned": candidates_packed,
+        "candidates_total": candidates_total,
+        "symbols_returned": packed,
+        "symbols_total": None if traversal_capped
+                         else len(ordered_ids),
+        "edges_returned": edges_packed,
+        "edges_total": None if traversal_capped
+                       else len(traversed_edges),
+        "unresolved_returned": unresolved_packed,
+        "unresolved_total": len(unresolved_items),
+        "source_lines_returned": source_returned,
+        "source_lines_total": source_total,
+    })
+    env["coverage"]["reasons"] = sorted(set(reasons))
+    env["coverage"]["truncated"] = bool(reasons)
+    # Final shed loop: coverage/cursor growth must not break
+    # the budget.  Shed unresolved, edges, candidates, source,
+    # then symbols (rewinding the cursor) — never the flags.
+    while not _fits(env, max_chars):
+        if env["unresolved"]:
+            env["unresolved"].pop()
+            unresolved_packed -= 1
+            env["coverage"]["unresolved_returned"] = \
+                unresolved_packed
+        elif env["edges"]:
+            env["edges"].pop()
+            edges_packed -= 1
+            env["coverage"]["edges_returned"] = edges_packed
+        elif env["candidates"]:
+            env["candidates"].pop()
+            candidates_packed -= 1
+            env["coverage"]["candidates_returned"] = \
+                candidates_packed
+        elif any(packed_source):
+            for idx in range(len(packed_source) - 1, -1, -1):
+                if packed_source[idx]:
+                    packed_source[idx].pop()
+                    block = env["roots"][idx]
+                    block["source"] = (
+                        {"start_line": block["line_start"],
+                         "lines": packed_source[idx]}
+                        if packed_source[idx] else None)
+                    break
+            env["coverage"]["source_lines_returned"] = sum(
+                len(p) for p in packed_source)
+        elif env["symbols"]:
+            env["symbols"].pop()
+            packed -= 1
+            consumed -= 1
+            env["coverage"]["symbols_returned"] = packed
+            env["next_cursor"] = _make_cursor(
+                "explore", generation, fingerprint, consumed)
+        else:
+            return _error_envelope(
+                conn, max_chars, "BUDGET_TOO_SMALL",
+                "max_chars cannot hold a valid explore "
+                "envelope; increase max_chars.")
+        if "max_chars" not in env["coverage"]["reasons"]:
+            env["coverage"]["reasons"] = sorted(
+                env["coverage"]["reasons"] + ["max_chars"])
+            env["coverage"]["truncated"] = True
+    _finalize(env, max_chars)
+    return env
+
+
+def _render_error_text(env: dict) -> str:
+    error = env["error"]
+    lines = [f"Error [{error['code']}]: {error['message']}"]
+    for cand in error.get("candidates", []):
+        lines.append(f"  - {cand['id']} ({cand['location']})")
+    if env["coverage"].get("truncated"):
+        lines.append("(candidate list truncated to fit "
+                     "max_chars; narrow the query)")
+    if error.get("hint"):
+        lines.append(f"Hint: {error['hint']}")
+    return "\n".join(lines)
+
+
+def _render_show_text(env: dict) -> str:
+    if not env["ok"]:
+        return _render_error_text(env)
+    root = env["root"]
+    lines = [f"=== {root['id']} ({root['location']}"
+             f"-{root['line_end']}) ==="]
+    status = root["source_status"]
+    if status == "modified":
         lines.append("Warning: source changed since indexing; "
                      "re-run `codegraph index` (source withheld).")
-    elif source_status == "missing":
+    elif status == "missing":
         lines.append("Warning: source file is missing since "
                      "indexing; re-run `codegraph index` "
                      "(source withheld).")
-    elif source_status != "fresh":
+    elif status != "fresh":
         lines.append(f"Warning: source could not be verified "
-                     f"({source_status}); re-run `codegraph index` "
+                     f"({status}); re-run `codegraph index` "
                      "(source withheld).")
-    if index_complete is False:
+    if env["index"]["complete"] is False:
         lines.append("Warning: index is incomplete (could not "
-                     "read " + ", ".join(index_failed) + "); "
+                     "read " + ", ".join(env["index"]["failed"])
+                     + "); callers/callees may be missing.")
+    elif env["index"]["complete"] is None:
+        lines.append("Warning: index completeness is unknown; "
                      "callers/callees may be missing.")
-    if extends:
-        lines.append(f"Extends: {', '.join(extends)}")
-    if callers:
-        lines.append(f"Called by ({len(callers)}):")
-        for c in callers[:10]:
-            lines.append(f"  - {c}")
-        if len(callers) > 10:
-            lines.append(f"  ... and {len(callers)-10} more")
-    if callees:
-        lines.append(f"Calls ({len(callees)}):")
-        for c in callees[:10]:
-            lines.append(f"  - {c}")
-        if len(callees) > 10:
-            lines.append(f"  ... and {len(callees)-10} more")
-    if source:
+    if root.get("signature"):
+        lines.append(root["signature"])
+    for relation, label in (("extends", "Extends"),
+                            ("callers", "Called by"),
+                            ("callees", "Calls")):
+        items = env[relation]
+        total = env["coverage"]["relations"].get(
+            relation, {}).get("total", len(items))
+        if items or total:
+            lines.append(f"{label} ({len(items)} of {total}):")
+            for item in items:
+                lines.append(f"  - {item['id']} "
+                             f"({item['location']})")
+    if env["unresolved"] or env["coverage"]["relations"].get(
+            "unresolved", {}).get("total"):
+        total = env["coverage"]["relations"]["unresolved"]["total"]
+        lines.append(f"Unresolved references "
+                     f"({len(env['unresolved'])} of {total}):")
+        for item in env["unresolved"]:
+            lines.append(f"  - {item['raw_target']} "
+                         f"[{item['reason']}]")
+    if root.get("source"):
         lines.append("\n--- Source ---")
-        lines.append(source.strip())
+        for entry in root["source"]["lines"]:
+            lines.append(f"{entry['line']:>5}  {entry['text']}")
+    if env["coverage"]["truncated"]:
+        lines.append("(truncated: "
+                     + ", ".join(env["coverage"]["reasons"])
+                     + "; use --json with a larger --max-chars"
+                     + (" or --cursor to continue)"
+                        if env["next_cursor"] else ")"))
     return "\n".join(lines)
+
+
+def _render_explore_text(env: dict) -> str:
+    if not env["ok"]:
+        return _render_error_text(env)
+    entry = env["entry"]
+    if entry["type"] == "question":
+        lines = [f"Explore question: {entry['question']}",
+                 "Keywords: " + ", ".join(entry["keywords"])]
+        if env["candidates"]:
+            lines.append("Candidates (ranked proposals, not "
+                         "identity claims):")
+            for cand in env["candidates"]:
+                marker = " [root]" if cand["is_root"] else ""
+                lines.append(
+                    f"  - {cand['id']} ({cand['location']}) "
+                    f"score {cand['score']}{marker}")
+        if not env["roots"]:
+            lines.append("No candidate symbols matched the "
+                         "question keywords.")
+    else:
+        lines = [f"Explore: {entry['symbol']}"]
+    if env["index"]["complete"] is False:
+        lines.append("Warning: index is incomplete; results "
+                     "may be partial.")
+    elif env["index"]["complete"] is None:
+        lines.append("Warning: index completeness is unknown; "
+                     "results may be partial.")
+    for root in env["roots"]:
+        lines.append(f"Root: {root['id']} ({root['location']})"
+                     f" [{root['source_status']}]")
+        if root.get("signature"):
+            lines.append(f"  {root['signature']}")
+        if root.get("source"):
+            for entry_line in root["source"]["lines"]:
+                lines.append(f"{entry_line['line']:>5}  "
+                             f"{entry_line['text']}")
+    coverage = env["coverage"]
+    if env["symbols"] or coverage.get("symbols_total"):
+        lines.append(
+            f"Symbols ({coverage['symbols_returned']} of "
+            f"{coverage['symbols_total']}):")
+        for sym in env["symbols"]:
+            lines.append(
+                f"  - [{sym['relation']} d{sym['distance']}] "
+                f"{sym['id']} ({sym['location']})")
+    if env["unresolved"]:
+        lines.append(f"Unresolved references from roots "
+                     f"({len(env['unresolved'])} of "
+                     f"{coverage['unresolved_total']}):")
+        for item in env["unresolved"]:
+            lines.append(f"  - {item['raw_target']} "
+                         f"[{item['reason']}]")
+    if coverage["truncated"]:
+        lines.append("(truncated: "
+                     + ", ".join(coverage["reasons"])
+                     + "; use --json with a larger --max-chars"
+                     + (" or --cursor to continue)"
+                        if env["next_cursor"] else ")"))
+    return "\n".join(lines)
+
+
+def query_show(conn: sqlite3.Connection, symbol: str,
+               as_json: bool = False,
+               expected_root: Optional[str] = None,
+               **kwargs) -> str:
+    """Show one symbol: structured envelope as JSON, or the
+    text rendering of the same envelope.  Extra keyword
+    arguments are context_show's budget/pagination options."""
+    env = context_show(conn, symbol, expected_root=expected_root,
+                       **kwargs)
+    return _dumps(env) if as_json else _render_show_text(env)
+
+
+def query_explore(conn: sqlite3.Connection, symbol: Any = None,
+                  question: Any = None, as_json: bool = False,
+                  expected_root: Optional[str] = None,
+                  **kwargs) -> str:
+    """Explore from a symbol or a question: structured
+    envelope as JSON, or its text rendering."""
+    env = context_explore(conn, symbol, question,
+                          expected_root=expected_root, **kwargs)
+    return _dumps(env) if as_json else _render_explore_text(env)
 
 
 def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
@@ -11713,6 +12810,7 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
     # DBs indexed before it was recorded (unknown, never assumed).
     complete, failed = _index_completeness(conn)
     out = {"files": n_files, "symbols": n_syms, "edges": n_edges,
+           "generation": _index_generation(conn),
            "edge_kinds": edge_kinds,
            "unresolved": n_unresolved,
            "unresolved_reasons": unresolved_reasons,

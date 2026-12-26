@@ -4,18 +4,29 @@ import sqlite3
 import tempfile
 import json
 import shutil
+import sys
 import pytest
 from litecodegraph.core import (
     connect,
+    connect_readonly,
     index_project,
     query_callers,
     query_blast,
     query_search,
     query_stats,
     query_show,
+    query_explore,
 )
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "demo")
+
+
+def _show_source(env):
+    """Source-window text of a show envelope ("" when withheld)."""
+    source = (env.get("root") or {}).get("source")
+    if not source:
+        return ""
+    return "\n".join(line["text"] for line in source["lines"])
 
 
 @pytest.fixture
@@ -113,8 +124,9 @@ def test_query_show(db):
     conn, _ = db
     result = json.loads(query_show(conn, "format_tokens", as_json=True))
     assert result["symbol"] == "lib/utils.py::format_tokens", result
-    assert "def format_tokens" in result["source"], result
-    assert "src/main.py::run_pipeline" in result["callers"], result
+    assert "def format_tokens" in _show_source(result), result
+    assert "src/main.py::run_pipeline" in [
+        c["id"] for c in result["callers"]], result
 
 
 def test_index_returns_dict(db):
@@ -488,10 +500,10 @@ def test_python_ambiguous_lookup_reports_candidates():
     for out in (show, blast, callers):
         assert "Ambiguous" in out, out
         assert "mod.py::A.run" in out and "mod.py::B.run" in out, out
-    assert {c["id"] for c in show_json["candidates"]} == {
+    assert {c["id"] for c in show_json["error"]["candidates"]} == {
         "mod.py::A.run", "mod.py::B.run"}
     assert all(c["file"] == "mod.py" and c["line_start"] > 0
-               for c in show_json["candidates"])
+               for c in show_json["error"]["candidates"])
 
 
 def test_qualified_and_unambiguous_bare_lookup_still_work():
@@ -937,16 +949,16 @@ def test_read_source_containment_under_project_root(tmp_path):
         if name == "link_escape" and link is None:
             continue
         shown = json.loads(query_show(conn, name, as_json=True))
-        assert shown["source"] == "", (name, shown)
+        assert _show_source(shown) == "", (name, shown)
         assert "outside-the-project" not in json.dumps(shown)
     # meta.project_root wins over a wider caller-supplied root.
     assert _read_source(conn, "rel_escape.py::rel_escape",
                         project_root=str(tmp_path)) == ""
     # Legitimate in-project source still reads, relative or absolute.
-    assert "inside" in json.loads(
-        query_show(conn, "legit", as_json=True))["source"]
-    assert "inside" in json.loads(
-        query_show(conn, "abs_inside", as_json=True))["source"]
+    assert "inside" in _show_source(json.loads(
+        query_show(conn, "legit", as_json=True)))
+    assert "inside" in _show_source(json.loads(
+        query_show(conn, "abs_inside", as_json=True)))
     conn.close()
 
 
@@ -1893,12 +1905,12 @@ def test_show_withholds_stale_source(tmp_path):
     proj, db, conn = _index_files(tmp_path, {
         "mod.py": "def alpha():\n    return 1\n"})
     fresh = json.loads(query_show(conn, "alpha", as_json=True))
-    assert fresh["stale"] is False and "def alpha" in fresh["source"]
+    assert fresh["stale"] is False and "def alpha" in _show_source(fresh)
     (proj / "mod.py").write_text(
         "# shifted\n# shifted\ndef alpha():\n    return 1\n")
     stale = json.loads(query_show(conn, "alpha", as_json=True))
     assert stale["stale"] is True, stale
-    assert stale["source"] == "", stale
+    assert _show_source(stale) == "", stale
     assert "changed since indexing" in query_show(conn, "alpha")
     conn.close()
 
@@ -1979,7 +1991,7 @@ def test_binding_checked_crafted_db_root_cannot_redirect_source_reads(
     conn.commit()
     shown = json.loads(query_show(
         conn, "secret_fn", as_json=True, expected_root=str(proj)))
-    assert shown["source"] == "", shown
+    assert _show_source(shown) == "", shown
     assert shown["source_status"] == "outside_project", shown
     assert shown["stale"] is True, shown
     assert "outside-the-project" not in json.dumps(shown)
@@ -1990,7 +2002,7 @@ def test_binding_checked_crafted_db_root_cannot_redirect_source_reads(
         (str(tmp_path / "no-such-dir"),))
     conn.commit()
     shown = json.loads(query_show(conn, "alpha", as_json=True))
-    assert shown["source"] == "" and shown["stale"] is True, shown
+    assert _show_source(shown) == "" and shown["stale"] is True, shown
     assert shown["source_status"] == "unverified", shown
 
     # Restore the legitimate root: fresh source again.
@@ -2003,7 +2015,7 @@ def test_binding_checked_crafted_db_root_cannot_redirect_source_reads(
         connect_readonly(db), "alpha", as_json=True,
         expected_root=str(proj)))
     assert shown["source_status"] == "fresh", shown
-    assert "def alpha" in shown["source"], shown
+    assert "def alpha" in _show_source(shown), shown
 
     # A default-location DB whose filename hash contradicts its
     # stored root is not trusted for source reads.
@@ -2016,7 +2028,7 @@ def test_binding_checked_crafted_db_root_cannot_redirect_source_reads(
     conn = connect_readonly(str(crafted))
     shown = json.loads(query_show(conn, "alpha", as_json=True))
     conn.close()
-    assert shown["source"] == "", shown
+    assert _show_source(shown) == "", shown
     assert shown["source_status"] == "outside_project", shown
 
 
@@ -2177,7 +2189,7 @@ def test_deleted_source_reports_missing_not_fresh(tmp_path):
     shown = json.loads(query_show(conn, "alpha", as_json=True))
     assert shown["stale"] is True, shown
     assert shown["source_status"] == "missing", shown
-    assert shown["source"] == "", shown
+    assert _show_source(shown) == "", shown
     assert "missing" in query_show(conn, "alpha")
     conn.close()
 
@@ -2189,7 +2201,7 @@ def test_deleted_source_reports_missing_not_fresh(tmp_path):
     shown = json.loads(query_show(conn, "alpha", as_json=True))
     assert shown["stale"] is True, shown
     assert shown["source_status"] == "unverified", shown
-    assert shown["source"] == "", shown
+    assert _show_source(shown) == "", shown
     conn.close()
 
 
@@ -2314,14 +2326,14 @@ def test_explicit_db_crafted_root_is_trusted_subject_to_hash_gate(
     cli_main()
     shown = json.loads(capsys.readouterr().out)
     assert shown["source_status"] == "fresh", shown
-    assert "outside-the-project" in shown["source"], shown
+    assert "outside-the-project" in _show_source(shown), shown
 
     # The same crafted DB under an independently established
     # binding is refused: the stored root disagrees with it.
     shown = json.loads(query_show(
         connect_readonly(db), "secret_fn", as_json=True,
         expected_root=str(proj)))
-    assert shown["source"] == "", shown
+    assert _show_source(shown) == "", shown
     assert shown["source_status"] == "outside_project", shown
 
     # The hash gate still applies to the explicit flow: a stored
@@ -2334,7 +2346,7 @@ def test_explicit_db_crafted_root_is_trusted_subject_to_hash_gate(
     conn.close()
     shown = json.loads(query_show(
         connect_readonly(db), "secret_fn", as_json=True))
-    assert shown["source"] == "", shown
+    assert _show_source(shown) == "", shown
     assert shown["source_status"] == "modified", shown
 
 
@@ -2439,7 +2451,7 @@ def test_hash_lookup_accepts_either_absolute_or_relative_row(tmp_path):
         conn.commit()
         shown = json.loads(query_show(conn, "alpha", as_json=True))
         assert shown["source_status"] == status, shown
-        assert ("def alpha" in shown["source"]) is (status == "fresh")
+        assert ("def alpha" in _show_source(shown)) is (status == "fresh")
     # Symbol recorded relative, only the absolute row correct.
     conn.execute("UPDATE symbols SET file = 'mod.py' "
                  "WHERE id = 'mod.py::alpha'")
@@ -5871,8 +5883,10 @@ def test_file_blast_seeds_declarations_and_json_full_ids(tmp_path):
     assert callers["callers"][0]["callers"] == [
         "app.py::run", "lib.py::other"], callers
     shown = json.loads(query_show(conn, "run", as_json=True))
-    assert shown["callers"] == ["app.py::top"], shown
-    assert shown["callees"] == ["lib.py::helper"], shown
+    assert [c["id"] for c in shown["callers"]] == [
+        "app.py::top"], shown
+    assert [c["id"] for c in shown["callees"]] == [
+        "lib.py::helper"], shown
     missing = json.loads(query_blast(conn, "nope.py",
                                      as_json=True))
     assert "error" in missing, missing
@@ -6687,3 +6701,375 @@ def test_type_only_declarations_js_syntax_and_type_binding(tmp_path):
             ("app_t13.js::run", "calc")):
         assert (frm, raw, "calls", "missing_symbol",
                 frm.split("::")[0]) in unresolved, unresolved
+
+
+# ── PR D: structured show / explore ──────────────────────────────────────────
+
+def _hub_project(tmp_path, n_callers=30):
+    """hub() called by n_callers functions; big() with a long body."""
+    lines = ["def hub():", "    return 1", ""]
+    for i in range(n_callers):
+        lines += [f"def caller_{i:02d}():", "    return hub()", ""]
+    lines += ["def big():"] + [f"    x{i} = {i}" for i in range(200)]
+    lines += ["    return hub()", ""]
+    lines += ["class Calc:", "    def compute_total(self):",
+              "        return 1", "",
+              "def leaf(obj):", "    return obj.compute_total()", ""]
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "mod.py").write_text("\n".join(lines))
+    db = str(tmp_path / "index.db")
+    index_project(str(proj), db, force=True)
+    return proj, db, connect_readonly(db)
+
+
+def test_show_envelope_budget_and_shape(tmp_path):
+    from litecodegraph.core import context_show
+    proj, db, conn = _hub_project(tmp_path)
+    for max_chars in (2048, 3000, 6000, 12000):
+        out = query_show(conn, "hub", as_json=True,
+                         max_chars=max_chars)
+        env = json.loads(out)
+        assert env["ok"] and env["schema_version"] == 1, env
+        assert len(out) <= max_chars, (max_chars, len(out))
+        assert env["budget"] == {"unit": "characters",
+                                 "limit": max_chars,
+                                 "used": len(out)}, env["budget"]
+        assert env["root"]["id"] == "mod.py::hub"
+        assert env["root"]["location"] == "mod.py:1"
+        assert env["root"]["signature"] == "def hub():"
+        assert env["index"]["generation"]
+        assert env["index"]["complete"] is True
+        # IDs are whole, never truncated to fit.
+        for caller in env["callers"]:
+            assert caller["id"].startswith("mod.py::")
+            assert caller["location"].startswith("mod.py:")
+    env = context_show(conn, "hub")
+    assert env["coverage"]["relations"]["callers"] == {
+        "returned": 31, "total": 31}, env["coverage"]
+    assert env["coverage"]["truncated"] is False
+    conn.close()
+
+
+def test_show_truncation_flagged_and_cursor_paginates(tmp_path):
+    proj, db, conn = _hub_project(tmp_path)
+    seen, cursor, pages = [], None, 0
+    while True:
+        env = json.loads(query_show(
+            conn, "hub", as_json=True, limit=7, cursor=cursor))
+        assert env["ok"], env
+        seen += [c["id"] for c in env["callers"]]
+        pages += 1
+        cursor = env["next_cursor"]
+        if cursor is None:
+            assert env["coverage"]["truncated"] is False
+            break
+        assert env["coverage"]["truncated"] is True
+        assert "limit" in env["coverage"]["reasons"]
+        assert pages < 10
+    assert pages == 5  # 31 callers (30 + big), 7 per page
+    assert len(seen) == len(set(seen)) == 31, seen
+    # A tight char budget also paginates, flagging max_chars.
+    env = json.loads(query_show(conn, "hub", as_json=True,
+                                max_chars=2500))
+    assert env["coverage"]["truncated"] is True
+    assert "max_chars" in env["coverage"]["reasons"]
+    assert env["next_cursor"]
+    assert len(json.dumps(env, separators=(",", ":"))) >= 0
+    conn.close()
+
+
+def test_show_source_window_numbered_and_capped(tmp_path):
+    proj, db, conn = _hub_project(tmp_path)
+    env = json.loads(query_show(conn, "big", as_json=True,
+                                max_chars=4000))
+    lines = env["root"]["source"]["lines"]
+    assert lines[0] == {"line": lines[0]["line"],
+                        "text": "def big():"}
+    assert [entry["line"] for entry in lines] == list(
+        range(lines[0]["line"], lines[0]["line"] + len(lines)))
+    assert env["coverage"]["source_lines_total"] == 202
+    assert env["coverage"]["source_lines_returned"] == len(lines)
+    assert env["coverage"]["truncated"] is True
+    assert len(query_show(conn, "big", as_json=True,
+                          max_chars=4000)) <= 4000
+    text = query_show(conn, "big", max_chars=4000)
+    assert "def big():" in text and "truncated" in text
+    conn.close()
+
+
+def test_show_explore_ambiguity_never_ranked(tmp_path):
+    proj, conn = _index_tmp({"mod.py": PY_AMBIGUOUS})
+    for out in (query_show(conn, "run", as_json=True),
+                query_explore(conn, "run", as_json=True)):
+        env = json.loads(out)
+        assert env["ok"] is False, env
+        assert env["error"]["code"] == "AMBIGUOUS_SYMBOL", env
+        assert {c["id"] for c in env["error"]["candidates"]} == {
+            "mod.py::A.run", "mod.py::B.run"}, env
+        assert env["error"]["candidate_count"] == 2
+    assert "Ambiguous" in query_explore(conn, "run")
+    conn.close(); shutil.rmtree(proj)
+
+
+def test_explore_symbol_entry_direction_and_depth(tmp_path):
+    proj, db, conn = _hub_project(tmp_path, n_callers=3)
+    env = json.loads(query_explore(conn, "hub", as_json=True,
+                                   direction="callers", depth=1))
+    assert env["ok"], env
+    assert [r["id"] for r in env["roots"]] == ["mod.py::hub"]
+    assert {s["id"] for s in env["symbols"]} == {
+        "mod.py::caller_00", "mod.py::caller_01",
+        "mod.py::caller_02", "mod.py::big"}, env["symbols"]
+    assert all(s["relation"] == "caller" and s["distance"] == 1
+               for s in env["symbols"])
+    assert all(s["signature"] for s in env["symbols"])
+    assert env["coverage"]["symbols_total"] == 4
+    assert env["edges"] and all(
+        e["to"] == "mod.py::hub" for e in env["edges"])
+    env0 = json.loads(query_explore(conn, "hub", as_json=True,
+                                    depth=0))
+    assert env0["symbols"] == [] and env0["roots"], env0
+    conn.close()
+
+
+def test_explore_question_candidates_multi_root(tmp_path):
+    proj = tmp_path / "proj"; proj.mkdir()
+    (proj / "billing.py").write_text(
+        "def compute_invoice_total(items):\n"
+        "    return sum(items)\n\n"
+        "def render_invoice(total):\n"
+        "    return str(total)\n")
+    (proj / "app.py").write_text(
+        "from billing import compute_invoice_total\n\n"
+        "def checkout(items):\n"
+        "    return compute_invoice_total(items)\n")
+    db = str(tmp_path / "index.db")
+    index_project(str(proj), db, force=True)
+    conn = connect_readonly(db)
+    env = json.loads(query_explore(
+        conn, question="how is the invoice total computed",
+        as_json=True))
+    assert env["ok"], env
+    assert env["entry"]["type"] == "question"
+    assert "invoice" in env["entry"]["keywords"]
+    cand_ids = [c["id"] for c in env["candidates"]]
+    assert "billing.py::compute_invoice_total" in cand_ids, env
+    assert all(c["score"] > 0 and c["matched_keywords"]
+               for c in env["candidates"])
+    root_ids = [r["id"] for r in env["roots"]]
+    assert root_ids and root_ids[0] == \
+        "billing.py::compute_invoice_total", env
+    assert all(c["is_root"] == (c["id"] in root_ids)
+               for c in env["candidates"])
+    # Callers of the root are explored in the same call.
+    assert "app.py::checkout" in [s["id"] for s in env["symbols"]]
+    # No keyword matches: an honest empty result, not an error.
+    env = json.loads(query_explore(
+        conn, question="zebra xylophone quux", as_json=True))
+    assert env["ok"] and env["roots"] == [] \
+        and env["candidates"] == [], env
+    conn.close()
+
+
+def test_explore_budget_truncation_and_cursor(tmp_path):
+    proj, db, conn = _hub_project(tmp_path)
+    seen, cursor = [], None
+    while True:
+        out = query_explore(conn, "hub", as_json=True,
+                            direction="callers", depth=1,
+                            max_chars=3000, max_symbols=9,
+                            cursor=cursor)
+        assert len(out) <= 3000, len(out)
+        env = json.loads(out)
+        assert env["budget"]["used"] == len(out)
+        seen += [s["id"] for s in env["symbols"]]
+        cursor = env["next_cursor"]
+        if cursor is None:
+            break
+        assert env["coverage"]["truncated"] is True
+    assert len(seen) == len(set(seen)) == 31, seen  # 30 + big
+    conn.close()
+
+
+def test_cursor_stale_after_reindex_and_invalid(tmp_path):
+    proj, db, conn = _hub_project(tmp_path)
+    env = json.loads(query_show(conn, "hub", as_json=True, limit=5))
+    cursor = env["next_cursor"]
+    assert cursor
+    # No-op reindex keeps the generation: cursor stays valid.
+    gen_before = env["index"]["generation"]
+    result = index_project(str(proj), db)
+    assert result["generation"] == gen_before, result
+    conn2 = connect_readonly(db)
+    page2 = json.loads(query_show(conn2, "hub", as_json=True,
+                                  limit=5, cursor=cursor))
+    assert page2["ok"], page2
+    # A graph change makes the cursor stale, not silently wrong.
+    with open(proj / "mod.py", "a") as f:
+        f.write("\ndef extra_caller():\n    return hub()\n")
+    index_project(str(proj), db)
+    conn3 = connect_readonly(db)
+    stale = json.loads(query_show(conn3, "hub", as_json=True,
+                                  limit=5, cursor=cursor))
+    assert stale["ok"] is False
+    assert stale["error"]["code"] == "STALE_CURSOR", stale
+    # Garbage and cross-query cursors are invalid.
+    bad = json.loads(query_show(conn3, "hub", as_json=True,
+                                cursor="not-a-cursor!!"))
+    assert bad["error"]["code"] == "INVALID_CURSOR", bad
+    fresh = json.loads(query_show(conn3, "hub", as_json=True,
+                                  limit=5))
+    cross = json.loads(query_explore(
+        conn3, "hub", as_json=True, cursor=fresh["next_cursor"]))
+    assert cross["error"]["code"] == "INVALID_CURSOR", cross
+    conn.close(); conn2.close(); conn3.close()
+
+
+def test_error_envelope_invalid_arguments(tmp_path):
+    from litecodegraph.core import context_show, context_explore
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+    cases = [
+        context_show(conn, "hub", max_chars=100),
+        context_show(conn, "hub", max_chars="lots"),
+        context_show(conn, "hub", limit=0),
+        context_show(conn, "hub", bogus_arg=1),
+        context_show(conn, ""),
+        context_explore(conn, "hub", "a question"),
+        context_explore(conn),
+        context_explore(conn, "hub", direction="sideways"),
+        context_explore(conn, "hub", depth=9),
+        context_explore(conn, question="x" * 3000),
+    ]
+    for env in cases:
+        assert env["ok"] is False, env
+        assert env["error"]["code"] == "INVALID_ARGUMENT", env
+        assert env["schema_version"] == 1
+    missing = context_show(conn, "nope_missing")
+    assert missing["error"]["code"] == "SYMBOL_NOT_FOUND", missing
+    conn.close()
+
+
+def test_show_explore_stale_and_unresolved(tmp_path):
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+    env = json.loads(query_show(conn, "leaf", as_json=True))
+    assert env["unresolved"], env
+    assert env["unresolved"][0]["raw_target"] == \
+        "obj.compute_total"
+    assert env["unresolved"][0]["reason"] == "unknown_receiver"
+    assert env["coverage"]["relations"]["unresolved"]["total"] == 1
+    # Edit without reindexing: source and signature withheld.
+    text = (proj / "mod.py").read_text().replace(
+        "def hub():", "def hub():  # edited")
+    (proj / "mod.py").write_text(text)
+    env = json.loads(query_show(conn, "hub", as_json=True))
+    assert env["root"]["source_status"] == "modified", env
+    assert env["root"]["source"] is None
+    assert env["root"]["signature"] is None
+    assert env["stale"] is True
+    env = json.loads(query_explore(conn, "hub", as_json=True))
+    assert env["roots"][0]["source_status"] == "modified"
+    assert env["roots"][0]["source"] is None
+    conn.close()
+
+
+def test_show_explore_incomplete_index_signalled(tmp_path):
+    proj, db, conn = _hub_project(tmp_path, n_callers=1)
+    conn.close()
+    write_conn = connect(db)
+    write_conn.execute(
+        "UPDATE meta SET value = '0' WHERE key = 'index_complete'")
+    write_conn.execute(
+        "UPDATE meta SET value = '[\"mod.py\"]' "
+        "WHERE key = 'index_failed'")
+    write_conn.commit(); write_conn.close()
+    conn = connect_readonly(db)
+    env = json.loads(query_explore(conn, "hub", as_json=True))
+    assert env["index"]["complete"] is False, env
+    assert env["index"]["failed"] == ["mod.py"]
+    assert "incomplete" in query_explore(conn, "hub")
+    conn.close()
+
+
+def test_mcp_show_explore_tools(tmp_path, monkeypatch):
+    import litecodegraph.mcp as mcp
+    proj, db, conn = _hub_project(tmp_path, n_callers=2)
+    conn.close()
+    listed = mcp._handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tools = {t["name"]: t for t in listed["result"]["tools"]}
+    assert len(tools) == 7, sorted(tools)
+    assert "codegraph_show" in tools
+    assert "codegraph_explore" in tools
+    assert tools["codegraph_show"]["inputSchema"][
+        "additionalProperties"] is False
+
+    def call(name, args):
+        resp = mcp._handle_message({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": args}})
+        result = resp["result"]
+        return json.loads(result["content"][0]["text"]), \
+            result["isError"]
+
+    env, is_error = call("codegraph_show",
+                         {"symbol": "hub", "db": db})
+    assert env["ok"] and not is_error, env
+    assert env["root"]["id"] == "mod.py::hub"
+    env, is_error = call(
+        "codegraph_explore",
+        {"question": "who calls hub", "db": db,
+         "max_chars": 4000})
+    assert env["ok"] and not is_error, env
+    assert env["budget"]["used"] <= 4000
+    # Unknown arguments are rejected, not ignored.
+    env, is_error = call("codegraph_show",
+                         {"symbol": "hub", "db": db, "mx_chars": 5})
+    assert is_error and env["error"]["code"] == \
+        "INVALID_ARGUMENT", env
+    # Ambiguity and a missing index are structured errors too.
+    env, is_error = call("codegraph_explore",
+                         {"symbol": "caller", "db": db})
+    assert is_error and env["error"]["code"] in (
+        "AMBIGUOUS_SYMBOL", "SYMBOL_NOT_FOUND"), env
+    env, is_error = call(
+        "codegraph_show",
+        {"symbol": "hub", "db": str(tmp_path / "nope.db")})
+    assert is_error and env["error"]["code"] == \
+        "INDEX_NOT_FOUND", env
+
+
+def test_cli_show_explore_json_and_exit_codes(
+        tmp_path, monkeypatch, capsys):
+    from litecodegraph.cli import main as cli_main
+    proj, db, conn = _hub_project(tmp_path, n_callers=2)
+    conn.close()
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "explore", "--question", "who calls hub",
+        "--db", db, "--json", "--max-chars", "4000"])
+    cli_main()
+    out = capsys.readouterr().out
+    env = json.loads(out)
+    assert env["ok"] and len(out.strip()) <= 4000, env
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "show", "hub", "--db", db, "--json",
+        "--limit", "1"])
+    cli_main()
+    env = json.loads(capsys.readouterr().out)
+    assert env["ok"] and env["next_cursor"], env
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "show", "hub", "--db", db, "--json",
+        "--limit", "1", "--cursor", env["next_cursor"]])
+    cli_main()
+    page2 = json.loads(capsys.readouterr().out)
+    assert page2["ok"], page2
+    assert page2["callers"][0]["id"] != env["callers"][0]["id"]
+    # Structured errors print the envelope and exit nonzero.
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "explore", "nope_missing", "--db", db,
+        "--json"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main()
+    assert excinfo.value.code == 1
+    env = json.loads(capsys.readouterr().out)
+    assert env["error"]["code"] == "SYMBOL_NOT_FOUND", env

@@ -1,10 +1,12 @@
 """MCP server for litecodegraph.
 
-Exposes 5 tools over stdio JSON-RPC:
+Exposes 7 tools over stdio JSON-RPC:
   - codegraph_index
   - codegraph_search
   - codegraph_callers
   - codegraph_blast
+  - codegraph_show
+  - codegraph_explore
   - codegraph_stats
 
 Run directly:
@@ -31,13 +33,19 @@ from litecodegraph.core import (
     query_blast,
     query_search,
     query_stats,
+    context_show,
+    context_explore,
+    _dumps,
+    _error_envelope,
     _find_db,
+    _find_db_bound,
 )
 
 PROTOCOL = "2024-11-05"
 
 
-def _tool_schema(name: str, description: str, params: dict) -> dict:
+def _tool_schema(name: str, description: str, params: dict,
+                 strict: bool = False) -> dict:
     # Strip the non-standard "required": True from each property entry;
     # the top-level "required" array is the correct place.
     clean_props = {}
@@ -51,6 +59,7 @@ def _tool_schema(name: str, description: str, params: dict) -> dict:
             "type": "object",
             "properties": clean_props,
             "required": required,
+            **({"additionalProperties": False} if strict else {}),
         },
     }
 
@@ -90,6 +99,53 @@ TOOLS = [
          "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(
+        "codegraph_show",
+        "One-call structured context for one symbol: signature, numbered "
+        "source window, callers/callees/extends/unresolved with full IDs "
+        "and file:line, packed whole within max_chars of serialized JSON "
+        "(schema_version 1 envelope; truncation and stale/incomplete "
+        "state are flagged in coverage/index). An ambiguous name returns "
+        "an AMBIGUOUS_SYMBOL error with candidates, never a ranked pick. "
+        "next_cursor continues relation pages on the same index generation.",
+        {"symbol": {"type": "string", "description": "Bare name, qualified name, or full ID", "required": True},
+         "max_chars": {"type": "integer", "description": "Char budget for the serialized JSON envelope, 2048-100000 (default 12000)"},
+         "limit": {"type": "integer", "description": "Max relation items per page, 1-200 (default 40)"},
+         "max_source_lines": {"type": "integer", "description": "Max source lines, 0-300 (default 80)"},
+         "include_source": {"type": "boolean", "description": "Include the source window (default true; first page only)"},
+         "include_callers": {"type": "boolean", "description": "Include callers (default true)"},
+         "include_callees": {"type": "boolean", "description": "Include callees and extends (default true)"},
+         "include_unresolved": {"type": "boolean", "description": "Include unresolved outgoing references (default true)"},
+         "cursor": {"type": "string", "description": "Continuation cursor from a previous show page"},
+         "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
+        strict=True,
+    ),
+    _tool_schema(
+        "codegraph_explore",
+        "One-call budgeted exploration (schema_version 1 envelope). Entry "
+        "is exactly one of symbol (unique lookup; ambiguity returns "
+        "candidates, never a ranked pick) or question (keywords propose "
+        "ranked candidate roots, explored multi-root; candidates are "
+        "proposals, not identity claims). Breadth-first callers/callees "
+        "with full IDs, file:line, signatures for roots/direct neighbours, "
+        "root source windows, edges, unresolved references, and explicit "
+        "truncation/stale/incomplete signalling, packed whole within "
+        "max_chars of serialized JSON. next_cursor continues symbol pages "
+        "on the same index generation.",
+        {"symbol": {"type": "string", "description": "Bare name, qualified name, or full ID (exactly one of symbol/question)"},
+         "question": {"type": "string", "description": "Natural-language question; keywords propose candidate roots"},
+         "direction": {"type": "string", "enum": ["both", "callers", "callees"], "description": "Traversal direction (default both)"},
+         "depth": {"type": "integer", "description": "Traversal depth 0-4 (default 2)"},
+         "max_chars": {"type": "integer", "description": "Char budget for the serialized JSON envelope, 2048-100000 (default 12000)"},
+         "max_symbols": {"type": "integer", "description": "Max symbols per page, 1-200 (default 50); char budget is primary"},
+         "max_roots": {"type": "integer", "description": "Max candidate roots for a question, 1-5 (default 3)"},
+         "source": {"type": "string", "enum": ["none", "root"], "description": "Root source windows (default root; first page only)"},
+         "max_source_lines": {"type": "integer", "description": "Max source lines per root, 0-300 (default 40)"},
+         "include_unresolved": {"type": "boolean", "description": "Include unresolved references from roots (default true)"},
+         "cursor": {"type": "string", "description": "Continuation cursor from a previous explore page"},
+         "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
+        strict=True,
+    ),
+    _tool_schema(
         "codegraph_stats",
         "Index statistics: files, symbols, resolved edges, unresolved reference count, per-kind edge counts, project root, indexed-at time.",
         {"db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
@@ -109,6 +165,46 @@ def _handle_tool(name: str, args: dict) -> str:
             return json.dumps(result, indent=2), bool(result.get("failed"))
         except Exception as e:
             return f"ERROR: {e}", True
+
+    # Structured show/explore: every outcome, including a
+    # missing index and invalid arguments, is a schema_version 1
+    # envelope; isError mirrors ok=false.  Unknown arguments are
+    # rejected by the context functions, never ignored.
+    if name in ("codegraph_show", "codegraph_explore"):
+        if db_path is not None and not isinstance(db_path, str):
+            env = _error_envelope(
+                None, 12000, "INVALID_ARGUMENT",
+                "db must be a string path.")
+            return _dumps(env), True
+        kwargs = {k: v for k, v in args.items() if k != "db"}
+        max_chars = kwargs.get("max_chars", 12000)
+        if isinstance(max_chars, bool) \
+                or not isinstance(max_chars, int) \
+                or not 2048 <= max_chars <= 100000:
+            max_chars = 12000
+        try:
+            resolved, expected_root = _find_db_bound(db_path)
+            conn = connect_readonly(resolved)
+        except Exception as e:
+            env = _error_envelope(
+                None, max_chars, "INDEX_NOT_FOUND", str(e),
+                hint="Index the project first, or pass db.")
+            return _dumps(env), True
+        try:
+            if name == "codegraph_show":
+                env = context_show(conn, expected_root=expected_root,
+                                   **kwargs)
+            else:
+                env = context_explore(conn,
+                                      expected_root=expected_root,
+                                      **kwargs)
+        except Exception:
+            env = _error_envelope(
+                conn, max_chars, "INTERNAL_ERROR",
+                "Unexpected error while building context.")
+        finally:
+            conn.close()
+        return _dumps(env), not env["ok"]
 
     # For query tools, resolve the db
     try:

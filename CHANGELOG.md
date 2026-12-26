@@ -6,6 +6,41 @@ All notable changes to litecodegraph. Format follows
 ## Unreleased
 
 ### Added
+- **Structured show/explore: one-call budgeted context for
+  agents** (CLI `show` upgraded, new CLI `explore`, MCP
+  `codegraph_show` + `codegraph_explore` — 7 tools).
+  Both return a versioned envelope (`schema_version: 1`):
+  root symbol(s) with signature, `file:line` and a numbered
+  source window; callers/callees/extends/unresolved (show) or
+  breadth-first symbols + edges (explore), all with full IDs.
+  `explore` accepts a symbol or a question — keywords are
+  matched deterministically against names/qualified
+  names/paths (no embeddings/LLM), ranked candidates above a
+  score floor become multi-root traversal roots, and
+  candidates stay labelled proposals; an ambiguous symbol
+  lookup still returns candidates, never a ranked pick.
+  `max_chars` (default 12000, 2048–100000) bounds the exact
+  escaped serialized JSON; items pack whole (IDs never
+  truncated), `coverage` flags truncation with reasons and
+  returned/total counts, and `next_cursor` paginates the
+  deterministic order pinned to the index generation (a new
+  content hash of the stored graph, also in `stats`/index
+  results; a no-op reindex keeps it, a changed graph makes
+  old cursors `STALE_CURSOR`). Stale/missing/unverified
+  source and signatures are withheld and labelled;
+  completeness rides in the envelope. Errors are structured
+  (`ok: false`, `error.code`); unknown MCP arguments are
+  rejected. **Breaking:** `show --json` now returns this
+  envelope instead of the old flat object (`source` string
+  and ID-list `callers`/`callees` are replaced by
+  `root.source` numbered lines and structured relation
+  entries; `symbol`/`stale`/`source_status`/
+  `index_complete`/`index_failed` are kept), it is compact
+  rather than pretty-printed, and CLI `show`/`explore` exit
+  nonzero on a structured error. Descoped, documented:
+  edges/unresolved/candidates have no cursor of their own
+  (raise `max_chars`), signatures only for roots/direct
+  neighbours, source windows on the first page only.
 - **Resolver quality: JS default/extensionless/re-export,
   Go sibling-package, Python module-level re-exports**
   (external audit G02/G04/G05/G10; G03/G09 already held and
