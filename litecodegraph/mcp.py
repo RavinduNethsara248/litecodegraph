@@ -91,7 +91,7 @@ TOOLS = [
     ),
     _tool_schema(
         "codegraph_stats",
-        "Index statistics: files, symbols, edges, per-kind edge counts, project root, indexed-at time.",
+        "Index statistics: files, symbols, resolved edges, unresolved reference count, per-kind edge counts, project root, indexed-at time.",
         {"db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
 ]

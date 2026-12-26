@@ -5,11 +5,185 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+### Added
+- **Graph integrity: unresolved references are stored separately
+  from edges** (external audit C01/G01/G06–G08). Every candidate
+  reference is validated at insert: only references whose
+  endpoints both exist become `edges` rows; the rest land in a
+  new `unresolved_edges` table (`from_id`, `raw_target`, `kind`,
+  `reason`, `owner_file`) with reasons `missing_module`,
+  `missing_symbol`, `ambiguous_symbol`, `unknown_receiver`,
+  `external`, or `incomplete_index`. A renamed JS default import
+  and an import of a missing Python module therefore produce no
+  dangling edge. `stats` reports `unresolved` /
+  `unresolved_reasons` (additive; `null` on a legacy DB),
+  `export --format json` gains `unresolved_edges` and
+  `owner_file` per edge, `diff` reports unresolved movement, and
+  the index result gains `unresolved` / `edges_demoted` /
+  `unresolved_promoted`. GraphML contains resolved edges only.
+  JS bare-specifier imports (`react`, `@org/pkg`, incl. namespace
+  imports) and Rust `std`/`core`/`alloc` references are recorded
+  with reason `external`, like Go non-module imports; a Python
+  or Rust import of an absent module is `missing_module`, since
+  a stdlib/third-party module and a missing local module look
+  alike in one file.
+- **Owner-driven purge with foreign keys.** Edges and unresolved
+  rows carry `owner_file` (the declaration site's file — for a
+  Rust `implements` edge, the impl file). Reindexing/deleting a
+  file purges only facts it owns; incoming edges owned by other
+  files are demoted to `unresolved_edges` when their target
+  vanishes and promoted back when it reappears, never
+  cascade-deleted. Endpoint FKs are deferred `NO ACTION`;
+  `symbols.file` and `owner_file` cascade on file deletion.
+  Pre-integrity (v0.5.2) DBs are migrated atomically when opened
+  for writing — valid rows preserved, dangling legacy edges
+  moved to `unresolved_edges` with reasons, ownerless edges
+  dropped and counted in `meta.migration_dropped_edges` — and
+  force-reindexed once on the next index for the new ID scheme.
+  Queries remain read-only and never migrate.
+- **`@module` sentinel and trait-qualified Rust IDs** (ID scheme
+  3): module-level references use `file::@module`, so a real
+  `def file()` no longer collides with the synthetic file node;
+  Rust trait-impl methods are `file::<Type as Trait>::method`,
+  distinct per trait and from the inherent `Type::method`, and
+  `self.`/`Self::` resolution inside a trait impl is trait-aware.
+
 ### Fixed
+- **Unknown-receiver calls are never attributed by unique name**
+  (C09/G08, all languages): `client.send()` is recorded
+  `unknown_receiver` even when exactly one class defines `send`.
+  Known receivers still resolve: `self`/`this`, explicit
+  containers, constructor calls, straightforward local
+  assignment to a known constructor (`x = Client(); x.send()`
+  and JS/Go/Rust equivalents), typed Go/Rust parameters, and
+  the Go receiver variable. That local evidence is invalidated
+  by every rebinding form, not just plain reassignment:
+  augmented, update (`x++`/`h++`), and compound (`x += 1`)
+  reassignment; parameters in all forms (typed, defaulted,
+  `*args`/`**kwargs`, rest, destructured, TS
+  required/optional); lambda/closure/func-literal parameters;
+  `for`/range/comprehension targets; tuple/destructuring
+  unpacking and assignment (including Rust shorthand field
+  patterns, `let Point { x } = p`); walrus;
+  `with`/`except`/`catch` bindings; `del`; imports and Rust
+  `use` declarations; Python `match` captures and `type x =
+  ...` aliases (generic and module-level shadowing included);
+  nested def/class/function names; Go multi-assign,
+  type-switch and `if`/`switch`/`select` init bindings; and
+  Rust pattern bindings (`let`/`for`/`match`/`if let`/`while
+  let`) and `const`/`static`/`type`/`mod`/`fn` item
+  declarations. A local name shadowing an explicit
+  module/package/container/import (Go `utils := makeThing();
+  utils.Compute()`, `Handler := makeThing(); Handler.Serve()`,
+  Python `os = make(); os.getcwd()`, JS parameter/declaration
+  shadowing a class) is recorded `unknown_receiver`, never an
+  edge to the shadowed target; an explicit container, known
+  local type, or `self`/`this` receiver without the method is
+  recorded `missing_symbol` in every language. JS nested
+  function declarations hoist and `let`/`const`/`class`
+  bindings shadow in TDZ (and `var` hoists to the function),
+  so calls before the declaration point do not see outer
+  evidence. Block-scoped shadows restore the outer evidence
+  after the block; closures still inherit it, but lose it
+  conservatively if the name is rebound anywhere after the
+  closure is created in the enclosing scope (a closure
+  captures the variable, not its value at creation).
+  Parametrized regression tests cover each form.
+- **Receiver and scoped-head shadowing, round 3**: Python
+  `self`/`cls` is ordinary known-receiver evidence subject to
+  every rebinding form (including nested parameters and
+  closure-late rebinding; `@staticmethod` receivers establish
+  nothing), and module-level `def`/`class` bindings are tracked
+  in execution order — immediate references before a definition
+  do not resolve through it, redefinition members are checked
+  against the final generation, and conditional definitions are
+  unresolved conservatively. JS `this` resets on non-arrow
+  function and object-method entry with static/instance members
+  kept distinct, a class expression's inner name shadows an
+  outer same-named class inside the class body, and relative
+  namespace imports resolve into their file (shadowing a
+  same-named local container). Go named results are typed
+  bindings that resolve by type and shadow packages/types. Rust
+  scoped-path heads are shadow-checked in the type namespace
+  against block-local items, `use` declarations, and type
+  aliases — a `let`/parameter/`fn`/`const` of the same name
+  (value namespace) does not shadow the type — and `mut self`
+  reassignment invalidates `self` receiver evidence (`Self::`
+  unaffected).
+- **Receiver and scoped-head shadowing, round 4**: JS
+  static/instance kind is now checked cross-file for imported
+  and namespace classes (named, aliased, default, `.ts`, and
+  `export const Widget = class {...}`) — instance-via-class
+  (`Widget.send()`, `utils.Widget.send()`) and
+  static-via-instance (`x.stat()`) are `missing_symbol`, never
+  edges, and a kind change in the target file re-resolves
+  unchanged callers incrementally. Module-level JS
+  `let`/`const`/`class` bindings are TDZ-tracked: an immediate
+  use before the declaration initializes (including static
+  blocks/fields referencing a later class and
+  `const x = new Widget()` before the class) does not
+  resolve, while deferred bodies and hoisted function
+  declarations still do. Rust generic type parameters shadow
+  scoped-path heads (fn/impl/trait generics, including a
+  parameter named like a module) as `unknown_receiver`. A
+  Python walrus in an immediately-evaluated nested header
+  (`def`/`lambda` defaults, annotations, class bases,
+  metaclass kwargs) invalidates enclosing receiver evidence.
+- **Receiver and scoped-head shadowing, round 5**: JS member
+  kinds are per exported/top-level (or namespace-top-level)
+  class generation, not file-global by name — a block-scoped,
+  function-local, or differently-namespaced same-named class
+  no longer pollutes the top-level class's static/instance
+  sets, cross-file or same-file, a later top-level generation
+  replaces the earlier one, and arrow/function fields are
+  callable members of their generation. Module-level `var`
+  (and initializer-less `let`) use before its first assignment
+  (`Widget.stat(); var Widget = class {...}`,
+  `f(); var f = () => ...`) no longer resolves through the
+  later binding, while deferred bodies, after-assignment uses,
+  and hoisted-function bare calls still do. Immediacy
+  detection for TDZ is a listed-trigger conservative rule,
+  not a complete model of JS evaluation: only the listed
+  triggers — a call from an immediate context, storage in
+  a container, a copy to another binding/member, escape to
+  unknown code in an immediate context (argument,
+  return/yield/throw, destructuring/`for...of` source,
+  tagged-template substitution, JSX attribute handler), a
+  getter read or plain setter assignment, a destructuring
+  or parameter default, an augmented-assignment right-hand
+  side — mark a callable invoked at that point, so its TDZ
+  use is `unknown_receiver`; plain named bindings remain
+  deferred unless called immediately, and triggers after
+  initialization resolve. Known gaps remain in both
+  directions. Out of scope, so a reference reached only
+  that way may still resolve through the later binding:
+  circular-import invocation of an exported callable
+  during module evaluation, dynamic code (`eval`,
+  `Function`, proxies), `await` copy/call forms and
+  thenables, implicitly invoked coercion protocols
+  (`toString`/`valueOf`/`Symbol.hasInstance`/
+  `Symbol.dispose`), dynamic member dispatch (`A[k]()`),
+  setters reached through compound/update assignment or
+  `for`-loop targets, wrapped-instance provenance
+  (ternary-/parenthesized-`new`), JSX children/render
+  props/component references, and TS angle-bracket type
+  assertions. Precision losses the other way (unresolved
+  even when the body only runs after initialization):
+  container-stored/copied/escaped callables generally, an
+  arithmetic augmented assignment escaping its right-hand
+  side, destructuring/parameter defaults treated as
+  escaped, an escaping class/instance marking all members
+  invoked, and async-after-`await`/`Promise.then`/
+  `setTimeout` bodies not modelled as deferred.
+- **Incremental == force differential test**: a multi-language
+  fixture is edited/deleted/renamed/recreated step by step and
+  the incremental `symbols`/`edges`/`unresolved_edges`/`files`
+  tables are asserted equal to a force index after every step.
 - **Docs honesty pass, completed** (external audit D01–D04): the FAQ,
   how-it-works, and languages pages (plus issue/PR templates and
-  CONTRIBUTING) no longer promise "never fabricates an edge",
-  force-index equivalence, or single-pass indexing more strongly
+  CONTRIBUTING) no longer make the unqualified
+  never-invents-an-edge promise, force-index equivalence,
+  or single-pass indexing more strongly
   than the README; all now carry the same qualified wording
   (conservative resolution as intent, known exceptions named).
   MCP docs now state that indexing does not bind later queries —
@@ -76,8 +250,9 @@ All notable changes to litecodegraph. Format follows
   (index → blast → show → search from inside the project) in CI.
   Source-install instructions also gained the missing
   `cd litecodegraph`.
-- **README honesty pass** (external audit): "no fabricated edges" is
-  softened to the conservative-resolution intent plus the known
+- **README honesty pass** (external audit): the unqualified
+  never-invents-an-edge wording is softened to the
+  conservative-resolution intent plus the known
   exceptions (renamed JS default imports, missing-module imports,
   unique-name receiver heuristic); one-pass indexing, force-index
   equivalence, diff completeness, and embedding determinism claims
@@ -178,7 +353,7 @@ All notable changes to litecodegraph. Format follows
   stored; `_WILDCARD_IMPORTS` is read by that pass, not write-only).
   Class bases come from the AST superclass list, so
   `class Repo(Generic[T], metaclass=Meta)` extends `Generic` only —
-  no fabricated `extends metaclass` / `extends Meta` / `extends T`.
+  no `extends metaclass` / `extends Meta` / `extends T` edge.
   Rust `use` trees are walked recursively, so
   `use crate::helper::{square, cube as cb}` edges `square()` and
   `cb()` to `helper.rs::square` / `helper.rs::cube`; the dead
@@ -191,7 +366,7 @@ All notable changes to litecodegraph. Format follows
   from "Full" to "Partial" with the remaining limitations named.
   Follow-up review fixes on the same PR: Rust candidate edges are
   dropped at index time when the target symbol does not exist
-  (external crates/macros and `crate::nonexistent` fabricate no
+  (external crates/macros and `crate::nonexistent` produce no
   phantom edge, like Go), and `self::`/`super::` follow
   file-as-module semantics (`src/helper.rs` submodules in
   `src/helper/`, `super::` from `src/sub.rs` is `src/helper.rs`,
@@ -221,7 +396,7 @@ All notable changes to litecodegraph. Format follows
   longer eats symbols. `import {original as alias}` calls now edge
   to the original exported symbol instead of a phantom alias target,
   and bare/external imports (`react`, `@org/pkg`) are unresolved —
-  no fabricated `react.js::React` edges (an `import_map` prefix
+  no `react.js::React` edges (an `import_map` prefix
   remap still resolves). Go cross-package calls resolve through a
   package index (`go.mod` module path → package directory → real
   symbol ID, e.g. `utils/utils.go::Compute`); external, ambiguous,
@@ -272,7 +447,7 @@ All notable changes to litecodegraph. Format follows
   qualified names (including partial, e.g. `Inner.deep`) and full IDs are
   accepted by `callers`/`blast`/`show`/`search` and the MCP callers/blast
   tools. Call sites with an undeterminable receiver and an ambiguous
-  method name get no fabricated edge, and an explicit container
+  method name get no edge, and an explicit container
   (`self`/`this`/`ClassName`) that lacks the method no longer falls back
   to a unique unrelated definition. Python module imports
   (`import mod`, `import pkg.mod as m`) and aliased symbol imports

@@ -9,16 +9,29 @@ opened read-only. There is no daemon, no cloud call, and no LLM
 anywhere in the pipeline — the same source produces the same
 graph.
 
-The design rule is **conservative resolution**: when a call target
-cannot be determined statically (dynamic dispatch, an external
-package, an ambiguous receiver), the indexer aims to store no
-edge rather than guess one. That is the intent, not yet a
-guarantee: some import-derived edges can still point at symbols
-that were not indexed (for example a renamed JS default import or
-an import of a missing module), and some unknown-receiver calls
-are attributed by a unique-name heuristic. Absence of an edge is
-not proof that a call does not exist; treat the graph as a
-strong, fast hint and verify before a refactor.
+The design rule is **conservative, endpoint-validated
+resolution**: every stored edge references two indexed symbols
+(foreign-key enforced), and a reference that cannot be
+determined statically (dynamic dispatch, an external package, an
+ambiguous name, an unknown receiver, a missing module/symbol) is
+stored separately in `unresolved_edges` with a machine-readable
+reason rather than guessed or stored as a dangling edge.
+`stats` counts unresolved references by reason and
+`export --format json` lists them. That still does not make
+every edge correct — resolution is ◐ Partial — and absence of an
+edge is not proof that a call does not exist; treat the graph as
+a strong, fast hint and verify before a refactor.
+
+Each edge/unresolved row carries `owner_file`, the file whose
+declaration site generated it (for a Rust `implements` edge, the
+impl file — not the type's file). Purging on reindex/delete is
+owner-driven: deleting or reindexing one file never deletes
+incoming edges owned by other files; if their target vanished
+they are demoted to `unresolved_edges` with the owner preserved,
+and promoted back if the target reappears. Endpoint foreign keys
+are deferred `NO ACTION` (not `CASCADE`) for exactly this
+reason; the indexer revalidates stored edges before commit and
+the FK check at commit is the backstop.
 
 ## Where the database lives (DB binding)
 
@@ -71,6 +84,9 @@ Symbols are identified by qualified IDs:
 - `file.py::Class.method` for Python/JS/TS methods (nested classes
   included, e.g. `file.py::Outer.Inner.deep`)
 - `file.go::Type::Method` / `file.rs::Type::method` for Go/Rust
+- `file.rs::<Type as Trait>::method` for Rust trait impls
+- `file.py::@module` for module-level references (synthetic
+  sentinel; a real `def file()` keeps `file.py::file`)
 
 `callers`/`blast`/`show`/`search` accept a bare name (`run`), a
 qualified name (`A.run`, partial `Inner.deep` included), or a full ID
@@ -85,14 +101,46 @@ qualified name or full ID to pick one.
 
 ### Which call sites resolve
 
-- Call sites whose receiver type cannot be determined and whose
-  method name is ambiguous (e.g. `obj.run()` where two classes
-  define `run`) get no edge. When exactly one class defines the
-  method, a unique-name heuristic attributes the call to it —
-  usually right, not guaranteed.
-- `self.run()`/`this.run()`, `ClassName.method()`, and
-  `ClassName().method()` resolve to the named class; an explicit
-  container without the method gets no edge rather than a guessed one.
+- Call sites whose receiver type cannot be determined
+  (`obj.run()`) are recorded `unknown_receiver` — even when
+  exactly one class defines `run`. A unique name is not
+  evidence. Recording is noise-gated: an unknown-receiver call
+  is stored when the method name is defined or imported in
+  the file, or when the receiver head shadows an explicit
+  module/package/container/import (a shadowed module or
+  package, e.g. Python `os = make(); os.getcwd()` or Go
+  `utils := makeThing(); utils.Compute()`, is always recorded
+  `unknown_receiver`); a plain unknown receiver whose method
+  name appears nowhere in the file is dropped rather than
+  flooding `unresolved_edges` with library calls.
+- `self.run()`/`this.run()`, `ClassName.method()`,
+  `ClassName().method()`, a straightforward local assignment to
+  a known constructor (`x = ClassName(); x.run()`,
+  `const x = new A(); x.run()`, `h := Handler{}; h.Serve()`,
+  `let w = Worker; w.run()`), typed Go/Rust parameters, Go
+  named results, and the Go receiver variable resolve to the
+  named type. Python `self`/`cls` and Rust `mut self` are
+  ordinary receiver evidence subject to rebinding invalidation;
+  JS `this` resets in nested non-arrow functions and object
+  methods, with static/instance members kept distinct; an explicit
+  container, known local type, or `self`/`this` receiver
+  without the method is recorded `missing_symbol` in every
+  language (even when the method name is defined nowhere in
+  the file) rather than guessed or silently dropped. Rust
+  `self.run()` inside `impl Trait for Type` is trait-aware:
+  inherent and own-trait candidates only, both present is
+  `ambiguous_symbol`.
+- Known-receiver evidence is invalidated by every rebinding
+  form in each language (plain/augmented/update/compound
+  reassignment, parameters, destructuring and pattern
+  bindings, imports/`use`/item declarations, nested
+  function/class/type names, hoisted and TDZ-shadowed
+  declarations — see [languages.md](languages.md) for the
+  per-language lists). Closures inherit the evidence, but
+  conservatively lose it if the name is rebound anywhere
+  after the closure is created in the enclosing scope,
+  because a closure captures the variable, not its value at
+  creation time.
 - Python `import mod` / `from mod import A as B` calls resolve to the
   original symbol (`mod.py::A.run`), and `from mod import *` calls
   resolve to the names `mod` actually exports (its literal `__all__`,
@@ -103,7 +151,11 @@ qualified name or full ID to pick one.
 
 Databases created before qualified IDs are detected (no `id_version`
 marker) and force-reindexed once automatically on the next
-`index`/`watch` run.
+`index`/`watch` run. Databases from before graph integrity are
+migrated atomically when opened for writing (valid rows
+preserved, dangling legacy edges moved to `unresolved_edges`,
+`file::file` renamed to `file::@module`) and then force-reindexed
+once for the current ID scheme; queries never migrate a DB.
 
 ## Incremental indexing
 
@@ -111,8 +163,13 @@ Re-running `index` skips unchanged files (mtime + content-hash check),
 but re-resolves unchanged importers of a changed/new/deleted file
 (transitively), aiming to match a force index — changing a
 wildcard target or a Rust/Go target symbol should update callers
-the same way. That equivalence is a design goal with known gaps,
-not a guarantee; use `--force` for a from-scratch rebuild when in
+the same way, and stored edges/unresolved rows are revalidated
+(demoted/promoted) before commit. A differential test checks
+incremental == force tables after every step of a multi-language
+edit/delete/rename/recreate sequence; that is evidence for the
+covered constructs, not a universal guarantee (known resolver
+gaps remain, e.g. extensionless JS/TS imports and Go sibling-file
+calls), so use `--force` for a from-scratch rebuild when in
 doubt.
 
 Symlinks: directory symlinks are never followed. A file symlink
@@ -162,14 +219,17 @@ instead of the default `myorg/util/x.py`.
 
 ## Export and diff
 
-- `codegraph export --format graphml` dumps the graph as GraphML for
-  Neo4j, Gephi, or any graph visualizer; `--format json` (the default)
-  emits `{"files": [...], "symbols": [...], "edges": [...]}`. Use
+- `codegraph export --format graphml` dumps the resolved graph as
+  GraphML for Neo4j, Gephi, or any graph visualizer;
+  `--format json` (the default) emits `{"files": [...],
+  "symbols": [...], "edges": [...], "unresolved_edges": [...]}`
+  with `owner_file` on each edge/unresolved row. Use
   `--out FILE` to write to a file instead of stdout.
 - `codegraph diff before.db after.db` reports what changed in the call
-  graph between two indexes — new/removed symbols and edges, plus a
-  per-file impact summary. Use it in PR review to answer *"what did
-  this change do to the call graph?"*
+  graph between two indexes — new/removed symbols, edges, and
+  unresolved references, plus a per-file impact summary. Use it
+  in PR review to answer *"what did this change do to the call
+  graph?"*
 
 ## Performance
 

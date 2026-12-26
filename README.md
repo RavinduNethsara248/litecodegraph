@@ -39,13 +39,18 @@ codegraph search compress --json # FTS5 symbol search, machine-readable
 AI agents that navigate code by reading files one at a time waste tokens on
 discovery. `litecodegraph` pre-computes the answers, deterministically —
 same source in, same graph out. No embeddings, no probabilistic ranking.
-Resolution is conservative in intent — many unresolvable targets produce
-no edge rather than a guessed one — but it is not yet a guarantee: some
-import-derived edges can still point at symbols that were not indexed
-(for example a renamed JS default import or an import of a missing
-module), and some unknown-receiver calls are attributed by a unique-name
-heuristic. Treat the graph as a strong, fast hint and verify before a
-refactor; closing those gaps is the current correctness roadmap.
+Resolution is conservative and endpoint-validated: every stored edge
+references two indexed symbols (foreign-key enforced), and a reference
+that cannot be resolved — missing module or symbol, ambiguous name,
+unknown receiver, external package — is stored separately in an
+`unresolved_edges` table with a machine-readable reason (surfaced by
+`stats` and `export`), never as an edge and never guessed by unique
+name. That is not a proof every edge is correct: resolution is still
+◐ Partial (a renamed JS default import, for example, does not yet
+resolve to the exported name — it is recorded unresolved), dynamic
+dispatch is invisible, and absence of an edge is not proof a call does
+not exist. Treat the graph as a strong, fast hint and verify before a
+refactor.
 
 - **Who calls X?** — `codegraph callers X`
 - **What breaks if I change Y?** — `codegraph blast Y --hops N`
@@ -98,9 +103,9 @@ the exact unresolved cases: [docs/languages.md](docs/languages.md).
 | Language | Status | Covers | Known gaps |
 |---|---|---|---|
 | Python | ◐ Partial | functions, classes, methods, imports incl. aliases and `import *` (literal `__all__` honored), attribute calls, AST class bases | dynamic dispatch; conditional/dynamic `__all__`; `from . import submodule` ambiguity |
-| JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports incl. aliases, TSX | bare/external imports unresolved; no `require`, namespace-import, re-export, or heritage edges yet |
-| Go | ◐ Partial | functions, methods, imports incl. aliases; cross-package calls within the module | external/unresolved imports produce no edge |
-| Rust | ◐ Partial | functions, structs, traits/impls, nested/aliased `use` trees, cross-module calls, local/imported macros | wildcard `use` unresolved; external crates/macros produce no edge |
+| JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports incl. aliases, TSX | bare/external imports recorded unresolved (`external`); relative namespace imports resolve; no `require`, re-export, or heritage edges yet |
+| Go | ◐ Partial | functions, methods, imports incl. aliases; cross-package calls within the module | external/unresolved imports produce no resolved edge (recorded unresolved with a reason) |
+| Rust | ◐ Partial | functions, structs, traits/impls, nested/aliased `use` trees, cross-module calls, local/imported macros | wildcard `use` unresolved; `std`/`core`/`alloc` recorded unresolved (`external`), other external crates/macros produce no resolved edge (`missing_module`) |
 
 ## CLI
 
@@ -191,8 +196,9 @@ Directions, not promises or dates:
   numbers can be claimed honestly (none are claimed today).
 - Deeper language coverage within the ◐ Partial honesty rule — e.g.
   JS/TS `require`/re-export edges, Rust wildcard `use`.
-- Graph-integrity hardening: endpoint validation so unresolved
-  references are reported separately instead of stored as edges.
+- Resolver-quality hardening (extensionless JS/TS imports, Go
+  sibling-file calls, re-export chains) and a structured
+  show/explore query contract for agents.
 - A docs site, once the docs outgrow `docs/`.
 
 Deliberately out of scope: embeddings/semantic search (deterministic
