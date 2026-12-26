@@ -1,7 +1,8 @@
 """Quickstart: index a small project and query its code graph.
 
 Self-contained — creates a tiny sample project in a temp directory,
-indexes it, and runs blast/callers/search queries. Run from a checkout:
+indexes it, and runs blast, callers, search, show, and explore queries.
+Run from a checkout:
 
     pip install .
     python examples/demo/quickstart.py
@@ -14,7 +15,9 @@ from litecodegraph.core import (
     index_project,
     query_blast,
     query_callers,
+    query_explore,
     query_search,
+    query_show,
 )
 
 SAMPLE = {
@@ -48,6 +51,13 @@ def main() -> None:
             print(query_callers(conn, "format_tokens"))
             print("\n--- Search 'report' ---")
             print(query_search(conn, "report"))
+            print()
+            print(query_show(conn, "report", limit=2, include_source=False))
+            print()
+            print(query_explore(
+                conn, "format_tokens", direction="callers", depth=2,
+                max_symbols=2, source="none",
+            ))
         finally:
             conn.close()
 
