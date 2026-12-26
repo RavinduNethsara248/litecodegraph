@@ -104,6 +104,47 @@ def test_query_blast(db):
     assert result["hops"] == {"1": ["src/main.py::main"]}, result
 
 
+@pytest.mark.parametrize("hops", [0, -1])
+def test_blast_rejects_nonpositive_hops(db, monkeypatch, capsys, hops):
+    from litecodegraph import cli, mcp
+
+    conn, indexed = db
+    with pytest.raises(ValueError, match="hops must be .*at least 1"):
+        query_blast(conn, "run_pipeline", hops=hops)
+
+    message, is_error = mcp._handle_tool("codegraph_blast", {
+        "db": indexed["db"], "target": "run_pipeline", "hops": hops,
+    })
+    assert is_error and "at least 1" in message
+
+    for flags in ([], ["--json"]):
+        monkeypatch.setattr(sys, "argv", [
+            "codegraph", "blast", "run_pipeline", "--db", indexed["db"],
+            "--hops", str(hops), *flags,
+        ])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert "at least 1" in output.err
+
+
+@pytest.mark.parametrize("hops", [1, 2])
+def test_blast_cli_accepts_positive_hops(db, monkeypatch, capsys, hops):
+    from litecodegraph import cli
+
+    _, indexed = db
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "blast", "run_pipeline", "--db", indexed["db"],
+        "--hops", str(hops), "--json",
+    ])
+    cli.main()
+    result = json.loads(capsys.readouterr().out)["hops"]
+    assert list(result) == [str(hop) for hop in range(1, hops + 1)]
+    assert result["1"] == ["src/main.py::main"]
+
+
 def test_query_search_fts(db):
     conn, _ = db
     result = json.loads(query_search(conn, "compress", as_json=True))
@@ -261,6 +302,40 @@ def test_export_graphml(db):
     for edge in edges:
         assert edge.get("source") in node_ids, edge.attrib
         assert edge.get("target") in node_ids, edge.attrib
+
+
+@pytest.mark.parametrize("interval", ["0", "-1", "nan", "inf"])
+def test_watch_rejects_invalid_intervals(tmp_path, monkeypatch, capsys, interval):
+    from litecodegraph import cli
+
+    db_path = tmp_path / "watch.db"
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "watch", str(tmp_path), "--db", str(db_path),
+        "--interval", interval, "--once",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    output = capsys.readouterr()
+    assert "interval must be" in output.err
+    assert "Traceback" not in output.err
+    assert not db_path.exists()
+    with pytest.raises(ValueError, match="interval must be"):
+        watch_project(str(tmp_path), db_path=str(db_path),
+                      interval=float(interval), once=True)
+
+
+def test_watch_cli_accepts_positive_interval(tmp_path, monkeypatch):
+    from litecodegraph import cli
+
+    db_path = tmp_path / "watch.db"
+    (tmp_path / "example.py").write_text("def example(): pass\n")
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "watch", str(tmp_path), "--db", str(db_path),
+        "--interval", "0.2", "--once", "--quiet",
+    ])
+    cli.main()
+    assert db_path.is_file()
 
 
 def test_watch_once_detects_change(tmp_path, monkeypatch):
