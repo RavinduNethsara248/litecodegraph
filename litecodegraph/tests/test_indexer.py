@@ -7570,3 +7570,16 @@ def test_lone_surrogate_and_colliding_args_invalid_argument(
         assert excinfo.value.code == 1
         env = json.loads(capsys.readouterr().out)
         assert env["error"]["code"] == "INVALID_ARGUMENT", env
+
+
+@pytest.mark.parametrize("cmd,text", [
+    ("search", "Text to search for in symbol names"),
+    ("watch", "Suppress status messages"),
+    ("export", "Export format"),
+])
+def test_cli_help_documents_every_argument(cmd, text, monkeypatch, capsys):
+    from litecodegraph.cli import main as cli_main
+    monkeypatch.setattr("sys.argv", ["codegraph", cmd, "--help"])
+    with pytest.raises(SystemExit):
+        cli_main()
+    assert text in capsys.readouterr().out
