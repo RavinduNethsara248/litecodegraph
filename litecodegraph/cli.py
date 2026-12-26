@@ -33,6 +33,7 @@ from litecodegraph.core import (
     diff_indexes,
     load_import_map,
     _find_db_bound,
+    _validate_blast_hops,
     _completeness_warning,
     _check_text,
     _dumps,
@@ -83,7 +84,7 @@ def main():
     # blast
     p = sub.add_parser("blast", help="N-hop blast radius (ambiguous names report candidates)")
     p.add_argument("target", help="Bare name, qualified name, full symbol ID, or file path")
-    p.add_argument("--hops", type=int, default=2, help="Max hops (default 2)")
+    p.add_argument("--hops", type=int, default=2, help="Max hops (at least 1, default 2)")
     p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
     p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
@@ -147,7 +148,8 @@ def main():
     p = sub.add_parser("watch", help="Reindex incrementally when files change (polling)")
     p.add_argument("project", help="Project directory to watch")
     p.add_argument("--db", help="DB path (default: ~/.codegraph/<project>-<root-hash>.db)")
-    p.add_argument("--interval", type=float, default=2.0, help="Poll interval seconds")
+    p.add_argument("--interval", type=float, default=2.0,
+                   help="Poll interval in seconds (finite and greater than 0, default 2)")
     p.add_argument("--once", action="store_true", help="Check one cycle then exit")
     p.add_argument("--quiet", action="store_true",
                    help="Suppress status messages (startup, reindex and stop notices)")
@@ -177,8 +179,7 @@ def main():
         try:
             watch_project(args.project, db_path=args.db,
                           interval=args.interval, once=args.once, quiet=args.quiet)
-        except (FileNotFoundError, NotADirectoryError, OSError,
-                sqlite3.Error) as e:
+        except (OSError, sqlite3.Error, ValueError) as e:
             _fail(e)
         return
 
@@ -239,6 +240,12 @@ def main():
         return
 
     # ── query commands ──
+    if args.command == "blast":
+        try:
+            _validate_blast_hops(args.hops)
+        except ValueError as e:
+            _fail(e)
+
     if args.command in ("show", "explore"):
         # Validate the lookup text before the DB lookup: a
         # lone surrogate (undecodable argv bytes arrive via

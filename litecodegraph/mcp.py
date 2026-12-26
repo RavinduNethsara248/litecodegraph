@@ -112,7 +112,8 @@ TOOLS = [
         "Warns when the index is incomplete or its completeness is unknown. "
         "An ambiguous bare name reports candidates instead of picking one.",
         {"target": {"type": "string", "description": "Symbol (bare, qualified, or full ID) or file path", "required": True},
-         "hops": {"type": "integer", "description": "Max hops (default 2)"},
+         "hops": {"type": "integer", "minimum": 1,
+                  "description": "Max hops (at least 1, default 2)"},
          "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(

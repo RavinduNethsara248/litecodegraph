@@ -16,6 +16,7 @@ import ast
 import sys
 import os
 import json
+import math
 import sqlite3
 import hashlib
 import time
@@ -11754,7 +11755,13 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) 
     return "\n".join(text_lines).strip()
 
 
+def _validate_blast_hops(hops: int) -> None:
+    if isinstance(hops, bool) or not isinstance(hops, int) or hops < 1:
+        raise ValueError("hops must be an integer of at least 1")
+
+
 def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: bool = False) -> str:
+    _validate_blast_hops(hops)
     cur = conn.cursor()
     matches = _resolve_symbol(conn, target)
     if len(matches) > 1:
@@ -13653,6 +13660,9 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     watched too, since they steer resolution.  Returns the number
     of reindexes.
     """
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError("interval must be finite and greater than 0 seconds")
+
     import time as _time
     project_dir = os.path.abspath(project_dir)
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
