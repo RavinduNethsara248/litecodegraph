@@ -19,6 +19,7 @@ import time
 import re
 import posixpath
 import tempfile
+import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
@@ -795,6 +796,47 @@ def _within_root(root_resolved: Path, candidate: Path) -> bool:
     except (ValueError, RuntimeError):
         return False
     return True
+
+
+
+def _git_visible_paths(project_dir: str) -> Optional[set[str]]:
+    """Git-tracked and non-ignored files, or None when Git cannot answer.
+
+    Tracked files remain visible even if a later .gitignore rule matches
+    them, matching Git's own semantics.  A non-repository, missing Git
+    executable, timeout, or other Git failure falls back to the normal
+    filesystem walk instead of making indexing unavailable.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", project_dir, "ls-files", "--cached", "--others",
+             "--exclude-standard", "-z"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=False, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return {
+        os.fsdecode(path).replace(os.sep, "/")
+        for path in result.stdout.split(b"\0") if path
+    }
+
+
+def _git_visible_directories(paths: set[str]) -> set[str]:
+    """Directory prefixes containing at least one Git-visible file."""
+    directories = set()
+    for path in paths:
+        parent = posixpath.dirname(path)
+        while parent:
+            directories.add(parent)
+            parent = posixpath.dirname(parent)
+    return directories
+
+
+def _is_python_venv_dir(path: str) -> bool:
+    """Detect a virtual environment by its marker, not its directory name."""
+    return os.path.isfile(os.path.join(path, "pyvenv.cfg"))
 
 
 def _index_completeness(conn: sqlite3.Connection) -> tuple:
@@ -11317,22 +11359,41 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # graph is complete for the project as defined by its root).
     skipped_outside_root: list[str] = []
     root_resolved = Path(project_dir).resolve()
+    git_files = _git_visible_paths(project_dir)
+    git_dirs = (_git_visible_directories(git_files)
+                if git_files is not None else None)
     for root, dirs, files in os.walk(
             project_dir,
             onerror=lambda e: walk_errors.append(e.filename or str(e))):
-        if "package.json" in files or "package.json" in dirs:
-            package_types[Path(root).relative_to(root_resolved).as_posix()] = (
-                _js_package_type(Path(root) / "package.json"))
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv") and not os.path.islink(os.path.join(root, d))]
+        rel_root = Path(root).relative_to(root_resolved).as_posix()
+        package_rel = (rel_root + "/package.json"
+                       if rel_root != "." else "package.json")
+        if ("package.json" in files or "package.json" in dirs) and (
+                git_files is None or package_rel in git_files):
+            package_types[rel_root] = _js_package_type(
+                Path(root) / "package.json")
+        dirs[:] = [
+            d for d in dirs
+            if not d.startswith(".")
+            and d not in ("__pycache__", "node_modules", "venv", ".venv")
+            and not _is_python_venv_dir(os.path.join(root, d))
+            and not os.path.islink(os.path.join(root, d))
+            and (git_dirs is None or
+                 ((rel_root + "/" + d) if rel_root != "." else d)
+                 in git_dirs)
+        ]
         for f in files:
             if Path(f).suffix.lower() in supported_exts:
                 full = os.path.join(root, f)
+                rel = Path(full).relative_to(root_resolved).as_posix()
+                if git_files is not None and rel not in git_files:
+                    continue
                 if not _within_root(root_resolved, Path(full)):
                     skipped_outside_root.append(
                         os.path.relpath(full, project_dir))
                     continue
                 if Path(f).suffix.lower() in JS_EXTENSIONS and os.path.islink(full):
-                    source_links.add(Path(full).relative_to(root_resolved).as_posix())
+                    source_links.add(rel)
                 py_files.append(full)
 
     # Include the nearest-package map, so adding, editing or deleting
@@ -14271,7 +14332,7 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     of reindexes.
     """
     import time as _time
-    project_dir = os.path.abspath(project_dir)
+    project_dir = str(Path(project_dir).expanduser().resolve())
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
 
     supported = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
@@ -14281,21 +14342,37 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
 
     def snapshot() -> dict:
         snap = {}
+        git_files = _git_visible_paths(project_dir)
+        git_dirs = (_git_visible_directories(git_files)
+                    if git_files is not None else None)
         for root, dirs, files in os.walk(project_dir):
-            # Same symlink policy as indexing: directory symlinks
-            # are never followed, and files resolving outside the
-            # project root are neither hashed nor read.
-            if "package.json" in files or "package.json" in dirs:
+            # Same traversal exclusions as indexing: virtualenv markers,
+            # Git-ignored paths, and directory symlinks are never scanned.
+            rel_root = Path(root).relative_to(root_resolved).as_posix()
+            package_rel = (rel_root + "/package.json"
+                           if rel_root != "." else "package.json")
+            if ("package.json" in files or "package.json" in dirs) and (
+                    git_files is None or package_rel in git_files):
                 manifest = Path(root) / "package.json"
                 snap[os.path.relpath(manifest, project_dir)] = _js_package_type(manifest)
-            dirs[:] = [d for d in dirs if not d.startswith(".")
-                      and d not in ("__pycache__", "node_modules", "venv", ".venv")
-                      and not os.path.islink(os.path.join(root, d))]
+            dirs[:] = [
+                d for d in dirs
+                if not d.startswith(".")
+                and d not in ("__pycache__", "node_modules", "venv", ".venv")
+                and not _is_python_venv_dir(os.path.join(root, d))
+                and not os.path.islink(os.path.join(root, d))
+                and (git_dirs is None or
+                     ((rel_root + "/" + d) if rel_root != "." else d)
+                     in git_dirs)
+            ]
             for f in files:
                 full = os.path.join(root, f)
-                rel = os.path.relpath(full, project_dir)
-                if Path(f).suffix.lower() not in supported \
-                        and rel not in config_files:
+                rel = os.path.relpath(full, project_dir).replace(os.sep, "/")
+                if (git_files is not None and rel not in git_files
+                        and rel not in config_files and f != ".gitignore"):
+                    continue
+                if (Path(f).suffix.lower() not in supported
+                        and rel not in config_files and f != ".gitignore"):
                     continue
                 if not _within_root(root_resolved, Path(full)):
                     continue

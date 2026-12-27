@@ -6,6 +6,7 @@ import json
 import shutil
 import sys
 import pytest
+import litecodegraph.core as core
 from litecodegraph.core import (
     connect,
     connect_readonly,
@@ -8421,3 +8422,97 @@ def test_js_commonjs_does_not_hide_es_module_namespace(tmp_path):
     calls, _ = _edges_and_ids(conn)
     conn.close()
     assert calls == {("app.js::call", "pkg/lib.js::real")}
+
+
+def _init_git_project(project):
+    """Initialize a tiny repo; skip only when Git is unavailable."""
+    if shutil.which("git") is None:
+        pytest.skip("Git is not installed")
+    import subprocess as _subprocess
+    _subprocess.run(["git", "init", "-q", str(project)], check=True,
+                    stdout=_subprocess.PIPE, stderr=_subprocess.PIPE)
+
+
+def _indexed_function_names(db_path):
+    conn = connect(db_path)
+    try:
+        return {row[0] for row in conn.execute(
+            "SELECT name FROM symbols WHERE kind='function'")}
+    finally:
+        conn.close()
+
+
+def test_index_skips_virtualenvs_by_pyvenv_marker(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("def app():\n    return 1\n")
+    for dirname in ("venv", "env", "custom-python"):
+        env = project / dirname
+        env.mkdir()
+        (env / "pyvenv.cfg").write_text("home = /python\n")
+        (env / "site.py").write_text(
+            f"def from_{dirname.replace('-', '_')}():\n    return 2\n")
+    db_path = str(tmp_path / "index.db")
+    index_project(str(project), db_path, force=True)
+    assert _indexed_function_names(db_path) == {"app"}
+
+
+def test_index_respects_gitignore_for_untracked_source(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _init_git_project(project)
+    (project / ".gitignore").write_text("ignored.py\n")
+    (project / "visible.py").write_text("def visible():\n    return 1\n")
+    (project / "ignored.py").write_text("def ignored():\n    return 2\n")
+    import subprocess as _subprocess
+    _subprocess.run(["git", "-C", str(project), "add", ".gitignore",
+                     "visible.py"], check=True, stdout=_subprocess.PIPE,
+                    stderr=_subprocess.PIPE)
+    db_path = str(tmp_path / "index.db")
+    index_project(str(project), db_path, force=True)
+    assert _indexed_function_names(db_path) == {"visible"}
+
+
+def test_index_falls_back_when_git_is_unavailable(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".gitignore").write_text("ignored.py\n")
+    (project / "ignored.py").write_text("def fallback_visible():\n    return 1\n")
+
+    def git_missing(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(core.subprocess, "run", git_missing)
+    db_path = str(tmp_path / "index.db")
+    index_project(str(project), db_path, force=True)
+    assert _indexed_function_names(db_path) == {"fallback_visible"}
+
+
+def test_watch_snapshot_ignores_venv_and_gitignored_changes(tmp_path, monkeypatch):
+    import time as _time
+    project = tmp_path / "project"
+    project.mkdir()
+    _init_git_project(project)
+    (project / ".gitignore").write_text("ignored.py\n")
+    (project / "visible.py").write_text("def visible():\n    return 1\n")
+    (project / "ignored.py").write_text("def ignored():\n    return 2\n")
+    env = project / "custom-env"
+    env.mkdir()
+    (env / "pyvenv.cfg").write_text("home = /python\n")
+    (env / "site.py").write_text("def environment_code():\n    return 3\n")
+    import subprocess as _subprocess
+    _subprocess.run(["git", "-C", str(project), "add", ".gitignore",
+                     "visible.py"], check=True, stdout=_subprocess.PIPE,
+                    stderr=_subprocess.PIPE)
+
+    def change_excluded_files(_seconds):
+        (project / "ignored.py").write_text(
+            "def ignored_changed():\n    return 4\n")
+        (env / "site.py").write_text(
+            "def environment_changed():\n    return 5\n")
+
+    monkeypatch.setattr(_time, "sleep", change_excluded_files)
+    db_path = str(tmp_path / "watch.db")
+    assert core.watch_project(str(project), db_path=db_path, interval=0.1,
+                              once=True, quiet=True) == 0
+    assert _indexed_function_names(db_path) == {"visible"}
