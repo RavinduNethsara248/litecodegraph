@@ -345,8 +345,11 @@ membership comes from the parsed package clause, never from
 comment text or a capped header read; an implicit import
 alias only matches a directory whose real package clause
 equals the selector name (an explicit alias matches whatever
-the clause says). Limits: dot imports (`import . "pkg"`) do
-not resolve (recorded `missing_symbol`), package-level
+the clause says). Dot imports (`import . "pkg"`) resolve a bare
+call to an exported name of an in-module package; a sibling
+declaration or a second dot import of the same name is
+`ambiguous_symbol`, and external packages and unexported names
+stay `missing_symbol`. Limits: package-level
 func-valued variables are not symbols (calls to them are
 `missing_symbol`), promoted methods through embedded fields
 (`type Handler struct{ Base }`, `h.Serve()`) and

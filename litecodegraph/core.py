@@ -6202,6 +6202,7 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     edges: list[Edge] = []
     local_names: set[str] = set()
     imported_names: dict[str, tuple] = {}
+    dot_imports: list[str] = []
     method_owners: dict[str, list[str]] = {}
     function_names: set[str] = set()
     type_names: set[str] = set()
@@ -6298,6 +6299,14 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         else:
                             alias = import_path.split("/")[-1]
                         if alias == "_":
+                            continue
+                        if alias == ".":
+                            # import . "pkg": the package's
+                            # exported names are file-scope bare
+                            # names, resolved in
+                            # resolve_go_edges().
+                            if import_path not in dot_imports:
+                                dot_imports.append(import_path)
                             continue
                         local_names.add(alias)
                         # (import path, explicit alias?): an
@@ -6747,14 +6756,18 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         # the fallback verdict when no sibling
                         # declaration exists.
                         owners = method_owners.get(callee, [])
-                        edges.append((caller_id, sibling_candidate({
+                        spec = {
                             "name": callee,
                             "builtin": callee in go_builtins,
                             "fallback": (
                                 "ambiguous_symbol"
                                 if len(owners) > 1
                                 else "missing_symbol"),
-                            "raw": callee}), "calls"))
+                            "raw": callee}
+                        if dot_imports and callee[:1].isupper():
+                            spec["dot_imports"] = dot_imports
+                        edges.append((caller_id,
+                            sibling_candidate(spec), "calls"))
                 elif func_node.type == "selector_expression":
                     idents = [node_text(src, c) for c in func_node.children
                               if c.type in ("identifier", "package_identifier",
@@ -9381,6 +9394,64 @@ def resolve_go_edges(edges: list, symbols_set: set,
             out.append(sym_id)
         return sorted(out)
 
+    def import_candidates(import_path: str, fn: str,
+                          explicit: bool, alias: Any) -> tuple:
+        """(candidate IDs, reason, package dir) for fn exported
+        by the package at import_path."""
+        pkg_dir: Optional[str] = None
+        reason: Optional[str] = None
+        if module is not None:
+            if import_path == module:
+                pkg_dir = "."
+            elif import_path.startswith(module + "/"):
+                pkg_dir = import_path[len(module) + 1:]
+            else:
+                reason = "external"  # stdlib/third-party
+        elif unreadable:
+            # go.mod exists but could not be read: no suffix
+            # fallback guessing; the indexer reports incomplete.
+            reason = "incomplete_index"
+        else:
+            dirs = {d for d, _ in package_index}
+            matches = [d for d in dirs
+                       if d != "." and (import_path == d
+                                        or import_path.endswith("/" + d))]
+            if matches:
+                longest = max(len(d) for d in matches)
+                best = [d for d in matches if len(d) == longest]
+                if len(best) == 1:
+                    pkg_dir = best[0]
+                else:
+                    reason = "ambiguous_symbol"
+            else:
+                reason = "external"
+        candidates = []
+        if pkg_dir:
+            # _test.go declarations are not importable, and
+            # several package names in the directory defining
+            # the name is ambiguous, never a merged guess.
+            by_package: dict[Any, list] = {}
+            for sym_id in package_index.get((pkg_dir, fn), []):
+                file = sym_id.partition("::")[0]
+                if file.endswith("_test.go"):
+                    continue
+                by_package.setdefault(package_of(file),
+                                      []).append(sym_id)
+            if not explicit:
+                # Implicit alias: the selector name is the
+                # package clause, not the directory — a
+                # directory whose files declare a different
+                # package (whatever a comment claims) is not
+                # what this selector denotes.
+                by_package = {
+                    pkg: ids for pkg, ids in by_package.items()
+                    if pkg == alias}
+            if len(by_package) == 1:
+                candidates = next(iter(by_package.values()))
+            elif len(by_package) > 1:
+                reason = "ambiguous_symbol"
+        return candidates, reason, pkg_dir
+
     kept: list = []
     resolved = 0
     for edge in edges:
@@ -9415,7 +9486,30 @@ def resolve_go_edges(edges: list, symbols_set: set,
                     kept.append((frm, _unresolved_target(
                         raw, "unknown_receiver"), kind) + rest)
                 continue
-            if len(candidates) == 1:
+            dot_paths = spec.get("dot_imports")
+            dot_ids: list = []
+            dot_ambiguous = False
+            if isinstance(dot_paths, list):
+                for dot_path in dot_paths:
+                    if not isinstance(dot_path, str):
+                        continue
+                    found, why, _dir = import_candidates(
+                        dot_path, qualified, True, None)
+                    dot_ids.extend(found)
+                    dot_ambiguous = dot_ambiguous or (
+                        not found and why == "ambiguous_symbol")
+            if dot_ids or dot_ambiguous:
+                # Dot-imported names live in the file scope: a
+                # sibling declaration or a second dot import of
+                # the same name is a conflict, never a guess.
+                if len(dot_ids) == 1 and not candidates \
+                        and not dot_ambiguous:
+                    kept.append((frm, dot_ids[0], kind) + rest)
+                    resolved += 1
+                else:
+                    kept.append((frm, _unresolved_target(
+                        raw, "ambiguous_symbol"), kind) + rest)
+            elif len(candidates) == 1:
                 kept.append((frm, candidates[0], kind) + rest)
                 resolved += 1
             elif len(candidates) > 1:
@@ -9473,58 +9567,9 @@ def resolve_go_edges(edges: list, symbols_set: set,
         import_path = spec["path"]
         fn = spec["name"]
         raw = f"{import_path}::{fn}"
-        pkg_dir: Optional[str] = None
-        reason: Optional[str] = None
-        if module is not None:
-            if import_path == module:
-                pkg_dir = "."
-            elif import_path.startswith(module + "/"):
-                pkg_dir = import_path[len(module) + 1:]
-            else:
-                reason = "external"  # stdlib/third-party
-        elif unreadable:
-            # go.mod exists but could not be read: no suffix
-            # fallback guessing; the indexer reports incomplete.
-            reason = "incomplete_index"
-        else:
-            dirs = {d for d, _ in package_index}
-            matches = [d for d in dirs
-                       if d != "." and (import_path == d
-                                        or import_path.endswith("/" + d))]
-            if matches:
-                longest = max(len(d) for d in matches)
-                best = [d for d in matches if len(d) == longest]
-                if len(best) == 1:
-                    pkg_dir = best[0]
-                else:
-                    reason = "ambiguous_symbol"
-            else:
-                reason = "external"
-        candidates = []
-        if pkg_dir:
-            # _test.go declarations are not importable, and
-            # several package names in the directory defining
-            # the name is ambiguous, never a merged guess.
-            by_package: dict[Any, list] = {}
-            for sym_id in package_index.get((pkg_dir, fn), []):
-                file = sym_id.partition("::")[0]
-                if file.endswith("_test.go"):
-                    continue
-                by_package.setdefault(package_of(file),
-                                      []).append(sym_id)
-            if not spec.get("explicit"):
-                # Implicit alias: the selector name is the
-                # package clause, not the directory — a
-                # directory whose files declare a different
-                # package (whatever a comment claims) is not
-                # what this selector denotes.
-                by_package = {
-                    pkg: ids for pkg, ids in by_package.items()
-                    if pkg == spec.get("alias")}
-            if len(by_package) == 1:
-                candidates = next(iter(by_package.values()))
-            elif len(by_package) > 1:
-                reason = "ambiguous_symbol"
+        candidates, reason, pkg_dir = import_candidates(
+            import_path, fn, bool(spec.get("explicit")),
+            spec.get("alias"))
         if len(candidates) == 1:
             kept.append((frm, candidates[0], kind) + rest)
             resolved += 1

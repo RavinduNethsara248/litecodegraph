@@ -6004,6 +6004,59 @@ def test_js_reexports_and_namespace_extensionless(tmp_path):
             "ambiguous_symbol", "app.js") in unresolved, unresolved
 
 
+def test_go_dot_imports(tmp_path):
+    """import . "pkg": a bare call to an exported, unambiguous
+    name of an in-module package resolves like utils.Compute();
+    shadowing, a sibling declaration, two dot imports of one
+    name, an external package and unexported names never
+    produce a guessed edge."""
+    _, _, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "utils/utils.go": (
+            "package utils\n\n"
+            "func Compute() {}\nfunc Both() {}\nfunc Sib() {}\n"
+            "func hidden() {}\n"),
+        "more/more.go": "package more\n\nfunc Both() {}\n",
+        "app/app.go": (
+            "package app\n\n"
+            "import (\n"
+            "    . \"example.com/demo/utils\"\n"
+            "    . \"example.com/demo/more\"\n"
+            "    . \"github.com/ext/lib\"\n"
+            ")\n\n"
+            "func Run() {\n"
+            "    Compute()\n"
+            "    Both()\n"
+            "    Sib()\n"
+            "    hidden()\n"
+            "    ExtOnly()\n"
+            "}\n"
+            "func Shadowed() {\n"
+            "    Compute := func() {}\n"
+            "    Compute()\n"
+            "}\n"),
+        "app/sib.go": "package app\n\nfunc Sib() {}\n",
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app/app.go::Run", "utils/utils.go::Compute", "calls",
+            "app/app.go") in edges, edges
+    assert not any(t in ("utils/utils.go::Both",
+                         "more/more.go::Both",
+                         "utils/utils.go::Sib", "app/sib.go::Sib",
+                         "utils/utils.go::hidden")
+                   for _f, t, _k, _o in edges), edges
+    for name, reason in (("Both", "ambiguous_symbol"),
+                         ("Sib", "ambiguous_symbol"),
+                         ("hidden", "missing_symbol"),
+                         ("ExtOnly", "missing_symbol")):
+        assert ("app/app.go::Run", name, "calls", reason,
+                "app/app.go") in unresolved, unresolved
+    assert not any(frm == "app/app.go::Shadowed"
+                   for frm, _t, _k, _o in edges), edges
+
+
 def test_go_sibling_package_calls(tmp_path):
     """G05: bare calls, known-type methods, and type-named
     methods resolve to sibling files of the same package;
