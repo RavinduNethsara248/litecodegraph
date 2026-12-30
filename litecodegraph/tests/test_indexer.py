@@ -150,6 +150,63 @@ def test_blast_cli_accepts_positive_hops(db, monkeypatch, capsys, hops):
     assert result["1"] == ["src/main.py::main"]
 
 
+def test_blast_accepts_max_hops_10(db, monkeypatch, capsys):
+    from litecodegraph import cli, mcp
+
+    conn, indexed = db
+    result = json.loads(query_blast(conn, "run_pipeline", hops=10,
+                                     as_json=True))
+    assert result["hops"]["1"] == ["src/main.py::main"]
+
+    message, is_error = mcp._handle_tool("codegraph_blast", {
+        "db": indexed["db"], "target": "run_pipeline", "hops": 10,
+    })
+    assert not is_error
+    assert "1-hop (1):" in message
+
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "blast", "run_pipeline", "--db", indexed["db"],
+        "--hops", "10", "--json",
+    ])
+    cli.main()
+    cli_result = json.loads(capsys.readouterr().out)
+    assert cli_result["hops"]["1"] == ["src/main.py::main"]
+
+
+def test_blast_rejects_hops_above_max(db, monkeypatch, capsys):
+    from litecodegraph import cli, mcp
+
+    conn, indexed = db
+    with pytest.raises(ValueError, match="hops must be at most 10"):
+        query_blast(conn, "run_pipeline", hops=11)
+
+    message, is_error = mcp._handle_tool("codegraph_blast", {
+        "db": indexed["db"], "target": "run_pipeline", "hops": 11,
+    })
+    assert is_error and "hops must be at most 10" in message
+
+    for flags in ([], ["--json"]):
+        monkeypatch.setattr(sys, "argv", [
+            "codegraph", "blast", "run_pipeline", "--db", indexed["db"],
+            "--hops", "11", *flags,
+        ])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert "hops must be at most 10" in output.err
+
+
+def test_mcp_blast_schema_hops_maximum():
+    from litecodegraph import mcp
+
+    tool = next(t for t in mcp.TOOLS if t["name"] == "codegraph_blast")
+    hops_schema = tool["inputSchema"]["properties"]["hops"]
+    assert hops_schema["minimum"] == 1
+    assert hops_schema["maximum"] == 10
+
+
 def test_query_search_fts(db):
     conn, _ = db
     result = json.loads(query_search(conn, "compress", as_json=True))

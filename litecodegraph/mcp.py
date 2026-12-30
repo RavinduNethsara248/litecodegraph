@@ -124,8 +124,8 @@ TOOLS = [
         "Output is capped per hop (default 200); truncated output ends "
         "with a (+ N more) line, never silently partial.",
         {"target": {"type": "string", "description": "Symbol (bare, qualified, or full ID) or file path", "required": True},
-         "hops": {"type": "integer", "minimum": 1,
-                  "description": "Max hops (at least 1, default 2)"},
+         "hops": {"type": "integer", "minimum": 1, "maximum": 10,
+                  "description": "Max hops (1-10, default 2)"},
          "limit": {"type": "integer", "minimum": 1, "description": "Max affected symbols shown per hop (at least 1, default 200)"},
          "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),

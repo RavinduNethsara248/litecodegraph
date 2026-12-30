@@ -131,7 +131,7 @@ def main():
     # blast
     p = sub.add_parser("blast", help="N-hop blast radius (ambiguous names report candidates)")
     p.add_argument("target", help="Bare name, qualified name, full symbol ID, or file path")
-    p.add_argument("--hops", type=int, default=2, help="Max hops (at least 1, default 2)")
+    p.add_argument("--hops", type=int, default=2, help="Max hops (1-10, default 2)")
     p.add_argument("--limit", type=int, default=DEFAULT_RESULT_LIMIT,
                    help="Max affected symbols shown per hop (at least 1, "
                         "default 200); JSON reports total/truncated, text "
