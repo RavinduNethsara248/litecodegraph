@@ -52,7 +52,8 @@ validate their arguments before any DB lookup or indexing —
 `query`/`symbol`/`target` must be a non-empty string of at most
 2048 characters without lone surrogates, index `path` a
 non-empty string, `db` a non-empty string or null, `force` a
-boolean, and `limit`/`hops` integers of at least 1 — and report
+boolean, `limit` an integer of at least 1, and `hops` an
+integer between 1 and 10, inclusive — and report
 every problem found as one plain-text `ERROR: ...` result with
 `isError: true`, never a structured envelope; unknown
 arguments are still ignored.
