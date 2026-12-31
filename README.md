@@ -116,7 +116,7 @@ the exact unresolved cases: [docs/languages.md](docs/languages.md).
 ```bash
 codegraph index <dir> [--db PATH] [--force] [--json] [--import-map FILE]
 codegraph callers <symbol> [--limit N] [--db PATH] [--json]
-codegraph blast <target> [--hops N] [--limit N] [--db PATH] [--json]   # hops N >= 1, default 2
+codegraph blast <target> [--hops N] [--limit N] [--db PATH] [--json]   # hops 1-10, default 2
 codegraph search <query> [--limit N] [--db PATH] [--json]
 codegraph show <symbol> [--db PATH] [--json] [--max-chars N] [--limit N] [--max-source-lines N] [--no-source] [--cursor C]
 codegraph explore [<symbol>] [--question TEXT] [--depth N] [--direction both|callers|callees] [--max-chars N] [--max-symbols N] [--max-roots N] [--source none|root] [--max-source-lines N] [--cursor C] [--db PATH] [--json | --format mermaid]

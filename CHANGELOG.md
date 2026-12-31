@@ -25,6 +25,9 @@ All notable changes to litecodegraph. Format follows
   the DB.
 - The index result's `db` is now the canonical DB path (symlinks resolved),
   matching the path the index lockfile is taken on.
+- `blast` now caps `hops` at 10 (range 1–10, default 2). Passing `--hops`
+  above 10 in the CLI or `hops` above 10 in MCP `codegraph_blast` fails
+  with `hops must be at most 10`, and the MCP schema sets `maximum: 10`.
 - `callers`/`blast` output is now capped at 200 shown per matched symbol /
   per hop by default (`--limit` CLI, `limit` MCP, at least 1, no maximum).
   JSON always reports exact `total`/`truncated` (plus per-candidate totals

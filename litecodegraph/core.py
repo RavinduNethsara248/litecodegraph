@@ -13058,6 +13058,8 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
 def _validate_blast_hops(hops: int) -> None:
     if isinstance(hops, bool) or not isinstance(hops, int) or hops < 1:
         raise ValueError("hops must be an integer of at least 1")
+    if hops > 10:
+        raise ValueError("hops must be at most 10")
 
 
 def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2,

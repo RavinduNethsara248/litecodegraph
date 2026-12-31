@@ -21,7 +21,7 @@ python -m litecodegraph.mcp
 | `codegraph_index` | `path` (required), `db`, `force` | Index a project directory into SQLite; returns the index result as JSON (files/symbols/resolved-edges/unresolved counts, DB path). Default DB: `~/.codegraph/<name>-<root-hash>.db`, bound to the project root. |
 | `codegraph_search` | `query` (required), `limit` (minimum 1, default 30), `db` | FTS5 full-text search over symbols: kind, qualified name, file and line; truncated output ends with a `(+ N more)` line. |
 | `codegraph_callers` | `symbol` (required), `limit` (minimum 1, default 200), `db` | Symbols that call the given symbol, capped per matched symbol; truncated output ends with a `(+ N more)` line. Accepts a bare name, a qualified name (`Class.method`), or a full ID (`file.py::Class.method`); an ambiguous bare name reports all candidates with callers per candidate. |
-| `codegraph_blast` | `target` (required), `hops` (minimum 1, default 2), `limit` (minimum 1, default 200), `db` | N-hop blast radius: which symbols are affected by changes to a symbol (or file path), capped per hop with a `(+ N more)` line when truncated. An ambiguous bare name reports candidates instead of picking one. |
+| `codegraph_blast` | `target` (required), `hops` (1-10, default 2), `limit` (minimum 1, default 200), `db` | N-hop blast radius: which symbols are affected by changes to a symbol (or file path), capped per hop with a `(+ N more)` line when truncated. An ambiguous bare name reports candidates instead of picking one. |
 | `codegraph_show` | `symbol` (required), `max_chars`, `limit`, `max_source_lines`, `include_source`, `include_callers`, `include_callees`, `include_unresolved`, `cursor`, `db` | One-call structured context (schema_version 1 envelope, JSON text): signature, numbered source window, callers/callees/extends/unresolved with full IDs and `file:line`, packed whole within `max_chars` of serialized JSON. Ambiguity returns an `AMBIGUOUS_SYMBOL` error with candidates. |
 | `codegraph_explore` | exactly one of `symbol` / `question`, `direction`, `depth`, `max_chars`, `max_symbols`, `max_roots`, `source`, `max_source_lines`, `include_unresolved`, `cursor`, `db` | One-call budgeted exploration (same envelope): symbol entry, or question entry (keywords → ranked candidate roots → multi-root breadth-first neighbours). Candidates are proposals with scores, never identity claims. |
 | `codegraph_stats` | `db` | Index statistics: files, symbols, resolved edges, unresolved reference count, per-kind edge counts, project root, last-indexed time. |
@@ -52,7 +52,8 @@ validate their arguments before any DB lookup or indexing —
 `query`/`symbol`/`target` must be a non-empty string of at most
 2048 characters without lone surrogates, index `path` a
 non-empty string, `db` a non-empty string or null, `force` a
-boolean, and `limit`/`hops` integers of at least 1 — and report
+boolean, `limit` an integer of at least 1, and `hops` an
+integer between 1 and 10, inclusive — and report
 every problem found as one plain-text `ERROR: ...` result with
 `isError: true`, never a structured envelope; unknown
 arguments are still ignored.
