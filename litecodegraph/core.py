@@ -280,7 +280,7 @@ ID_VERSION = "5"
 # after ID_VERSION reached "4", so pre-#41 DBs would never have
 # gained those edges incrementally).  1 = first persisted marker;
 # every DB built before it exists is treated as older.
-RESOLVER_VERSION = "5"
+RESOLVER_VERSION = "6"
 
 # Synthetic module-level node per file.  `@` cannot appear in an
 # identifier in any supported language, so file::@module can
@@ -3899,7 +3899,8 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 spec["commonjs_unsafe"] = True
         return "__js_import__::" + json.dumps(spec, separators=(",", ":"))
 
-    def resolve_bare(callee: str, container: tuple = ()) -> Optional[str]:
+    def resolve_bare(callee: str, container: tuple = (),
+                     required: Optional[str] = None) -> Optional[str]:
         """Bare callee -> qualified ID, or None when ambiguous.
 
         Imported names keep file::name; a locally defined name resolves
@@ -3910,11 +3911,12 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         if callee in imported_names:
             base, original, explicit = imported_names[callee]
             return import_candidate(callee, base, explicit, original,
-                                    raw=callee)
+                                    required=required, raw=callee)
         if callee in require_names and callee in namespace_imports:
             base, explicit = namespace_imports[callee]
             return import_candidate(callee, base, explicit,
-                                    _JS_REQUIRE_DIRECT, raw=callee)
+                                    _JS_REQUIRE_DIRECT,
+                                    required=required, raw=callee)
         if callee in type_only_names:
             # Type-space binding only: no value to call.
             return _unresolved_target(callee, "missing_symbol")
@@ -4301,6 +4303,8 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
         def as_callee(node: Any, parent: Any) -> bool:
             if parent is None:
                 return False
+            if parent.type in ("class_heritage", "extends_clause"):
+                return True  # `extends ns.Base` only reads it, like `new`
             field = ("function" if parent.type == "call_expression"
                      else "constructor" if parent.type == "new_expression"
                      else None)
@@ -5592,6 +5596,147 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                 invoked_immediately[target_id] = when
                 heapq.heappush(heap, (when, target_id))
 
+    def scoped_names(node: Any) -> Optional[set]:
+        # Names a block, switch body, for head or catch clause
+        # declares for its own scope; None for any other node.
+        if node.type == "statement_block":
+            return declared_names(node.children)
+        if node.type == "switch_body":
+            return declared_names([
+                c for case in node.children
+                if case.type in ("switch_case", "switch_default")
+                for c in case.children])
+        if node.type in ("for_statement", "for_in_statement"):
+            head = node.child_by_field_name(
+                "initializer" if node.type == "for_statement"
+                else "left")
+            return declared_names([head] if head is not None else [])
+        if node.type == "catch_clause":
+            param = node.child_by_field_name("parameter")
+            if param is None:
+                param = next((c for c in node.children if c.type in (
+                    "identifier", "object_pattern",
+                    "array_pattern")), None)
+            return set(pattern_names(param))
+        return None
+
+    def locally_bound_class(name: str, class_node: Any,
+                            ancestors: tuple) -> tuple:
+        """(name is bound by a function or block around the class,
+        qualified name of the class it is there or None, usable
+        when the class statement runs?)."""
+        deferred = False
+        for scope in reversed(ancestors):
+            names = scoped_names(scope)
+            if names and name in names:
+                for stmt in scope.children:
+                    decls = stmt.children if stmt.type == \
+                        "lexical_declaration" else [stmt]
+                    for decl in decls:
+                        name_node = decl.child_by_field_name("name")
+                        if name_node is None or \
+                                node_text(src, name_node) != name:
+                            continue
+                        value = decl.child_by_field_name("value")
+                        info = class_info_by_node.get(
+                            (value if value is not None else decl).id)
+                        return (True, info and info["qualified"],
+                                deferred or decl.start_byte
+                                < class_node.start_byte)
+                return True, None, True
+            if scope.type in ("function_declaration",
+                              "generator_function_declaration",
+                              "function_expression",
+                              "generator_function", "arrow_function",
+                              "method_definition"):
+                own = scope.child_by_field_name("name") if scope.type \
+                    in ("function_expression", "generator_function") \
+                    else None
+                if name in pattern_names(
+                        scope.child_by_field_name("parameters")) \
+                        or name in pattern_names(
+                            scope.child_by_field_name("parameter")) \
+                        or name in var_names_in_function(scope) \
+                        or own is not None \
+                        and node_text(src, own) == name:
+                    return True, None, True
+                deferred = True
+        return False, None, True
+
+    def heritage_target(class_node: Any, container: tuple,
+                        ancestors: tuple, inner_names: dict,
+                        in_tdz: Any, pos: Optional[int]) -> Optional[str]:
+        """Target of a class's `extends` edge, None without a base
+        that is a name or a dotted name.
+
+        `extends mixin(Base)` has no static base (the call is a
+        `calls` edge as elsewhere), and `implements` names a type.
+        """
+        heritage = next((c for c in class_node.children
+                         if c.type == "class_heritage"), None)
+        if heritage is None:
+            return None
+        # TypeScript wraps the base in an extends_clause.
+        clause = next((c for c in heritage.children
+                       if c.type == "extends_clause"), heritage)
+        base = next((c for c in clause.children if c.type in (
+            "identifier", "member_expression")), None)
+        text = node_text(src, base) if base is not None else ""
+        if not re.fullmatch(r"[\w$]+(\.[\w$]+)*", text):
+            return None
+        head, _, rest = text.partition(".")
+        # No value yet / a value of which nothing is known.
+        unbound = _unresolved_target(
+            text, "unknown_receiver" if rest else "missing_symbol")
+        unknown = _unresolved_target(text, "unknown_receiver")
+        name_node = class_node.child_by_field_name("name")
+        if name_node is not None and node_text(src, name_node) == head:
+            # The class's own name is not initialized until its
+            # heritage has been evaluated.
+            return unbound
+        if head in inner_names:
+            info = inner_names[head]
+            if rest or info["qualified"] is None:
+                return unknown
+            return f"{rel_path}::{info['qualified']}"
+        bound, qualified, usable = locally_bound_class(
+            head, class_node, ancestors)
+        if bound:
+            if not usable:
+                return unbound
+            if rest or qualified is None:
+                return unknown
+            return f"{rel_path}::{qualified}"
+        if in_tdz(head, class_node.start_byte):
+            return unbound
+        # A require binding may name a class or a constructor
+        # function; an ES import is not kind-checked.
+        required = "base" if head in require_names else None
+        if not rest:
+            gen = generation_at(head, pos)
+            if head in defined_classes and gen is not None \
+                    and gen["info"] is None:
+                # `Base = wrap(Base)`: no longer the class.
+                return unknown
+            return resolve_bare(head, container, required) \
+                or unbound
+        if head in type_only_names:
+            return _unresolved_target(text, "missing_symbol")
+        if head in external_names:
+            return _unresolved_target(text, "external")
+        if head in namespace_imports:
+            file, explicit = namespace_imports[head]
+            name, _, member = rest.partition(".")
+            return import_candidate(head, file, explicit, name,
+                                    member or None, required, text)
+        if head in imported_names:
+            file, original, explicit = imported_names[head]
+            return import_candidate(head, file, explicit, original,
+                                    rest, required, text)
+        if text in defined.get(text.rpartition(".")[2], []):
+            return f"{rel_path}::{text}"
+        return unknown
+
     def find_calls(node: Any, container: tuple = (),
                    enclosing: Optional[str] = None,
                    local_types: Optional[dict] = None,
@@ -6269,31 +6414,21 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         required="construct", raw=f"new {name}")
                     caller = enclosing or MODULE_SENTINEL
                     edges.append((f"{rel_path}::{caller}", target, "calls"))
+        elif node.type in ("class_declaration",
+                           "abstract_class_declaration", "class"):
+            own = class_info_by_node.get(node.id)
+            if own is not None and own["qualified"] is not None:
+                target = heritage_target(
+                    node, container[:-1], ancestors, inner_names,
+                    in_tdz, effective_pos(node.start_byte))
+                if target:
+                    edges.append((f"{rel_path}::{own['qualified']}",
+                                  target, "extends"))
         # Block-scoped declarations (let/const/class/function in
         # a block, switch body, for head, or catch parameter)
         # shadow outer evidence inside the scope and restore it
         # afterwards; assignments to outer names merge back.
-        scoped_declared = None
-        if node.type == "statement_block":
-            scoped_declared = declared_names(node.children)
-        elif node.type == "switch_body":
-            stmts = [c for case in node.children
-                     if case.type in ("switch_case", "switch_default")
-                     for c in case.children]
-            scoped_declared = declared_names(stmts)
-        elif node.type in ("for_statement", "for_in_statement"):
-            head = node.child_by_field_name(
-                "initializer" if node.type == "for_statement"
-                else "left")
-            scoped_declared = declared_names(
-                [head] if head is not None else [])
-        elif node.type == "catch_clause":
-            param = node.child_by_field_name("parameter")
-            if param is None:
-                param = next((c for c in node.children if c.type in (
-                    "identifier", "object_pattern",
-                    "array_pattern")), None)
-            scoped_declared = set(pattern_names(param))
+        scoped_declared = scoped_names(node)
         def child_state(child):
             # (this_binding, class_info, inner_names) for a
             # child: the class generation and its inner name
@@ -11150,7 +11285,8 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
                             and not spec.get("commonjs_unsafe")
                             and commonjs_allowed(target_file)
                             and commonjs_allowed(rest[0] if rest else frm.rpartition("::")[0])
-                            and (entry[1] == "class") == (required == "construct")):
+                            and (required == "base"
+                                 or (entry[1] == "class") == (required == "construct"))):
                         target, reason = f"{target_file}::{entry[0]}", None
                     else:
                         reason = "missing_symbol"

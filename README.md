@@ -107,7 +107,7 @@ the exact unresolved cases: [docs/languages.md](docs/languages.md).
 | Language | Status | Covers | Known gaps |
 |---|---|---|---|
 | Python | ◐ Partial | functions, classes, methods, imports incl. aliases, unambiguous package members and `import *` (literal `__all__` honored), attribute calls, AST class bases | dynamic dispatch; conditional/dynamic `__all__`; package bindings competing with submodules |
-| JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports incl. aliases/default/re-exports, extensionless specifiers, top-level relative `require` bindings to ES and simple CommonJS exports, JSX/TSX, `.mjs` and `.cjs` | bare/external imports recorded unresolved (`external`), type-only imports/exports (incl. TS syntax in `.js`/`.jsx`) `missing_symbol`, re-export chains past 100 hops `ambiguous_symbol`; dynamic/ambiguous CommonJS exports and heritage edges unresolved; `.mts`/`.cts` not indexed |
+| JavaScript / TypeScript | ◐ Partial | functions, classes, methods, relative imports incl. aliases/default/re-exports, extensionless specifiers, top-level relative `require` bindings to ES and simple CommonJS exports, class bases, JSX/TSX, `.mjs` and `.cjs` | bare/external imports recorded unresolved (`external`), type-only imports/exports (incl. TS syntax in `.js`/`.jsx`) `missing_symbol`, re-export chains past 100 hops `ambiguous_symbol`; dynamic/ambiguous CommonJS exports unresolved; expression bases (`extends mixin(Base)`) and `implements` give no `extends` edge; `.mts`/`.cts` not indexed |
 | Go | ◐ Partial | functions, methods, imports incl. aliases; cross-package and sibling-package calls within the module | external/unresolved imports produce no resolved edge (recorded unresolved with a reason); dot imports, promoted/interface methods unresolved |
 | Rust | ◐ Partial | functions, structs, traits/impls, nested/aliased `use` trees, bare calls through unambiguous local globs, cross-module calls, local/imported macros | competing glob targets unresolved; `std`/`core`/`alloc` recorded unresolved (`external`), other external crates/macros produce no resolved edge (`missing_module`) |
 
@@ -252,7 +252,7 @@ Directions, not promises or dates:
 - A published benchmark harness on a pinned corpus, so performance
   numbers can be claimed honestly (none are claimed today).
 - Deeper language coverage within the ◐ Partial honesty rule — e.g.
-  more JS/TS CommonJS export forms and heritage edges, Rust glob re-exports.
+  more JS/TS CommonJS export forms, Rust glob re-exports.
 - A docs site, once the docs outgrow `docs/`.
 
 Deliberately out of scope: embeddings/semantic search (deterministic

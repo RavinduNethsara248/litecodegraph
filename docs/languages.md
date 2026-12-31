@@ -169,8 +169,21 @@ file with a missing or `"commonjs"` type; an absent manifest defaults to
 CommonJS. A `"module"` type, unknown type, malformed or unreadable
 manifest, directory or manifest symlink blocks the new edges. Index and
 watch apply these rules when links or package boundaries change. Arbitrary execution, including prototype mutation through other
-modules, package resolution beyond the indexed project, and heritage
-edges are not modeled.
+modules, and package resolution beyond the indexed project are not modeled.
+
+A class with a base is an `extends` edge: `class Sub extends Base {}`,
+with `Base` a class or constructor function of the file, an import in any
+of the forms above, or a member of a namespace (`extends ns.Base`). The
+base has to exist when the class statement runs: one whose declaration
+comes later is `missing_symbol`, unless a function that runs later holds
+the class. A name that a parameter or a nearer declaration takes over is
+`unknown_receiver`, a base from a bare package (`extends React.Component`)
+is `external`, and a name found nowhere in the file, such as the global
+`Error`, is `missing_symbol`. An expression (`extends mixin(Base)`) gives no
+`extends` edge, only the call to `mixin`, and a class without a symbol of its
+own (`return class extends Base {}`) has none either. `implements`, and an
+interface that extends another, give no edge: interfaces and types are not
+indexed symbols, and `implements` uses only the type of a class.
 
 Default imports
 resolve through the target file's export table, never by the

@@ -42,6 +42,9 @@ All notable changes to litecodegraph. Format follows
   distinct IDs. Existing indexes rebuild once on the next index or watch run.
 
 ### Added
+- JavaScript and TypeScript classes now have an `extends` edge to their base,
+  local or imported. A base that is not established is recorded unresolved.
+  Existing indexes rebuild once on the next index or watch run.
 - `codegraph doctor` checks index health and reports parser versions in text or JSON.
 - Git-boundary mode (`git` vs filesystem-walk `fallback`) is stored in index
   metadata, returned in the index result, and shown by `stats` and `doctor`;
