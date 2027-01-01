@@ -42,6 +42,15 @@ All notable changes to litecodegraph. Format follows
   distinct IDs. Existing indexes rebuild once on the next index or watch run.
 
 ### Added
+- **Software Factory Lite guards.** A docs-claims lint in the test
+  suite now fails if README/docs mention a `--flag` the CLI does not
+  have. `scripts/check_pr_guards.py` enforces CHANGELOG entries and
+  `RESOLVER_VERSION` bumps (never backwards) per PR, and a ready-to-copy
+  workflow (`docs/release-workflows/factory-guards.yml.ready`) also
+  warns on PRs that become conflicted — both activate once the
+  maintainer copies that file into `.github/workflows/`. The one
+  wall-clock timing test is marked `timing` with a bound that catches
+  exponential blowups without flaking on loaded runners.
 - JavaScript and TypeScript classes now have an `extends` edge to their base,
   local or imported. A base that is not established is recorded unresolved.
   Existing indexes rebuild once on the next index or watch run.

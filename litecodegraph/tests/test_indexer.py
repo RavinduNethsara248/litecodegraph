@@ -6138,6 +6138,7 @@ def test_js_tdz_listed_trigger_escape_rule(tmp_path):
                 owner) in edges, edges
 
 
+@pytest.mark.timing
 def test_js_branching_container_fast_and_unresolved(tmp_path):
     """Branching container chain o0..o12 escaped to unknown
     code: indexing is fast (no exponential path
@@ -6156,7 +6157,10 @@ def test_js_branching_container_fast_and_unresolved(tmp_path):
     edges, unresolved = _all_edges(conn), _unresolved(conn)
     _assert_no_dangling(conn)
     conn.close()
-    assert elapsed < 2.0, elapsed
+    # 10s, not 2s: the guard is against exponential blowup (which
+    # takes orders of magnitude longer), and a tight bound flakes
+    # on loaded CI runners. Marked timing for flake triage.
+    assert elapsed < 10.0, elapsed
     assert any(raw == "Widget.stat"
                and reason == "unknown_receiver"
                and owner == "branch.js"

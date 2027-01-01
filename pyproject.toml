@@ -52,3 +52,8 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["litecodegraph*"]
 exclude = ["assets*", "docs*", "examples*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "timing: wall-clock-sensitive test; first suspect on a flaky CI run (rerun before debugging)",
+]

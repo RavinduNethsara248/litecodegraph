@@ -1,0 +1,62 @@
+# Software Factory Lite guards — READY TO COPY, not yet active.
+#
+# Maintainer: copy this file to .github/workflows/factory-guards.yml
+# (web editor or a local clone; the connector used by automation
+# cannot push workflow files). Until then, the docs-flags lint and
+# guard unit tests already run in the normal pytest CI, but the
+# diff-based guards and conflict warnings below do not run.
+name: factory-guards
+
+on:
+  pull_request:
+  schedule:
+    # Conflict early-warning sweep, daily 03:00 UTC.
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pr-guards:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: CHANGELOG + RESOLVER_VERSION guards
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          python scripts/check_pr_guards.py
+          --base "$BASE_SHA" --head "$HEAD_SHA" --title "$PR_TITLE"
+
+  conflict-warning:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comment on PRs that have become conflicted
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+            --json number,mergeable,title \
+            --jq '.[] | select(.mergeable == "CONFLICTING") | .number' |
+          while read -r pr; do
+            marker="<!-- factory-conflict-warning -->"
+            if gh pr view "$pr" --repo "$GITHUB_REPOSITORY" \
+                 --json comments --jq '.comments[].body' |
+                 grep -qF "$marker"; then
+              echo "PR #$pr already warned; skipping"
+              continue
+            fi
+            gh pr comment "$pr" --repo "$GITHUB_REPOSITORY" --body \
+              "$marker
+          Heads-up: this PR now conflicts with \`main\`. A rebase onto current \`main\` should clear it — watch \`RESOLVER_VERSION\` in \`litecodegraph/core.py\`: set it above main's current value, not your branch's old one. Happy to help if the conflict is messy. Thanks for contributing!"
+          done
