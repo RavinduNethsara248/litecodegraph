@@ -81,9 +81,16 @@ def test_guard_package_code_needs_changelog():
     assert any("CHANGELOG" in e for e in errors)
 
 
+CHANGELOG_DIFF = (
+    "diff --git a/CHANGELOG.md b/CHANGELOG.md\n"
+    "--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n"
+    "+- Added a thing.\n"
+)
+
+
 def test_guard_changelog_present_passes():
     errors = guards.evaluate(
-        ["litecodegraph/cli.py", "CHANGELOG.md"], "", "feat: x")
+        ["litecodegraph/cli.py", "CHANGELOG.md"], CHANGELOG_DIFF, "feat: x")
     assert errors == []
 
 
@@ -103,12 +110,12 @@ def test_guard_tests_and_docs_do_not_need_changelog():
 def test_guard_core_change_needs_resolver_bump():
     errors = guards.evaluate(
         ["litecodegraph/core.py", "CHANGELOG.md"],
-        "+    return resolve(node)\n", "fix: resolver")
+        CHANGELOG_DIFF + "+    return resolve(node)\n", "fix: resolver")
     assert any("RESOLVER_VERSION" in e for e in errors)
 
 
 def test_guard_core_change_with_bump_passes():
-    diff = '-RESOLVER_VERSION = "6"\n+RESOLVER_VERSION = "7"\n'
+    diff = CHANGELOG_DIFF + '-RESOLVER_VERSION = "6"\n+RESOLVER_VERSION = "7"\n'
     errors = guards.evaluate(
         ["litecodegraph/core.py", "CHANGELOG.md"], diff, "fix: resolver",
         base_core_text='RESOLVER_VERSION = "6"\n',
@@ -119,14 +126,30 @@ def test_guard_core_change_with_bump_passes():
 def test_guard_no_resolver_change_tag():
     errors = guards.evaluate(
         ["litecodegraph/core.py", "CHANGELOG.md"],
-        "+    # comment only\n", "docs: core comment [no-resolver-change]")
+        CHANGELOG_DIFF + "+    # comment only\n", "docs: core comment [no-resolver-change]")
     assert errors == []
 
 
 def test_guard_resolver_version_must_not_go_backwards():
-    diff = '-RESOLVER_VERSION = "6"\n+RESOLVER_VERSION = "3"\n'
+    diff = CHANGELOG_DIFF + '-RESOLVER_VERSION = "6"\n+RESOLVER_VERSION = "3"\n'
     errors = guards.evaluate(
         ["litecodegraph/core.py", "CHANGELOG.md"], diff, "fix: stale branch",
         base_core_text='RESOLVER_VERSION = "6"\n',
         head_core_text='RESOLVER_VERSION = "3"\n')
     assert any("backwards" in e for e in errors)
+
+
+def test_guard_changelog_deletion_only_fails():
+    diff = ("diff --git a/CHANGELOG.md b/CHANGELOG.md\n"
+            "--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n"
+            "-- Removed an old entry.\n")
+    errors = guards.evaluate(
+        ["litecodegraph/cli.py", "CHANGELOG.md"], diff, "feat: x")
+    assert any("CHANGELOG" in e for e in errors)
+
+
+def test_guard_version_comment_only_fails():
+    diff = CHANGELOG_DIFF + "+    # RESOLVER_VERSION bumped last release\n"
+    errors = guards.evaluate(
+        ["litecodegraph/core.py", "CHANGELOG.md"], diff, "fix: resolver")
+    assert any("RESOLVER_VERSION" in e for e in errors)

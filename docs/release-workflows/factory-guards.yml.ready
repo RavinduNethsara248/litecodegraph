@@ -9,6 +9,7 @@ name: factory-guards
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   schedule:
     # Conflict early-warning sweep, daily 03:00 UTC.
     - cron: "0 3 * * *"
