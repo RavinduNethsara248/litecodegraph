@@ -258,7 +258,7 @@ ID_VERSION = "4"
 # after ID_VERSION reached "4", so pre-#41 DBs would never have
 # gained those edges incrementally).  1 = first persisted marker;
 # every DB built before it exists is treated as older.
-RESOLVER_VERSION = "2"
+RESOLVER_VERSION = "3"
 
 # Synthetic module-level node per file.  `@` cannot appear in an
 # identifier in any supported language, so file::@module can
@@ -6739,10 +6739,22 @@ def extract_go(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                     "shadowed": True,
                                     "fallback": "drop",
                                     "raw": callee}), "calls"))
-                    elif callee in function_names or callee in type_names:
+                    elif (callee in function_names
+                          or callee in type_names) and not (
+                            dot_imports and callee[:1].isupper()):
                         callee_id = f"{rel_path}::{callee}"
                         if callee_id != caller_id:
                             edges.append((caller_id, callee_id, "calls"))
+                    elif callee in function_names \
+                            or callee in type_names:
+                        # A same-file declaration competes with
+                        # dot-imported names; the resolver decides.
+                        edges.append((caller_id, sibling_candidate({
+                            "name": callee,
+                            "builtin": False,
+                            "fallback": "missing_symbol",
+                            "raw": callee,
+                            "dot_imports": dot_imports}), "calls"))
                     elif callee in imported_names:
                         # Calling an imported package name is
                         # not a declaration reference.
@@ -11154,8 +11166,25 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
         deps.add(own_dir + "/" if own_dir else ".")
         _symbols, edges = extract_go(code, rel_path)
         for _frm, to, _kind in edges:
-            if to.startswith(UNRESOLVED_PREFIX) \
-                    or to.startswith("__go_sibling__::"):
+            if to.startswith(UNRESOLVED_PREFIX):
+                continue
+            if to.startswith("__go_sibling__::"):
+                # Dot-imported packages resolve bare calls, so
+                # they are dependencies like regular imports.
+                try:
+                    spec = json.loads(to[len("__go_sibling__::"):])
+                except ValueError:
+                    continue
+                dot_paths = spec.get("dot_imports") \
+                    if isinstance(spec, dict) else None
+                for dot_path in dot_paths \
+                        if isinstance(dot_paths, list) else []:
+                    if not isinstance(dot_path, str):
+                        continue
+                    parts = dot_path.split("/")
+                    for i in range(len(parts)):
+                        deps.add("/".join(parts[i:]) + "/")
+                    deps.add(".")
                 continue
             if to.startswith("__go_import__::"):
                 try:

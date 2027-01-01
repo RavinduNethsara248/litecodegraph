@@ -6057,6 +6057,65 @@ def test_go_dot_imports(tmp_path):
                    for frm, _t, _k, _o in edges), edges
 
 
+def test_go_dot_import_same_file_declaration_is_ambiguous(tmp_path):
+    """A declaration in the importing file competes with a
+    dot-imported name exactly like a sibling file's would; without
+    a dot-imported competitor the local declaration still wins."""
+    _, _, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "utils/utils.go": (
+            "package utils\n\nfunc Compute() {}\nfunc Other() {}\n"),
+        "app/app.go": (
+            "package app\n\n"
+            "import . \"example.com/demo/utils\"\n\n"
+            "func Compute() {}\n"
+            "func Local() {}\n"
+            "func Run() {\n    Compute()\n    Local()\n    Other()\n}\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    conn.close()
+    assert not any(f == "app/app.go::Run" and t.endswith("::Compute")
+                   for f, t, _k, _o in edges), edges
+    assert ("app/app.go::Run", "Compute", "calls", "ambiguous_symbol",
+            "app/app.go") in unresolved, unresolved
+    assert ("app/app.go::Run", "app/app.go::Local", "calls",
+            "app/app.go") in edges, edges
+    assert ("app/app.go::Run", "utils/utils.go::Other", "calls",
+            "app/app.go") in edges, edges
+
+
+def test_go_dot_import_incremental_competing_name(tmp_path):
+    """A second dot-imported package gaining the name re-resolves
+    the unchanged importer: ambiguous_symbol, no stale edge."""
+    proj, db, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "utils/utils.go": "package utils\n\nfunc Compute() {}\n",
+        "more/more.go": "package more\n\nfunc Other() {}\n",
+        "app/app.go": (
+            "package app\n\n"
+            "import (\n"
+            "    . \"example.com/demo/utils\"\n"
+            "    . \"example.com/demo/more\"\n"
+            ")\n\n"
+            "func Run() { Compute() }\n"),
+    })
+    edges = _all_edges(conn)
+    conn.close()
+    assert ("app/app.go::Run", "utils/utils.go::Compute", "calls",
+            "app/app.go") in edges, edges
+
+    (proj / "more" / "more.go").write_text(
+        "package more\n\nfunc Other() {}\nfunc Compute() {}\n")
+    index_project(str(proj), db)
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    conn.close()
+    assert not any(f == "app/app.go::Run" for f, _t, _k, _o in edges), \
+        edges
+    assert ("app/app.go::Run", "Compute", "calls", "ambiguous_symbol",
+            "app/app.go") in unresolved, unresolved
+
+
 def test_go_sibling_package_calls(tmp_path):
     """G05: bare calls, known-type methods, and type-named
     methods resolve to sibling files of the same package;
