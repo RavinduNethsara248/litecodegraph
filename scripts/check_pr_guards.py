@@ -38,6 +38,15 @@ NO_RESOLVER_CHANGE_TAG = "[no-resolver-change]"
 _VERSION_RE = re.compile(r'^RESOLVER_VERSION\s*=\s*"(\d+)"', re.MULTILINE)
 
 
+def _changelog_diff(diff_text):
+    """The CHANGELOG.md portion of a unified diff ('' if absent)."""
+    parts = re.split(r"(?m)^diff --git ", diff_text or "")
+    for part in parts:
+        if part.startswith("a/%s b/%s" % (CHANGELOG_PATH, CHANGELOG_PATH)):
+            return part
+    return ""
+
+
 def _is_package_code(path):
     return (
         path.startswith(PACKAGE_PREFIX)
@@ -68,19 +77,22 @@ def evaluate(changed_files, diff_text, title, base_core_text=None,
     title = title or ""
     errors = []
 
+    changelog_added = any(
+        line.startswith("+") and not line.startswith("+++")
+        and line[1:].strip()
+        for line in _changelog_diff(diff_text).splitlines()
+    ) if diff_text else CHANGELOG_PATH in changed
     if any(_is_package_code(p) for p in changed):
-        if CHANGELOG_PATH not in changed and SKIP_CHANGELOG_TAG not in title:
+        if not changelog_added and SKIP_CHANGELOG_TAG not in title:
             errors.append(
                 "package code changed but CHANGELOG.md did not; add an "
                 "Unreleased entry or put %s in the PR title" % SKIP_CHANGELOG_TAG
             )
 
     if CORE_PATH in changed and NO_RESOLVER_CHANGE_TAG not in title:
-        version_line_changed = any(
-            line[:1] in "+-" and "RESOLVER_VERSION" in line
-            and not line.startswith(("+++", "---"))
-            for line in (diff_text or "").splitlines()
-        )
+        version_line_changed = bool(re.search(
+            r'^\+RESOLVER_VERSION\s*=\s*"\d+"', diff_text or "",
+            re.MULTILINE))
         if not version_line_changed:
             errors.append(
                 "litecodegraph/core.py changed but RESOLVER_VERSION did not; "
