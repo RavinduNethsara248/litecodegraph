@@ -75,6 +75,29 @@ that is expected, not a bother.
 5. Keep the PR focused: one concern per PR, no drive-by refactors of
    unrelated code.
 
+
+## PR guards (Software Factory Lite)
+
+- Docs may only mention real CLI flags: the test suite lints
+  README/`docs/*.md` `--flags` against the CLI parser. Flags belonging
+  to other tools (pip, twine, `check_release.py`) are allowlisted with
+  a comment in `litecodegraph/tests/test_factory_guards.py`.
+- Package-code changes need a `CHANGELOG.md` Unreleased entry, or
+  `[skip-changelog]` in the PR title.
+- `litecodegraph/core.py` changes need a `RESOLVER_VERSION` bump
+  (always above main's current value — rebase first if your branch is
+  old), or `[no-resolver-change]` in the PR title when resolution and
+  indexing behaviour are unchanged. The diff-based check lives in
+  `scripts/check_pr_guards.py`; it runs in CI once the maintainer has
+  copied `docs/release-workflows/factory-guards.yml.ready` into
+  `.github/workflows/` and added it to the required checks.
+- If your PR conflicts with `main`, rebase rather than merge; the
+  same ready workflow posts a heads-up comment on conflicted PRs
+  once installed.
+- A red CI run that goes green on re-run is a flake: say so on the
+  PR. Wall-clock tests are marked `timing`
+  (`python -m pytest -m timing`); they are the first suspect.
+
 ## Reporting bugs
 
 Use the bug report template. The most useful reports include: the

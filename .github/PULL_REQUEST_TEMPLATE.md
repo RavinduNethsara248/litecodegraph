@@ -17,7 +17,9 @@
       where the resolver can tell (known exceptions stay documented)
 - [ ] Docs updated where behavior changed (README / `docs/`, including
       the ◐ Partial language table if coverage changed)
-- [ ] `CHANGELOG.md` entry added under "Unreleased"
+- [ ] `CHANGELOG.md` entry added under "Unreleased" (or `[skip-changelog]` in the title)
+- [ ] If `core.py` changed: `RESOLVER_VERSION` bumped above main's value (or `[no-resolver-change]` in the title)
+- [ ] Branch rebased on current `main` (no conflicts)
 - [ ] No unverified performance numbers added (claims need a
       reproducible benchmark in this PR)
 - [ ] No new runtime dependencies (or justified above)
