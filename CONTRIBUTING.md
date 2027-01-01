@@ -79,7 +79,7 @@ that is expected, not a bother.
 ## PR guards (Software Factory Lite)
 
 - Docs may only mention real CLI flags: the test suite lints
-  README/`docs/*.md` `--flags` against the CLI parser. Flags belonging
+  README/`docs/*.md` flags against the CLI parser. Flags belonging
   to other tools (pip, twine, `check_release.py`) are allowlisted with
   a comment in `litecodegraph/tests/test_factory_guards.py`.
 - Package-code changes need a `CHANGELOG.md` Unreleased entry, or

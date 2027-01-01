@@ -45,7 +45,12 @@ def _docs_flags():
             paths.append(os.path.join(docs_dir, name))
     for path in paths:
         with open(path, encoding="utf-8") as fh:
-            for flag in re.findall(r"--[a-z][a-z0-9-]+", fh.read()):
+            text = fh.read()
+            # Link targets/anchors (e.g. #why-not-grep--sourcegraph)
+            # and URLs are not flag mentions.
+            text = re.sub(r"\]\([^)]*\)", "]", text)
+            text = re.sub(r"https?://\S+", "", text)
+            for flag in re.findall(r"--[a-z][a-z0-9-]+", text):
                 flags.setdefault(flag, []).append(os.path.relpath(path, ROOT))
     return flags
 
